@@ -1,0 +1,11 @@
+[package]
+name = "wyndlet-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+description = "Window state, spatial geometry and input policy for Wyndlet"
+
+[lib]
+path = "src/lib.rs"

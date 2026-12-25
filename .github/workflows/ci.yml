@@ -1,0 +1,43 @@
+name: Wyndlet source checks
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libudev-dev libx11-dev libxi-dev libxkbcommon-dev libwayland-dev libvulkan1 mesa-vulkan-drivers
+      - name: Pinned Rust toolchain
+        run: rustup show
+      - name: Resolve initial lockfile if not yet committed
+        shell: bash
+        run: |
+          if [[ ! -f Cargo.lock ]]; then
+            cargo generate-lockfile
+            echo '::warning::Initial lockfile was not committed. Review and commit it before release.'
+          fi
+      - name: Headless core tests
+        run: cargo test -p wyndlet-core --locked
+      - name: Compile renderer and workspace
+        run: cargo check --workspace --all-targets --locked
+      - name: Viewer and workspace tests
+        run: cargo test --workspace --locked
+      - name: Evidence boundary
+        if: always()
+        shell: bash
+        run: |
+          echo 'Source checks only: no real GPU or Xpra acceptance claimed.' >> "$GITHUB_STEP_SUMMARY"
