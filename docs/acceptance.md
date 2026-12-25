@@ -4,6 +4,8 @@ Run source checks on Linux and Windows. Run the visual checklist on at least one
 
 ## Source checks
 
+- [ ] Repository helper tests and strict tracked-lockfile gate pass. See [repository practices](repository-practices.md).
+
 - [ ] Resolve and commit Cargo.lock, then run `cargo test -p wyndlet-core --locked`.
 - [ ] `cargo check --workspace --locked` succeeds on Windows and Linux.
 - [ ] `cargo test --workspace --locked` succeeds.

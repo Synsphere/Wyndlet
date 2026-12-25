@@ -1,8 +1,30 @@
-/target/
-/artifacts/
-/.idea/
-/.vscode/
+# Cargo outputs; Cargo.lock is deliberately NOT ignored.
+target/
+# Local runs, evidence and distribution staging.
+artifacts/
+.test-runs/
+.test-tmp/
+.wyndlet/
+build/
+dist/
 *.log
 *.pdb
+# Python development helpers only.
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+# Machine-local configuration and future credentials.
+.env
+.env.*
+!.env.example
+# Editor and OS state.
+.idea/
+.vscode/
+*.swp
+*.un~
 .DS_Store
 Thumbs.db
+Desktop.ini

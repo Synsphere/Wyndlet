@@ -24,14 +24,8 @@ Use Potbot's existing qualified Xpra per-window stream/decoder as the first real
 
 Potbot-specific integration should live in a separate adapter crate, not in the core policy or renderer. Pin the server/decoder contract and qualify actual frames and input before changing the Xpra version or porting the decoder to Rust. Keep the upstream GPL Rust client separate unless licensing is explicitly reviewed.
 
-## Roadmap
+## Roadmap and decision history
 
-1. Source build and static desktop acceptance (this candidate).
-2. Window animations, true independent dimensions, focus/hover feedback, persistence, optional orthographic camera, theme abstraction and visual regression coverage.
-3. Dynamic backend-neutral surfaces with a synthetic damage-frame generator and an independent permission-aware command contract.
-4. Read-only Potbot Xpra adapter using its existing pinned decoder; real window lifecycle and resync acceptance.
-5. Input forwarding, popup/child window routing, input lease and disconnect qualification.
-6. Native Rust Xpra protocol qualification; evaluate incremental wgpu texture upload and hardware decoding.
-7. Syn remote workspace discovery, spatial workspace layouts and native Potbot panels.
+The [active v3 development plan](development-plan.md) owns milestone order: static desktop acceptance, local polish, built-in dynamic surfaces, optional read-only Xpra, authorised input, native Rust protocol, and Syn remote workspaces. The [v1 native compositor](plans/01-native-compositor.md) and [v2 Xpra-first](plans/02-xpra-potbot.md) proposals are historical records, not active implementation instructions.
 
 Engine selection: Bevy 0.20.1, because it provides the native Rust ECS, PBR, scene graph, camera and wgpu renderer. Relevant versioned API references: https://docs.rs/bevy/0.20.1/bevy/ and https://bevy.org/news/bevy-0-20/. The build must prove actual API compatibility. Keep the engine-specific code in the viewer so the core can be exercised without a GPU.

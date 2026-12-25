@@ -1,12 +1,14 @@
 $ErrorActionPreference = 'Stop'
-Push-Location (Join-Path $PSScriptRoot '..')
+$root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
+Get-Command cargo -ErrorAction Stop | Out-Null
+Push-Location -LiteralPath $root
 try {
-    if (-not (Test-Path Cargo.lock)) {
-        cargo generate-lockfile
-        if ($LASTEXITCODE -ne 0) { throw "Cargo lockfile generation failed ($LASTEXITCODE)" }
+    if (-not (Test-Path -LiteralPath 'Cargo.lock' -PathType Leaf)) {
+        throw 'Cargo.lock is missing. Run cargo generate-lockfile explicitly, review it, then retry.'
     }
-    cargo run --release --locked @args
-    if ($LASTEXITCODE -ne 0) { throw "Desktop failed ($LASTEXITCODE)" }
+    & cargo run --release --locked -- @args
+    $status = $LASTEXITCODE
+    if ($status -ne 0) { throw "Wyndlet failed (exit $status)" }
 } finally {
     Pop-Location
 }

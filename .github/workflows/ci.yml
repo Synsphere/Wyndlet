@@ -1,18 +1,40 @@
-name: Wyndlet source checks
+name: Wyndlet verification
 on:
   push:
   pull_request:
   workflow_dispatch:
+
 permissions:
   contents: read
+
+concurrency:
+  group: wyndlet-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
+  repository-policy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Repository helper tests (no GPU or Rust)
+        run: python3 -B -m unittest discover -s scripts -p test_check.py
+      - name: Require a committed application lockfile
+        run: |
+          if ! git ls-files --error-unmatch Cargo.lock >/dev/null 2>&1; then
+            echo '::error::Cargo.lock is not committed. Review the bootstrap lockfile artifact and commit it.'
+            exit 1
+          fi
+          test -s Cargo.lock
   check:
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -20,24 +42,55 @@ jobs:
       - if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config libudev-dev libx11-dev libxi-dev libxkbcommon-dev libwayland-dev libvulkan1 mesa-vulkan-drivers
-      - name: Pinned Rust toolchain
-        run: rustup show
-      - name: Resolve initial lockfile if not yet committed
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config libudev-dev libx11-dev libxi-dev libxkbcommon-dev libwayland-dev libvulkan1 mesa-vulkan-drivers
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install 1.97.1 --profile minimal --component rustfmt --component clippy
+      - name: Record toolchain
+        run: |
+          rustc --version --verbose
+          cargo --version
+      - name: Bootstrap lockfile only while initial repository lacks one
+        id: lock
         shell: bash
         run: |
-          if [[ ! -f Cargo.lock ]]; then
+          if ! git ls-files --error-unmatch Cargo.lock >/dev/null 2>&1; then
             cargo generate-lockfile
-            echo '::warning::Initial lockfile was not committed. Review and commit it before release.'
+            echo 'bootstrap=true' >> "$GITHUB_OUTPUT"
+            echo '::warning::Untracked initial lockfile: this run cannot qualify a release.'
+          else
+            echo 'bootstrap=false' >> "$GITHUB_OUTPUT"
           fi
-      - name: Headless core tests
-        run: cargo test -p wyndlet-core --locked
-      - name: Compile renderer and workspace
-        run: cargo check --workspace --all-targets --locked
-      - name: Viewer and workspace tests
-        run: cargo test --workspace --locked
+      - name: Preserve candidate lockfile for review (Ubuntu)
+        if: runner.os == 'Linux' && steps.lock.outputs.bootstrap == 'true'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: wyndlet-bootstrap-lockfile
+          path: Cargo.lock
+          if-no-files-found: error
+          retention-days: 14
+      - name: Initial formatting baseline (advisory until source is normalised)
+        id: format
+        continue-on-error: true
+        run: cargo fmt --all -- --check
+      - name: Repository helper tests
+        run: python -B -m unittest discover -s scripts -p test_check.py
+      - name: Locked core tests, renderer compilation and workspace tests
+        shell: bash
+        run: |
+          if [[ "${{ steps.lock.outputs.bootstrap }}" == "true" ]]; then
+            python -B scripts/check.py --scope workspace --allow-bootstrap-lock
+          else
+            python -B scripts/check.py --scope workspace
+          fi
       - name: Evidence boundary
         if: always()
         shell: bash
         run: |
-          echo 'Source checks only: no real GPU or Xpra acceptance claimed.' >> "$GITHUB_STEP_SUMMARY"
+          echo 'Source checks only: no real GPU, live application or Xpra acceptance claimed.' >> "$GITHUB_STEP_SUMMARY"
+          echo 'Initial lock bootstrap: ${{ steps.lock.outputs.bootstrap }}; formatting baseline: ${{ steps.format.outcome }}.' >> "$GITHUB_STEP_SUMMARY"
+          if [[ "${{ steps.lock.outputs.bootstrap }}" == "true" ]]; then
+            echo 'Bootstrap checks are provisional; a tracked lockfile is required.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [[ "${{ steps.format.outcome }}" == "failure" ]]; then
+            echo 'Formatting is not yet qualified; normalise the source and make this gate mandatory.' >> "$GITHUB_STEP_SUMMARY"
+          fi

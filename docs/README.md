@@ -1,0 +1,14 @@
+# Wyndlet documentation
+
+Start with the active development plan. Design documents are not evidence of implementation or qualification.
+
+| Document | Status and purpose |
+| --- | --- |
+| [Development plan v3](development-plan.md) | **Current** — independent repository, static-first, backend later |
+| [Architecture](architecture.md) | Initial source structure and future interface boundaries |
+| [Milestone 1 acceptance](acceptance.md) | Source and real-device tests, evidence requirements |
+| [Repository practices](repository-practices.md) | Potbot-derived portable engineering fixes |
+| [v1 — native compositor](plans/01-native-compositor.md) | Superseded original research and roadmap |
+| [v2 — Xpra / Potbot](plans/02-xpra-potbot.md) | Superseded milestone ordering; backend direction retained |
+
+Historical plans reconstruct the initial design discussion and its assumptions, including why each was superseded. Do not overwrite history to make earlier decisions look current. Amend the active plan or add a new numbered plan when scope changes.

@@ -1,4 +1,60 @@
+# Portable source policy adapted from Potbot: LF in Git AND checkout.
 * text=auto eol=lf
-*.png binary
-*.ps1 text eol=crlf
+*.rs text eol=lf
+*.toml text eol=lf
+*.lock text eol=lf
+*.py text eol=lf
+*.ps1 text eol=lf
 *.sh text eol=lf
+*.bash text eol=lf
+*.wgsl text eol=lf
+*.wesl text eol=lf
+*.md text eol=lf
+*.txt text eol=lf
+*.json text eol=lf
+*.jsonl text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.svg text eol=lf
+*.gltf text eol=lf
+*.patch text eol=lf
+*.diff text eol=lf
+.gitattributes text eol=lf
+.gitignore text eol=lf
+.editorconfig text eol=lf
+# Windows command scripts: LF in Git, CRLF in checkout.
+*.bat text eol=crlf
+*.cmd text eol=crlf
+# Binary assets must remain byte-exact.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.ico binary
+*.bmp binary
+*.hdr binary
+*.exr binary
+*.ktx2 binary
+*.dds binary
+*.glb binary
+*.bin binary
+*.ttf binary
+*.otf binary
+*.woff binary
+*.woff2 binary
+*.pdf binary
+*.zip binary
+*.gz binary
+*.7z binary
+*.bundle binary
+*.wav binary
+*.mp3 binary
+*.flac binary
+*.mp4 binary
+*.webm binary
+*.exe binary
+*.dll binary
+*.so binary
+*.dylib binary
+*.pdb binary
