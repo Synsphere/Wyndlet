@@ -189,10 +189,11 @@ struct Instance {
     input_reply: Option<u64>,
     hover_sent: Option<(u64, RootInput)>,
     ordinary_press: Option<(Hit,RootInput)>,
+    popup_dismiss: bool,
 }
 impl Instance {
     fn new(root: Source, endpoint: String, profile: Option<Arc<Profile>>) -> Self {
-        Self { root, endpoint, profile, worker: None, scene: None, epoch: 0, pid: None, busy: false, failed: false, last_poll: Instant::now(), displayed: None, retained: RetainedScene::default(), drag: None, input: VecDeque::new(), input_reply: None, hover_sent: None, ordinary_press: None }
+        Self { root, endpoint, profile, worker: None, scene: None, epoch: 0, pid: None, busy: false, failed: false, last_poll: Instant::now(), displayed: None, retained: RetainedScene::default(), drag: None, input: VecDeque::new(), input_reply: None, hover_sent: None, ordinary_press: None, popup_dismiss: false }
     }
     pub(crate) fn reset(&mut self) { self.clear(true); }
     fn clear(&mut self, terminate: bool) {
@@ -205,6 +206,7 @@ impl Instance {
         self.input_reply = None;
         self.hover_sent = None;
         self.ordinary_press = None;
+        self.popup_dismiss = false;
     }
     // Cancel at the original revision only. Retry on backpressure; never
     // rebase an old press onto a newly recycled card slot.
@@ -407,6 +409,16 @@ impl SpatialApp {
     pub(crate) fn root_input_enabled(&self, id: AppId) -> bool {
         self.get(id).is_some_and(|app| !app.failed && app.accepts_root_input())
     }
+    /// Use the existing menu's close action, including with a surviving older
+    /// child. Hold the dismissal until its latest scene is actually displayed.
+    pub(crate) fn dismiss_popup(&mut self, id: AppId) -> bool {
+        let Some(app)=self.get_mut(id) else {return false;};
+        if app.root.cog!=Cog::MediaSlide || app.failed || app.scene.as_ref().is_none_or(|scene|
+            !scene.actionable(Command {revision:scene.revision,node:323})) {return false;}
+        app.input.clear();
+        app.popup_dismiss=true;
+        true
+    }
     pub(crate) fn key_input(&mut self, id: AppId, key: NavigationKey, down: bool, repeat: bool, modifiers: u8) {
         let Some(app) = self.get_mut(id) else { return; };
         if app.root.cog != Cog::MediaSlide || app.failed || app.drag.is_some()
@@ -498,6 +510,19 @@ fn update_instance(app: &mut Instance, closed: bool, quiet: bool) {
                 app.clear(false); app.failed = true; break;
             }
             Err(TryRecvError::Empty) => break,
+        }
+    }
+    // Dismissal wins over queued navigation. It is not rebased onto a new
+    // item: only the dedicated live close control may receive this action.
+    if app.popup_dismiss && !app.busy && !app.failed && app.drag.is_none() {
+        let revision=app.scene.as_ref().filter(|s|s.actionable(Command {revision:s.revision,node:323})).map(|s|s.revision);
+        match revision {
+            None => app.popup_dismiss=false,
+            Some(revision) if quiet => {
+                if app.activate(app.epoch,revision,323) {app.popup_dismiss=false;}
+                return;
+            }
+            Some(_) => return,
         }
     }
     // Keep one request in flight. Stamp unsent events with the last acknowledged

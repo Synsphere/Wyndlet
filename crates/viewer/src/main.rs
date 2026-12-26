@@ -1416,7 +1416,9 @@ fn interact(
         && interaction.surface_press.is_none()
     {
         let selection_command = if keys.just_pressed(KeyCode::Escape) {
-            model.0.clear_selection();
+            if !model.0.focused().is_some_and(|id|spatial.dismiss_popup(id)) {
+                model.0.clear_selection();
+            }
             true
         } else if ctrl && keys.just_pressed(KeyCode::KeyA) {
             model.0.select_all(allowed);
@@ -1569,7 +1571,15 @@ fn interact(
                     && interaction.press.held().is_none()
                     && interaction.surface_press.is_none() =>
             {
-                if let Some(hit) = hit_at(cursor, &model.0, &presentation, camera, &hits) {
+                let over=hit_at(cursor, &model.0, &presentation, camera, &hits);
+                // Empty space has no leaf action for the child to dismiss on.
+                // Consume this press rather than starting a background grab.
+                if button==MouseButton::Left && shortcuts && !ctrl
+                    && model.0.focused().is_some_and(|id| over.is_none_or(|h|
+                        h.app==id && matches!(h.part,Part::Body|Part::Surface)) && spatial.dismiss_popup(id)) {
+                    continue;
+                }
+                if let Some(hit) = over {
                     let modifiers=spatial_drag::modifiers(&keys);
                     let edges=spatial.mouse_edges_enabled(hit);
                     if matches!(hit.part, Part::Spatial { .. }) && (button==MouseButton::Left

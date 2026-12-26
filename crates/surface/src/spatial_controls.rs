@@ -39,9 +39,50 @@ impl PopupMenu3D {
     }
 }
 
+/// Keyboard focus for a popup, dropdown or submenu. Disabled rows never
+/// receive focus; an empty menu has no active row. No scene or OS dependency.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MenuFocus3D { row: Option<usize> }
+impl MenuFocus3D {
+    pub fn selected(self, enabled: &[bool]) -> Option<usize> {
+        self.row.filter(|&i| enabled.get(i)==Some(&true))
+            .or_else(|| enabled.iter().position(|&ok| ok))
+    }
+    pub fn first(&mut self, enabled: &[bool]) {
+        self.row=enabled.iter().position(|&ok| ok);
+    }
+    pub fn last(&mut self, enabled: &[bool]) {
+        self.row=enabled.iter().rposition(|&ok| ok);
+    }
+    /// Wrap through enabled rows, even when the old row was removed.
+    pub fn step(&mut self, enabled: &[bool], forward: bool) {
+        let Some(current)=self.selected(enabled) else {self.row=None;return;};
+        self.row=if forward {
+            ((current+1)..enabled.len()).chain(0..=current).find(|&i|enabled[i])
+        } else {
+            (0..current).rev().chain((current..enabled.len()).rev()).find(|&i|enabled[i])
+        };
+    }
+}
+
 #[cfg(test)]
 mod popup_tests {
     use super::*;
+    #[test]
+    fn menu_focus_wraps_skips_disabled_and_handles_replacement() {
+        let mut focus=MenuFocus3D::default();
+        let enabled=[false,true,false,true];
+        assert_eq!(focus.selected(&enabled),Some(1));
+        focus.step(&enabled,true); assert_eq!(focus.selected(&enabled),Some(3));
+        focus.step(&enabled,true); assert_eq!(focus.selected(&enabled),Some(1));
+        focus.step(&enabled,false); assert_eq!(focus.selected(&enabled),Some(3));
+        focus.first(&enabled); assert_eq!(focus.selected(&enabled),Some(1));
+        focus.last(&enabled); assert_eq!(focus.selected(&enabled),Some(3));
+        assert_eq!(focus.selected(&[true]),Some(0));
+        focus.step(&[false,false],true); assert_eq!(focus.selected(&[]),None);
+        focus.last(&[]); assert_eq!(focus.selected(&[]),None);
+        focus.step(&[true],false); assert_eq!(focus.selected(&[true]),Some(0));
+    }
     #[test]
     fn popup_flips_clamps_and_rows_remain_inside_viewport() {
         for x in [-1000.,0.,10.,500.,989.,1000.,10000.] {

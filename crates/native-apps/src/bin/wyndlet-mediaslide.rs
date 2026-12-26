@@ -4,7 +4,7 @@
 use std::{collections::BTreeMap, ffi::OsString, fs, io::{self, Cursor, Read}, path::{Path, PathBuf}, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
 use wyndlet_surface::{
     spatial_ui::{self as wire, Command, Group, Node, Preview, Scene},
-    spatial_controls::{Axis, ClippedRect3D, ScrollBar3D, ScrollView3D, SmoothScroll3D, SplitPane3D, VirtualStrip3D},
+    spatial_controls::{Axis, ClippedRect3D, MenuFocus3D, ScrollBar3D, ScrollView3D, SmoothScroll3D, SplitPane3D, VirtualStrip3D},
     spatial_graph::{self as graph, Rigid},
     spatial_clip::{self as viewport_clip, ClipRect},
     spatial_pointer::{Kind, PointerType, Target, Router, Sample},
@@ -135,13 +135,14 @@ struct View {
     renderer_clip: bool,
     context_menu: bool,
     context_anchor: [f32; 2],
+    context_focus: MenuFocus3D,
 }
 impl Default for View {
     fn default() -> Self {
         Self { tree: true, options: false, info: false, nav_hidden: false,
             stage_hidden: false, stage_full: false, size: 1, spacing: 1, sort: Sort::default(),
             tree_edge: 252, info_width: 180, gallery_offset: None, gallery_smooth: None,
-            visible_gallery: Vec::new(), scroll_tick: None, renderer_clip: false, context_menu: false, context_anchor: [0.;2] }
+            visible_gallery: Vec::new(), scroll_tick: None, renderer_clip: false, context_menu: false, context_anchor: [0.;2], context_focus: MenuFocus3D::default() }
     }
 }
 #[derive(Default)]
@@ -571,8 +572,32 @@ impl Browser {
         if !was_active { self.advance_scroll(1./60.); }
         self.view.scroll_tick=self.scrolling().then_some(now);
     }
+    fn context_enabled(&self) -> [bool;3] { [self.selected.is_some(),true,true] }
+    fn context_input(&mut self, event: RootInput) {
+        let enabled=self.context_enabled();
+        match event {
+            RootInput::Wheel {..} => { self.view.context_menu=false; }
+            RootInput::Key {key,down:true,repeat,modifiers} if modifiers&14==0 => match key {
+                NavigationKey::ArrowUp | NavigationKey::ArrowLeft => self.view.context_focus.step(&enabled,false),
+                NavigationKey::ArrowDown | NavigationKey::ArrowRight => self.view.context_focus.step(&enabled,true),
+                NavigationKey::Home | NavigationKey::PageUp => self.view.context_focus.first(&enabled),
+                NavigationKey::End | NavigationKey::PageDown => self.view.context_focus.last(&enabled),
+                NavigationKey::Enter | NavigationKey::Space if !repeat => {
+                    if let Some(index)=self.view.context_focus.selected(&enabled) {
+                        self.activate([320,321,323][index]);
+                    }
+                }
+                NavigationKey::Backspace if !repeat => self.activate(323),
+                _=>{}
+            },
+            _=>{}
+        }
+    }
     fn root_input(&mut self, event: RootInput, scene: &Scene) {
-        if matches!(event,RootInput::Wheel {..} | RootInput::Key {down:true,..}) {self.view.context_menu=false;}
+        if self.view.context_menu {
+            self.context_input(event);
+            return; // No navigation or scrolling leaks through a modal popup.
+        }
         match event {
             RootInput::Wheel { region, mode, delta, modifiers, .. } => {
                 if modifiers & 14 == 0 { self.scroll_wheel(region,mode,delta,scene); }
@@ -1083,8 +1108,9 @@ impl Browser {
             // bounded to Z=100, translated to the front of the Cog volume.
             const MENU_GROUP:u32=1300;
             groups.push(Group {id:MENU_GROUP,parent:0,pivot:[0;3],translation:[0,0,80],angles:[0;3]});
+            let focused=self.view.context_focus.selected(&self.context_enabled());
             for (i,(id,title,enabled)) in [(320,"OPEN SELECTED",self.selected.is_some()),(321,"SHOW INFO",true),(323,"CLOSE MENU",true)].into_iter().enumerate() {
-                let mut action=node(id,menu.row(i as u16).unwrap(),title,if id==320 {ACTIVE} else {CARD},enabled,12);
+                let mut action=node(id,menu.row(i as u16).unwrap(),title,if focused==Some(i) {ACTIVE} else {CARD},enabled,12);
                 action.parent=MENU_GROUP;
                 action.elevation=88;
                 nodes.push(action);
@@ -1197,6 +1223,7 @@ impl MouseEvents {
                 browser.activate(target.0);
                 if browser.selected_path().as_ref()==Some(&path) {
                     browser.view.context_anchor=canvas;
+                    browser.view.context_focus=MenuFocus3D::default();
                     browser.view.context_menu=true;
                 }
             }
@@ -1409,6 +1436,38 @@ mod tests {
         browser.activate(320);
         assert_eq!(browser.directory,browser.root.join("album"));
         assert!(!browser.view.context_menu);
+    }
+    #[test]
+    fn popup_navigation_is_modal_and_uses_enabled_focused_action() {
+        let fixture=Fixture::new();
+        fs::create_dir(fixture.0.join("album")).unwrap();
+        let mut browser=Browser::new(fixture.0.clone()).unwrap();
+        browser.select(0);
+        browser.view.context_menu=true;
+        let selected=browser.selected_path();
+        let key=|key,down,repeat| RootInput::Key {key,down,repeat,modifiers:0};
+        let scene=browser.scene(1);
+        browser.root_input(key(NavigationKey::ArrowDown,true,false),&scene);
+        assert_eq!(browser.selected_path(),selected);
+        let scene=browser.scene(2);
+        assert_eq!(scene.nodes.iter().find(|n|n.id==321).unwrap().colour,ACTIVE);
+        browser.root_input(key(NavigationKey::Enter,true,true),&scene);
+        assert!(browser.view.context_menu);
+        browser.root_input(key(NavigationKey::Enter,false,false),&scene);
+        assert!(browser.view.context_menu);
+        browser.root_input(key(NavigationKey::Enter,true,false),&scene);
+        assert!(browser.view.info && !browser.view.context_menu);
+        assert_eq!(browser.directory,browser.root);
+        browser.view.context_menu=true;
+        browser.view.context_focus=MenuFocus3D::default();
+        browser.root_input(key(NavigationKey::End,true,false),&scene);
+        browser.root_input(key(NavigationKey::Space,true,false),&scene);
+        assert!(!browser.view.context_menu);
+        browser.view.context_menu=true;
+        browser.root_input(RootInput::Wheel {region:ScrollRegion::Gallery,mode:DeltaMode::Line,
+            delta:[0.,1.],client:[0.,0.],modifiers:0},&scene);
+        assert!(!browser.view.context_menu);
+        assert_eq!(browser.selected_path(),selected);
     }
     #[test]
     fn floating_menu_preserves_gallery_slots_and_scene_budgets() {
