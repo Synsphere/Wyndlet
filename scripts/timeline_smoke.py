@@ -129,6 +129,89 @@ def transport_test(binary, path):
     if 'AUDITION' not in scene[22]['label']: raise RuntimeError('Explicit audition identity not displayed')
 
 
+def session_test(binary, path, root):
+    source = path.read_bytes()
+    session_dir = root / 'timeline-session'
+    args = [str(binary), '--stemlab-timeline', str(path), '--session', str(session_dir)]
+
+    first = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    try:
+        revision = 0
+        def send(node):
+            nonlocal revision
+            first.stdin.write(command(revision, node))
+            first.stdin.flush()
+            new, scene = decode(first.stdout)
+            if new != revision + 1:
+                raise RuntimeError('Session writer revision mismatch')
+            revision = new
+            return scene
+
+        send(0)
+        added = send(9)
+        moved = send(11)
+        if moved[22]['label'] == added[22]['label']:
+            raise RuntimeError('Session fixture cue did not move')
+        undo_scene = send(12)
+        cue_ids = [node_id for node_id, node in undo_scene.items() if node['label'] == 'Cue']
+        if len(cue_ids) != 1:
+            raise RuntimeError('Undo did not leave exactly one scratch cue')
+        undone = send(cue_ids[0])
+        if undone[22]['label'] != added[22]['label']:
+            raise RuntimeError('Session fixture Undo did not restore cue')
+        first.stdin.close()
+        if first.wait(timeout=10):
+            raise RuntimeError('Session writer process failed')
+    finally:
+        if first.poll() is None:
+            first.kill()
+            first.wait()
+
+    second = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    try:
+        revision = 0
+        def send(node):
+            nonlocal revision
+            second.stdin.write(command(revision, node))
+            second.stdin.flush()
+            new, scene = decode(second.stdout)
+            if new != revision + 1:
+                raise RuntimeError('Session recovery revision mismatch')
+            revision = new
+            return scene
+
+        send(0)
+        paged = send(7)  # The scratch-cue lane is appended after source lanes.
+        cue_ids = [node_id for node_id, node in paged.items() if node['label'] == 'Cue']
+        if len(cue_ids) != 1:
+            raise RuntimeError('Recovered scratch cue is not visible exactly once')
+        cue_id = cue_ids[0]
+        before = send(cue_id)[22]['label']
+        if 'Local cue' not in before:
+            raise RuntimeError('Recovered scratch cue detail is missing')
+
+        send(16)  # Redo the cue move saved before the process exited.
+        after = send(cue_id)[22]['label']
+        if after == before:
+            raise RuntimeError('Persisted Redo did not survive process restart')
+
+        send(12)
+        restored = send(cue_id)[22]['label']
+        if restored != before:
+            raise RuntimeError('Persisted Undo did not restore the pre-Redo cue')
+        second.stdin.close()
+        if second.wait(timeout=10):
+            raise RuntimeError('Session recovery process failed')
+    finally:
+        if second.poll() is None:
+            second.kill()
+            second.wait()
+
+    if path.read_bytes() != source:
+        raise RuntimeError('Session editing changed source evidence')
+    print('session: committed scratch cue and Undo/Redo survive a real process restart')
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--bin-dir', type=Path, required=True)
@@ -140,6 +223,7 @@ def main():
             run(binary, fixture(root,adapter), adapter, adapter != 'stemlab')
         run(binary, static_stem_fixture(root/'export'), 'stemlab', True)
         transport_test(binary, root/'stemlab.json')
+        session_test(binary, root/'stemlab.json', root)
         invalid = root/'invalid.json'
         invalid.write_text('{"schema_version":2}', encoding='utf-8')
         if subprocess.run([str(binary),'--tunemoves-timeline',str(invalid)],input=command(0,0),capture_output=True,timeout=30).returncode == 0:

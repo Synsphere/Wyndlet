@@ -111,3 +111,15 @@ are synthetic, not evidence of any specific song analysis or production render.
 No screenshot or video qualifies this source candidate until those tests run.
 Physical GPU/Windows qualification remains separate. The existing native wire
 and Xpra boundaries stay unchanged.
+
+## Persistent timeline edit sessions
+
+When launched with an explicit `--session` directory, the timeline Cog stores
+source-bound committed edits and bounded Undo/Redo history in alternating,
+checksummed sidecar snapshots. Transient pointer gestures, selection and
+transport state are not persisted. Recovery validates snapshots from newest
+to oldest and falls back to the previous checkpoint when a checksum-valid
+snapshot fails projection or history validation. Each attempt is isolated so
+a rejected snapshot cannot partially mutate the recovered timeline. Existing
+v1 snapshots without history fields remain compatible. Source evidence files
+are never rewritten by session recovery.

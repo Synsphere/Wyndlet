@@ -119,9 +119,9 @@ impl Kind {
 struct Event { start: f64, end: f64, title: String, detail: String, kind: Kind, transferable: bool }
 #[derive(Clone,Copy,Debug,PartialEq,Eq,serde::Serialize)]
 enum TrackRole { Fixed, Midi, Audio, Video }
-#[derive(Debug,serde::Serialize)]
+#[derive(Clone,Debug,serde::Serialize)]
 struct Lane { title: String, events: Vec<Event>, role: TrackRole }
-#[derive(Debug,serde::Serialize)]
+#[derive(Clone,Debug,serde::Serialize)]
 struct Timeline { title: String, clock: String, duration: f64, lanes: Vec<Lane>, edit_step: f64 }
 impl Timeline {
     fn new(title: String, clock: String, duration: f64) -> io::Result<Self> {

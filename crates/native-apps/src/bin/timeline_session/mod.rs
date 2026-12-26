@@ -262,20 +262,36 @@ impl Session {
             match decode(&path) {
                 Ok(snapshot)=>{
                     if snapshot.schema!=SCHEMA || snapshot.source!=source || snapshot.sequence==0 {
-                        return Err(bad("Session schema or source projection changed"));
+                        eprintln!("Ignoring incompatible session slot {slot}: schema or source projection changed");
+                        continue;
                     }
                     snapshots.push(snapshot);
                 },
                 Err(e)=>eprintln!("Ignoring damaged session slot {slot}: {e}"),
             }
         }
+        snapshots.sort_by_key(|snapshot|std::cmp::Reverse(snapshot.sequence));
         let mut sequence=0;
         let mut saved_generation=None;
-        if let Some(snapshot)=snapshots.into_iter().max_by_key(|s|s.sequence) {
-            sequence=snapshot.sequence;
-            snapshot.restore(browser)?;
-            saved_generation=Some(browser.edit_generation);
-        } else if present { return Err(bad("No valid session recovery snapshot")); }
+        let mut restored=false;
+        for snapshot in snapshots {
+            let candidate_sequence=snapshot.sequence;
+            // A checksum-valid snapshot can still contain an invalid projection
+            // or executable Undo/Redo record. Restore into an isolated browser so
+            // a rejected newest slot cannot poison fallback to the prior slot.
+            let mut candidate=Browser::new(browser.timeline.clone());
+            match snapshot.restore(&mut candidate) {
+                Ok(())=>{
+                    *browser=candidate;
+                    sequence=candidate_sequence;
+                    saved_generation=Some(browser.edit_generation);
+                    restored=true;
+                    break;
+                },
+                Err(error)=>eprintln!("Ignoring invalid session snapshot at sequence {candidate_sequence}: {error}"),
+            }
+        }
+        if !restored && present { return Err(bad("No valid session recovery snapshot")); }
         Ok(Self {directory,_lock:lock,source,sequence,saved_generation})
     }
 
@@ -440,6 +456,40 @@ mod tests {
         }
         snapshot.undo.push(change);
         assert!(snapshot.restore(&mut deeply_nested).is_err());
+    }
+
+    #[test]
+    fn falls_back_when_newest_checksum_valid_snapshot_has_invalid_history() {
+        let root=std::env::temp_dir().join(format!("wyndlet-semantic-fallback-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let mut browser=fresh();
+        let mut session=Session::open(&root,"test",&mut browser).unwrap();
+        session.save(&browser).unwrap(); // valid sequence 1 remains as fallback
+
+        browser.selected=Some(Select::Event(0,0));
+        browser.range=Some((3.,5.));
+        browser.split_selected();
+        let mut invalid=Snapshot::capture(&browser,session.source.clone(),2);
+        // This slot has a valid envelope/checksum and committed fragment state,
+        // but the history references an item outside the source projection.
+        invalid.undo.push(Undo::Item((99,0),None,None));
+        let payload=serde_json::to_string(&invalid).unwrap();
+        let envelope=Envelope {
+            checksum:blake3::hash(payload.as_bytes()).to_hex().to_string(),
+            payload,
+        };
+        let bytes=serde_json::to_vec(&envelope).unwrap();
+        fs::write(root.join(SLOTS[(invalid.sequence%2) as usize]),bytes).unwrap();
+        drop(session);
+
+        let mut reopened=fresh();
+        let recovered=Session::open(&root,"test",&mut reopened).unwrap();
+        assert_eq!(recovered.sequence,1);
+        assert_eq!(reopened.timeline.lanes[0].events.len(),1);
+        assert_eq!(reopened.event_times((0,0)),(1.,7.));
+        assert!(reopened.local_times.is_empty());
+        assert!(reopened.undo.is_empty() && reopened.redo.is_empty());
+        drop(recovered);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
