@@ -7,7 +7,8 @@ use wyndlet_surface::{
     spatial_controls::{Axis, ClippedRect3D, ScrollBar3D, ScrollView3D, SmoothScroll3D, SplitPane3D, VirtualStrip3D},
     spatial_graph::{self as graph, Rigid},
     spatial_clip::{self as viewport_clip, ClipRect},
-    spatial_pointer::{Kind, PointerType},
+    spatial_pointer::{Kind, PointerType, Target},
+    spatial_events::{EventPhase, EventTree, UiEvent},
     spatial_pointer_wire::{self as pointer, PointerFrame, Request, RootInput, ScrollRegion, DeltaMode, NavigationKey},
 };
 
@@ -1109,7 +1110,30 @@ fn serve_connection(browser: &mut Browser, mut input: impl io::Read, mut output:
                     if !frame.admitted(scene) || !drag_control(frame.event.target.0) {
                         return Err(invalid("stale or unsupported pointer target"));
                     }
-                    browser.pointer_event(frame,scene,&mut held);
+                    // Logical ancestry is independent of render transforms.
+                    // Use the already-merged dispatcher; reject unsupported
+                    // pointer types in root capture, even for noncancelable events.
+                    let root = Target(pointer::ROOT_INPUT_NODE);
+                    let target = frame.event.target;
+                    let tree = EventTree::new([(root, None), (target, Some(root))])
+                        .map_err(|_| invalid("invalid control event tree"))?;
+                    let event = UiEvent::pointer(frame.event);
+                    let mut reached_target = false;
+                    let result = tree.dispatch(&event, |listener| {
+                        if listener.current_target == root && listener.capture_listener {
+                            let sample = listener.event.sample;
+                            if sample.pointer_type != PointerType::Mouse || !sample.is_primary {
+                                listener.prevent_default();
+                                listener.stop_immediate_propagation();
+                            }
+                        }
+                        if listener.phase == EventPhase::AtTarget && !listener.capture_listener {
+                            reached_target = true;
+                        }
+                    }).ok_or_else(|| invalid("invalid control event dispatch"))?;
+                    if reached_target && !result.default_prevented {
+                        browser.pointer_event(frame,scene,&mut held);
+                    }
                 }
                 Request::Input(frame) => {
                     if !frame.valid() || frame.revision != scene.revision || held.is_some()
