@@ -339,6 +339,7 @@ type TimeRange = (f64,f64);
 #[derive(Clone,Debug)]
 enum Undo { CueLane(usize,Vec<Event>), Item(ItemKey,Option<TimeRange>,Option<Kind>), Track(ItemKey,Option<usize>), Group(Vec<Undo>) }
 const GROUP_TOGGLE:u32=17;
+const OVERLAP_TOGGLE:u32=18;
 const MAX_GROUP_ITEMS:usize=256;
 #[derive(Clone,Copy,Debug)]
 struct ItemDrag { target:u32, key:ItemKey, before:TimeRange, preview:TimeRange, press:f32, resume:bool,
@@ -347,6 +348,7 @@ struct ItemDrag { target:u32, key:ItemKey, before:TimeRange, preview:TimeRange, 
 struct Browser { timeline: Timeline, first: f64, span: f64, cursor:f64, page:usize, selected:Option<Select>, actions:BTreeMap<u32,Select>, transport:Transport, cues:Option<usize>, undo:Vec<Undo>, scrub:Option<Scrub>, track_offset:f64, header_width:u16, track_height:u16, layout_drag:Option<LayoutDrag>,
     local_times:BTreeMap<ItemKey,TimeRange>, local_values:BTreeMap<ItemKey,Kind>, item_drag:Option<ItemDrag>, redo:Vec<Undo>,
     local_lanes:BTreeMap<ItemKey,usize>,
+    group_lanes:BTreeMap<ItemKey,usize>, reject_overlap:bool,
     group:BTreeSet<ItemKey>, group_before:BTreeMap<ItemKey,TimeRange>, group_delta:f64, group_overflow:bool,
     range:Option<(f64,f64)>, loop_enabled:bool, snap_enabled:bool, snap_points:Vec<f64>,
 }
@@ -384,7 +386,7 @@ impl Browser {
         }
         snap_points.sort_by(f64::total_cmp);snap_points.dedup();
         Self {timeline,first:0.,span,cursor:0.,page:0,selected:None,actions:BTreeMap::new(),transport:Transport::new(span),cues:None,undo:vec![],scrub:None,track_offset:0.,header_width:200,track_height:132,layout_drag:None,
-            range:None,loop_enabled:false,snap_enabled:true,snap_points,local_times:BTreeMap::new(),local_values:BTreeMap::new(),item_drag:None,redo:vec![],local_lanes:BTreeMap::new(),
+            range:None,loop_enabled:false,snap_enabled:true,snap_points,local_times:BTreeMap::new(),local_values:BTreeMap::new(),item_drag:None,redo:vec![],local_lanes:BTreeMap::new(),group_lanes:BTreeMap::new(),reject_overlap:false,
             group:BTreeSet::new(),group_before:BTreeMap::new(),group_delta:0.,group_overflow:false}
     }
     fn clamp(&mut self) { self.span=self.span.clamp(self.timeline.duration.min(0.05),self.timeline.duration); self.first=self.first.clamp(0.,(self.timeline.duration-self.span).max(0.)); }
@@ -560,9 +562,18 @@ impl Browser {
     fn shifted(&self,times:TimeRange)->TimeRange {
         ((times.0+self.group_delta).clamp(0.,self.timeline.duration),(times.1+self.group_delta).clamp(0.,self.timeline.duration))
     }
-    fn event_lane(&self,key:ItemKey)->usize {
-        if let Some(d)=self.item_drag.filter(|d|d.key==key && d.cross_track) {return d.preview_lane;}
+    fn committed_lane(&self,key:ItemKey)->usize {
         self.local_lanes.get(&key).copied().unwrap_or(key.0)
+    }
+    fn committed_times(&self,key:ItemKey)->TimeRange {
+        self.local_times.get(&key).copied().unwrap_or_else(|| {
+            let e=&self.timeline.lanes[key.0].events[key.1];(e.start,e.end)
+        })
+    }
+    fn event_lane(&self,key:ItemKey)->usize {
+        if let Some(&lane)=self.group_lanes.get(&key) {return lane;}
+        if let Some(d)=self.item_drag.filter(|d|d.key==key && d.cross_track) {return d.preview_lane;}
+        self.committed_lane(key)
     }
     fn compatible_lane(&self,key:ItemKey,destination:usize)->bool {
         let Some(lane)=self.timeline.lanes.get(destination) else {return false;};
@@ -579,16 +590,62 @@ impl Browser {
         let lane=destination as usize;
         self.compatible_lane(key,lane).then_some(lane)
     }
+    fn group_destinations(&self,delta:f32)->Option<BTreeMap<ItemKey,usize>> {
+        if !delta.is_finite() {return None;}
+        let unchanged=(f64::from(delta)/f64::from(self.track_pitch())).round()==0.;
+        self.group_before.keys().map(|&key| {
+            let from=self.committed_lane(key);
+            let lane=if unchanged {Some(from)}else{self.lane_at_delta(key,from,delta)}?;
+            Some((key,lane))
+        }).collect()
+    }
+    fn media_clip(&self,key:ItemKey)->bool {
+        let source=&self.timeline.lanes[key.0];
+        let e=&source.events[key.1];
+        e.transferable && matches!(source.role,TrackRole::Audio|TrackRole::Video) && matches!(e.kind,Kind::Block)
+    }
+    // Half-open intervals: touching edits are valid. Existing overlaps between
+    // stationary clips are not a reason to reject an unrelated movement.
+    // Check all affected destination lanes, including offscreen items.
+    fn collision_free(&self,proposed:&BTreeMap<ItemKey,(usize,TimeRange)>)->bool {
+        if !self.reject_overlap {return true;}
+        let changed:BTreeSet<_>=proposed.iter().filter_map(|(&key,&(lane,times))| {
+            (self.media_clip(key) && (lane!=self.committed_lane(key) || times!=self.committed_times(key))).then_some(key)
+        }).collect();
+        if changed.is_empty() {return true;}
+        let affected:BTreeSet<_>=changed.iter().map(|key|proposed[key].0).collect();
+        let mut intervals:BTreeMap<usize,Vec<(f64,f64,bool)>>=BTreeMap::new();
+        for (l,lane) in self.timeline.lanes.iter().enumerate() {
+            for i in 0..lane.events.len() {
+                let key=(l,i);
+                if !self.media_clip(key) {continue;}
+                let (destination,(a,b))=proposed.get(&key).copied().unwrap_or_else(||(self.committed_lane(key),self.committed_times(key)));
+                if affected.contains(&destination) && b>a {
+                    intervals.entry(destination).or_default().push((a,b,changed.contains(&key)));
+                }
+            }
+        }
+        for lane in intervals.values_mut() {
+            lane.sort_by(|a,b|a.0.total_cmp(&b.0));
+            let (mut all_end,mut changed_end)=(f64::NEG_INFINITY,f64::NEG_INFINITY);
+            for &(start,end,moving) in lane.iter() {
+                // A small tolerance absorbs floating-point clock arithmetic.
+                if (moving && all_end>start+1e-9) || (!moving && changed_end>start+1e-9) {return false;}
+                all_end=all_end.max(end);
+                if moving {changed_end=changed_end.max(end);}
+            }
+        }
+        true
+    }
     // Only overrides need an incoming index. Unmoved items stay in the
     // immutable source lane; neither sorting nor reparenting changes keys.
     fn incoming_items(&self)->BTreeMap<usize,Vec<ItemKey>> {
         let mut incoming:BTreeMap<usize,Vec<ItemKey>>=BTreeMap::new();
-        for &key in self.local_lanes.keys() {
+        let mut keys:BTreeSet<_>=self.local_lanes.keys().chain(self.group_lanes.keys()).copied().collect();
+        if let Some(d)=self.item_drag.filter(|d|d.cross_track) {keys.insert(d.key);}
+        for key in keys {
             let lane=self.event_lane(key);
             if lane!=key.0 {incoming.entry(lane).or_default().push(key);}
-        }
-        if let Some(d)=self.item_drag.filter(|d|d.cross_track && !self.local_lanes.contains_key(&d.key)) {
-            if d.preview_lane!=d.key.0 {incoming.entry(d.preview_lane).or_default().push(d.key);}
         }
         incoming
     }
@@ -657,25 +714,37 @@ impl Browser {
     }
     fn finish_item_drag(&mut self,cancel:bool,resume:bool) {
         let Some(d)=self.item_drag.take() else {return;};
+        let destinations=std::mem::take(&mut self.group_lanes);
         if !self.group_before.is_empty() {
             let before=std::mem::take(&mut self.group_before);
-            if !cancel && self.group_delta!=0. {
+            let lane_changed=destinations.iter().any(|(&key,&lane)|lane!=self.committed_lane(key));
+            if !cancel && d.valid_destination && (self.group_delta!=0. || lane_changed) {
                 let mut changes=Vec::new();
-                if let Some(l)=self.cues.filter(|l|before.keys().any(|k|k.0==*l)) {
-                    changes.push(Undo::CueLane(l,self.timeline.lanes[l].events.clone()));
+                if self.group_delta!=0. {
+                    if let Some(l)=self.cues.filter(|l|before.keys().any(|k|k.0==*l)) {
+                        changes.push(Undo::CueLane(l,self.timeline.lanes[l].events.clone()));
+                    }
                 }
                 for (key,times) in before {
                     let shifted=self.shifted(times);
                     if self.cues==Some(key.0) {
-                        let e=&mut self.timeline.lanes[key.0].events[key.1];
-                        e.start=shifted.0;e.end=shifted.1;e.detail=format!("Local cue {:.6}s",e.start);
+                        if shifted!=times {
+                            let e=&mut self.timeline.lanes[key.0].events[key.1];
+                            e.start=shifted.0;e.end=shifted.1;e.detail=format!("Local cue {:.6}s",e.start);
+                        }
                     } else {
-                        let e=&self.timeline.lanes[key.0].events[key.1];
-                        let old=if shifted==(e.start,e.end) {self.local_times.remove(&key)} else {self.local_times.insert(key,shifted)};
-                        changes.push(Undo::Item(key,old,self.local_values.get(&key).copied()));
+                        if shifted!=times {
+                            let e=&self.timeline.lanes[key.0].events[key.1];
+                            let old=if shifted==(e.start,e.end) {self.local_times.remove(&key)} else {self.local_times.insert(key,shifted)};
+                            changes.push(Undo::Item(key,old,self.local_values.get(&key).copied()));
+                        }
+                        if let Some(&lane)=destinations.get(&key).filter(|&&lane|lane!=self.committed_lane(key)) {
+                            let old=if lane==key.0 {self.local_lanes.remove(&key)}else{self.local_lanes.insert(key,lane)};
+                            changes.push(Undo::Track(key,old));
+                        }
                     }
                 }
-                self.push_undo(Undo::Group(changes));
+                if !changes.is_empty() {self.push_undo(Undo::Group(changes));}
             }
             self.group_delta=0.;
         } else if !cancel && d.valid_destination && (d.preview!=d.before || d.preview_kind!=d.before_kind || d.preview_lane!=d.before_lane) {
@@ -718,7 +787,7 @@ impl Browser {
                 }
                 let resume=self.transport.playing();self.transport.pause();
                 let before_lane=self.event_lane(key);
-                let cross_track=target==MOVE_ITEM && sample.modifiers&1!=0 && !self.group_active();
+                let cross_track=target==MOVE_ITEM && sample.modifiers&1!=0;
                 self.item_drag=Some(ItemDrag {target,key,before,preview:before,press:g.offset[0],resume,
                     before_kind,preview_kind:before_kind,press_y:g.offset[1],before_lane,preview_lane:before_lane,cross_track,valid_destination:true});
             }
@@ -729,20 +798,36 @@ impl Browser {
         }
         if let (Some(g),Some(d))=(frame.geometry,self.item_drag) {
             let delta=g.offset[0]-d.press;
-            let (preview,kind)=if !self.group_before.is_empty() {
+            let dy=g.offset[1]-d.press_y;
+            let grouped=!self.group_before.is_empty();
+            let (preview,kind,destination)=if grouped {
                 self.group_delta=self.group_shift(d.before,delta);
-                (self.shifted(d.before),d.before_kind)
-            } else if d.cross_track {
-                (self.item_preview(d.before,delta),d.before_kind)
-            } else if d.target==MOVE_ITEM {
-                (self.item_preview(d.before,delta),d.before_kind.vertical(g.offset[1]-d.press_y,self.track_height))
-            } else {(self.trim_preview(d.target,d.before,delta),d.before_kind)};
-            let destination=if d.cross_track {self.lane_at_delta(d.key,d.before_lane,g.offset[1]-d.press_y)}else{Some(d.before_lane)};
+                let lanes=if d.cross_track {self.group_destinations(dy)}else{
+                    Some(self.group_before.keys().map(|&key|(key,self.committed_lane(key))).collect())
+                };
+                let valid=lanes.filter(|lanes| {
+                    let proposed=self.group_before.iter().map(|(&key,&times)|(key,(lanes[&key],self.shifted(times)))).collect();
+                    self.collision_free(&proposed)
+                });
+                let destination=valid.as_ref().map(|lanes|lanes[&d.key]);
+                self.group_lanes=valid.unwrap_or_default();
+                if destination.is_none() {self.group_delta=0.;}
+                (self.shifted(d.before),d.before_kind,destination)
+            } else {
+                let (preview,kind)=if d.cross_track {
+                    (self.item_preview(d.before,delta),d.before_kind)
+                } else if d.target==MOVE_ITEM {
+                    (self.item_preview(d.before,delta),d.before_kind.vertical(dy,self.track_height))
+                } else {(self.trim_preview(d.target,d.before,delta),d.before_kind)};
+                let destination=if d.cross_track {self.lane_at_delta(d.key,d.before_lane,dy)}else{Some(d.before_lane)};
+                let destination=destination.filter(|&lane|d.target!=MOVE_ITEM || self.collision_free(&BTreeMap::from([(d.key,(lane,preview))])));
+                (preview,kind,destination)
+            };
             if let Some(active)=&mut self.item_drag {
                 active.valid_destination=destination.is_some();
                 active.preview_lane=destination.unwrap_or(d.before_lane);
                 active.preview=if destination.is_some(){preview}else{d.before};
-                active.preview_kind=kind;
+                active.preview_kind=if destination.is_some(){kind}else{d.before_kind};
             }
         }
         if e.kind==PointerKind::Up {self.finish_item_drag(false,true);}
@@ -907,6 +992,7 @@ impl Browser {
             SNAP_TOGGLE=>self.snap_enabled=!self.snap_enabled,
             RANGE_CLEAR=>{self.clear_range();self.clear_group();},
             GROUP_TOGGLE=>self.toggle_group(),
+            OVERLAP_TOGGLE=>self.reject_overlap=!self.reject_overlap,
             9=>{
                 self.clear_group();
                 if self.cues.is_none() && self.timeline.lanes.len()<MAX_LANES {self.cues=Some(self.timeline.lanes.len());self.timeline.lanes.push(Lane{title:"Scratch cues".into(),events:vec![],role:TrackRole::Fixed});}
@@ -963,7 +1049,7 @@ impl Browser {
         // Reserve the footer including redo, both trim controls, and a
         // fallback move handle even if the selected body moves offscreen.
         let slots=rows.len();
-        let available=wire::MAX_NODES.saturating_sub(nodes.len()+8+can_move as usize+2*can_trim as usize+slots);
+        let available=wire::MAX_NODES.saturating_sub(nodes.len()+9+can_move as usize+2*can_trim as usize+slots);
         let bins=(available/slots.max(1)).min(BINS);
         let incoming=self.incoming_items();
         for (slot,(li,y)) in rows.into_iter().enumerate() {
@@ -1023,7 +1109,9 @@ impl Browser {
                 }
             }
         }
-        let detail=if self.group_active() {
+        let detail=if self.item_drag.is_some_and(|d|!d.valid_destination) {
+            "INVALID DROP: TRACK OR OVERLAP | RELEASE CANCELS".into()
+        } else if self.group_active() {
             format!("GROUP {} ITEMS | MOVE TOGETHER | DELTA {:+.6}s",self.group.len(),self.group_delta)
         } else {match &self.selected {
             Some(Select::Event(l,i))=>{
@@ -1065,7 +1153,8 @@ impl Browser {
                 nodes.push(solid(id,[control_x+i as u16*130,458,120,42],title,if active{GOLD}else{CONTROL},true,18,0));
             }
         }
-        nodes.push(solid(23,[10,510,335,40],&format!("{:.2}-{:.2}s / track {} / page {}",self.first,last,self.track_offset as usize/usize::from(self.track_pitch())+1,self.page+1),DARK,false,8,0));
+        nodes.push(solid(23,[10,510,215,40],&format!("{:.2}-{:.2}s / track {}",self.first,last,self.track_offset as usize/usize::from(self.track_pitch())+1),DARK,false,8,0));
+        nodes.push(solid(OVERLAP_TOGGLE,[235,510,110,40],if self.reject_overlap {"NO OVERLAP"}else{"OVERLAP OK"},if self.reject_overlap{GOLD}else{CONTROL},true,18,0));
         let cue_selected=matches!((&self.selected,self.cues),(Some(Select::Event(l,_)),Some(c)) if *l==c);
         for (i,(id,title)) in [(8,if self.transport.playing(){"PAUSE"}else{"PLAY"}),(9,"ADD CUE"),(10,"CUE -"),(11,"CUE +"),(12,"UNDO"),(REDO,"REDO")].into_iter().enumerate(){
             let enabled=match id{10|11=>cue_selected&&!self.group_active(),12=>!self.undo.is_empty(),REDO=>!self.redo.is_empty(),_=>true};
@@ -1132,6 +1221,36 @@ fn main()->io::Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn group_transfer_and_collision_policy_are_atomic() {
+        let mut t=Timeline::new("Group tracks".into(),"Seconds".into(),10.).unwrap();
+        t.edit_step=0.01;
+        t.typed_lane("Video A",vec![event(1.,2.,"A","Source",Kind::Block),event(3.,4.,"B","Source",Kind::Block)],TrackRole::Video).unwrap();
+        t.typed_lane("Video B",vec![event(5.,6.,"Stationary","Source",Kind::Block)],TrackRole::Video).unwrap();
+        t.typed_lane("MIDI",vec![],TrackRole::Midi).unwrap();
+        let mut b=Browser::new(t);b.snap_enabled=false;b.range=Some((0.5,4.5));b.toggle_group();
+        assert_eq!(b.group.len(),2);b.activate(OVERLAP_TOGGLE);
+        let frame=|kind,button,buttons,offset,modifiers|PointerFrame {revision:2,event:wyndlet_surface::spatial_pointer::Event {
+            kind,target:Target(MOVE_ITEM),related_target:None,sample:wyndlet_surface::spatial_pointer::Sample {pointer_id:1,pointer_type:PointerType::Mouse,is_primary:true,
+            client:[0.;2],canvas:[0.;2],button,buttons,pressure:if buttons==0 {0.}else{0.5},width:1.,height:1.,tilt_x:0,tilt_y:0,twist:0,modifiers,timestamp_ms:0.}},
+            geometry:Some(pointer::HitGeometry {offset,position:[0.;3],normal:[0.,0.,1.]})};
+        let pitch=f32::from(b.track_pitch());let down=frame(PointerKind::Down,0,1,[5.,5.],1);
+        assert!(down.admitted(&b.scene(2)));b.pointer(down);
+        b.pointer(frame(PointerKind::Move,-1,1,[161.,5.+pitch],0)); // B overlaps stationary clip
+        assert!(!b.item_drag.unwrap().valid_destination);assert_eq!(b.event_lane((0,0)),0);
+        b.pointer(frame(PointerKind::Up,0,0,[161.,5.+pitch],0));assert!(b.undo.is_empty());
+        b.pointer(down);b.pointer(frame(PointerKind::Up,0,0,[5.,5.+2.*pitch],0));assert!(b.undo.is_empty());
+        b.pointer(down);b.pointer(frame(PointerKind::Move,-1,1,[83.,5.+pitch],0)); // B touches at 5
+        assert_eq!(b.event_lane((0,0)),1);assert_eq!(b.event_lane((0,1)),1);assert_eq!(b.event_times((0,1)),(4.,5.));
+        assert!(b.local_lanes.is_empty());b.scene(3).validate().unwrap();
+        b.pointer(frame(PointerKind::Cancel,-1,0,[83.,5.+pitch],0));assert!(b.local_lanes.is_empty()&&b.undo.is_empty());
+        b.pointer(down);b.pointer(frame(PointerKind::Up,0,0,[83.,5.+pitch],0));
+        assert_eq!(b.local_lanes.len(),2);assert_eq!(b.undo.len(),1);assert_eq!(b.event_times((0,0)),(2.,3.));
+        b.activate(12);assert!(b.local_lanes.is_empty()&&b.local_times.is_empty());
+        b.activate(REDO);assert_eq!(b.event_lane((0,1)),1);assert_eq!(b.event_times((0,1)),(4.,5.));
+        assert_eq!(b.timeline.lanes[0].events[1].start,3.);b.scene(4).validate().unwrap();
+    }
 
     #[test]
     fn cross_track_drag_preserves_source_key_and_rejects_wrong_role() {
