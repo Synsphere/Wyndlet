@@ -4,6 +4,7 @@
 use std::io::{self, Read, Write};
 
 pub mod attachment;
+pub mod admitted_xpra;
 pub mod multiplex;
 pub mod metadata;
 pub mod scene;

@@ -90,7 +90,7 @@ Gate: protocol/codec and failure coverage, cross-platform input/visual acceptanc
 ## M7 — Synsphere spatial workspaces and extensions
 
 - Spatial grouping by workspace, agent, host and session, explicit connection/read-only/approval states.
-- Existing authenticated native Syn remote routes and operator admission rather than competing transport. Optional native Potbot panels; retain PyQt and web frontends.
+- Existing authenticated native Syn remote routes and operator admission rather than competing transport. Native Potbot panels; retire PyQt only after equivalent live acceptance, retain the web frontend for remote use.
 - Custom glTF containers/curved surfaces, optional physics, multi-monitor, accessibility and OpenXR after desktop ergonomics.
 
 Gate: real two-host remote acceptance, resource budgets, scope isolation, reconnect safety and deployment documentation. VR and arbitrary native OS hosting are optional separately qualified extensions.
