@@ -8,6 +8,7 @@ pub mod multiplex;
 pub mod metadata;
 pub mod scene;
 pub mod spatial_graph;
+pub mod spatial_controls;
 pub mod spatial_motion;
 pub mod spatial_pointer;
 pub mod spatial_pointer_wire;

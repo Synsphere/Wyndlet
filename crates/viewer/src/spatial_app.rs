@@ -305,6 +305,8 @@ impl SpatialApp {
         let region = match node {
             200..=206 | 220..=226 | 240..=242 => ScrollRegion::Tree,
             21 | 100..=107 => ScrollRegion::Gallery,
+            id if id == pointer::DRAG_CONTROL_BASE + 2 => ScrollRegion::Tree,
+            id if id == pointer::DRAG_CONTROL_BASE + 3 => ScrollRegion::Gallery,
             _ => return false,
         };
         app.queue_input(RootInput::Wheel { region, mode, delta, client, modifiers });
