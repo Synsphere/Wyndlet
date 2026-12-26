@@ -3,6 +3,65 @@
 use crate::spatial_ui::Preview;
 use std::ops::Range;
 
+/// A bounded, pointer-anchored menu in logical canvas coordinates. Prefer
+/// the lower/right side of the anchor, flip at edges, then clamp. The caller
+/// supplies a foreground transform and allocates one solid per action.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PopupMenu3D {
+    rect: [u16; 4],
+    row_height: u16,
+    gap: u16,
+    rows: u16,
+}
+impl PopupMenu3D {
+    pub fn place(anchor: [f32; 2], viewport: [u16; 4], item: [u16; 2], rows: u16, gap: u16) -> Option<Self> {
+        let [x,y,w,h] = viewport;
+        let [width,row_height] = item;
+        if anchor.iter().any(|v| !v.is_finite()) || rows == 0 || width < 10 || row_height < 10 { return None; }
+        let height = row_height.checked_mul(rows)?.checked_add(gap.checked_mul(rows-1)?)?;
+        let right = x.checked_add(w)?;
+        let bottom = y.checked_add(h)?;
+        if width > w || height > h { return None; }
+        let place_axis = |p: f32, low: u16, high: u16, size: u16| {
+            let p = p.clamp(f32::from(low),f32::from(high));
+            let size_f = f32::from(size);
+            let start = if p+8.+size_f <= f32::from(high) { p+8. } else { p-8.-size_f };
+            start.round().clamp(f32::from(low), f32::from(high-size)) as u16
+        };
+        Some(Self {rect:[place_axis(anchor[0],x,right,width),place_axis(anchor[1],y,bottom,height),width,height],row_height,gap,rows})
+    }
+    pub fn bounds(self) -> [u16; 4] { self.rect }
+    pub fn row(self, index: u16) -> Option<[u16; 4]> {
+        if index >= self.rows { return None; }
+        let [x,y,w,_]=self.rect;
+        let offset = u32::from(index)*(u32::from(self.row_height)+u32::from(self.gap));
+        Some([x, u16::try_from(u32::from(y)+offset).ok()?, w, self.row_height])
+    }
+}
+
+#[cfg(test)]
+mod popup_tests {
+    use super::*;
+    #[test]
+    fn popup_flips_clamps_and_rows_remain_inside_viewport() {
+        for x in [-1000.,0.,10.,500.,989.,1000.,10000.] {
+            for y in [-1000.,0.,8.,280.,549.,560.,10000.] {
+                let p=PopupMenu3D::place([x,y],[10,8,980,542],[214,36],3,4).unwrap();
+                let [x,y,w,h]=p.bounds();
+                assert!(x>=10 && y>=8 && x+w<=990 && y+h<=550);
+                assert_eq!(h,116);
+                for i in 0..3 { assert_eq!(p.row(i),Some([x,y+i*40,w,36])); }
+                assert_eq!(p.row(3),None);
+            }
+        }
+        assert_eq!(PopupMenu3D::place([20.,20.],[10,8,980,542],[214,36],3,4).unwrap().bounds(),[28,28,214,116]);
+        assert_eq!(PopupMenu3D::place([980.,540.],[10,8,980,542],[214,36],3,4).unwrap().bounds(),[758,416,214,116]);
+        assert!(PopupMenu3D::place([f32::NAN,0.],[0,0,100,100],[20,20],3,4).is_none());
+        assert!(PopupMenu3D::place([0.,0.],[0,0,100,100],[20,20],u16::MAX,4).is_none());
+        assert!(PopupMenu3D::place([0.,0.],[0,0,100,100],[20,20],0,4).is_none());
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScrollView3D {
     pub total: usize,

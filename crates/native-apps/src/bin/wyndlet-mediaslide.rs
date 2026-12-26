@@ -134,13 +134,14 @@ struct View {
     scroll_tick: Option<Instant>,
     renderer_clip: bool,
     context_menu: bool,
+    context_anchor: [f32; 2],
 }
 impl Default for View {
     fn default() -> Self {
         Self { tree: true, options: false, info: false, nav_hidden: false,
             stage_hidden: false, stage_full: false, size: 1, spacing: 1, sort: Sort::default(),
             tree_edge: 252, info_width: 180, gallery_offset: None, gallery_smooth: None,
-            visible_gallery: Vec::new(), scroll_tick: None, renderer_clip: false, context_menu: false }
+            visible_gallery: Vec::new(), scroll_tick: None, renderer_clip: false, context_menu: false, context_anchor: [0.;2] }
     }
 }
 #[derive(Default)]
@@ -679,6 +680,9 @@ impl Browser {
                 321 if menu => {self.view.info=true;self.view.stage_full=false;self.view.gallery_smooth=None;return;}
                 323 if menu => return,
                 320 | 321 | 323 => return,
+                // An outside activation dismisses the menu without also
+                // navigating or selecting a different item.
+                _ if menu => return,
                 _=>{}
             }
             self.stop_scroll();
@@ -781,12 +785,7 @@ impl Browser {
         // Navigation and view controls share the toolbar to stay within the
         // bounded scene budget. They are native solid activation targets.
         let nav_height = if self.view.nav_hidden { 32 } else { 48 };
-        // Context actions replace (never overlay) the existing navigation row.
-        // Three actions fit every original toolbar's node budget.
-        let toolbar = if self.view.context_menu {
-            vec![(320,"OPEN SELECTED".into(),self.selected.is_some(),false),
-                (321,"SHOW INFO".into(),true,false),(323,"CLOSE MENU".into(),true,false)]
-        } else if self.view.nav_hidden {
+        let toolbar = if self.view.nav_hidden {
             vec![(28, "SHOW NAV".into(), true, false), (13, "TREE".into(), !full, tree_visible), (19, "EXPAND / EXIT".into(), stage, full)]
         } else if self.view.options {
             vec![(14, "BROWSE".into(), true, false),
@@ -1065,6 +1064,33 @@ impl Browser {
                 nodes.push(node(241,[14+button_w,bottom-34,button_w,32],"TREE DOWN",CARD,self.tree.offset+visible<flat.len(),12));
             }
         }
+        if self.view.context_menu {
+            use wyndlet_surface::spatial_controls::PopupMenu3D;
+            let menu=PopupMenu3D::place(self.view.context_anchor,[10,8,980,542],[214,36],3,4)
+                .expect("bounded finite context menu anchor");
+            // Do not change the grid shape, item-slot mapping or tree budget.
+            // When full, reclaim only redundant footer actions: first/last
+            // have keyboard equivalents, and Open is in the menu itself.
+            for id in [8,29,30] {
+                if nodes.len()+3<=wire::MAX_NODES {break;}
+                nodes.retain(|n|n.id!=id);
+            }
+            // Suppress background drag gestures while the menu owns input.
+            for n in &mut nodes {
+                if drag_control(n.id) {n.actionable=false;}
+            }
+            // Actual front-facing solid controls, no raster overlay. Locally
+            // bounded to Z=100, translated to the front of the Cog volume.
+            const MENU_GROUP:u32=1300;
+            groups.push(Group {id:MENU_GROUP,parent:0,pivot:[0;3],translation:[0,0,80],angles:[0;3]});
+            for (i,(id,title,enabled)) in [(320,"OPEN SELECTED",self.selected.is_some()),(321,"SHOW INFO",true),(323,"CLOSE MENU",true)].into_iter().enumerate() {
+                let mut action=node(id,menu.row(i as u16).unwrap(),title,if id==320 {ACTIVE} else {CARD},enabled,12);
+                action.parent=MENU_GROUP;
+                action.elevation=88;
+                nodes.push(action);
+            }
+            debug_assert!(nodes.len()<=wire::MAX_NODES);
+        }
         Scene { revision, groups, nodes }
     }
 
@@ -1165,8 +1191,14 @@ impl MouseEvents {
             let path=browser.view.visible_gallery.get((target.0-100) as usize)
                 .and_then(|&i|browser.entries.get(i)).map(|entry|entry.path.clone());
             if let Some(path)=path {
+                // A new right-click retargets an already open menu. Keep the
+                // actual rest-space intersection, not the recycled slot ID.
+                browser.view.context_menu=false;
                 browser.activate(target.0);
-                if browser.selected_path().as_ref()==Some(&path) {browser.view.context_menu=true;}
+                if browser.selected_path().as_ref()==Some(&path) {
+                    browser.view.context_anchor=canvas;
+                    browser.view.context_menu=true;
+                }
             }
         }
         self.last_click=None;
@@ -1217,7 +1249,9 @@ impl MouseEvents {
                 && (point[0]-client[0]).hypot(point[1]-client[1])<=4.));
         let click=UiEvent {kind:EventKind::Click,target,related_target:None,sample,detail:if double {2} else {1}};
         if !tree.dispatch(&click, |_| {}).is_some_and(|r|!r.default_prevented) {return Ok(());}
+        let dismissing=browser.view.context_menu && !matches!(target.0,320|321|323);
         browser.activate(target.0);
+        if dismissing {self.last_click=None;return Ok(());}
         if let Some(path)=path.filter(|p|browser.selected_path().as_ref()==Some(p)) {
             if double {
                 let dbl=UiEvent {kind:EventKind::DoubleClick,..click};
@@ -1360,6 +1394,13 @@ mod tests {
             let scene=wire::read_scene(&mut stream).unwrap();
             assert_eq!(scene.revision,revision);
             assert_eq!(scene.nodes.iter().any(|n|n.id==320),revision==3);
+            if revision==3 {
+                assert!(scene.nodes.iter().any(|n|n.id==1)); // original toolbar remains
+                let popup=scene.nodes.iter().find(|n|n.id==320).unwrap();
+                assert_eq!(popup.rect,[28,28,214,36]);
+                assert_eq!(popup.elevation,88);
+                assert!(scene.groups.iter().any(|g|g.id==popup.parent && g.translation==[0,0,80]));
+            }
             scene.validate().unwrap();
         }
         assert!(stream.is_empty());
@@ -1368,6 +1409,46 @@ mod tests {
         browser.activate(320);
         assert_eq!(browser.directory,browser.root.join("album"));
         assert!(!browser.view.context_menu);
+    }
+    #[test]
+    fn floating_menu_preserves_gallery_slots_and_scene_budgets() {
+        let fixture=Fixture::new();
+        for i in 0..40 {fs::create_dir(fixture.0.join(format!("album-{i:02}"))).unwrap();}
+        let mut browser=Browser::new(fixture.0.clone()).unwrap();
+        browser.select(0);
+        for mode in MODES {
+            browser.set_mode(mode);
+            for size in 0..=2 {
+                browser.view.size=size;
+                for flags in 0..16 {
+                    browser.view.tree=flags&1!=0; browser.view.info=flags&2!=0;
+                    browser.view.nav_hidden=flags&4!=0; browser.view.options=flags&8!=0;
+                    browser.view.context_menu=false;
+                    let before=browser.scene(1);
+                    let slots=browser.view.visible_gallery.clone();
+                    for anchor in [[10.,8.],[990.,550.],[500.,280.]] {
+                        browser.view.context_anchor=anchor;
+                        browser.view.context_menu=true;
+                        let scene=browser.scene(2);
+                        scene.validate().unwrap();
+                        assert_eq!(browser.view.visible_gallery,slots);
+                        assert!(scene.nodes.len()<=wire::MAX_NODES);
+                        assert!(scene.groups.len()<graph::MAX_GROUPS); // CAP1 adds one marker
+                        assert_eq!(scene.nodes.iter().filter(|n|matches!(n.id,320|321|323)).count(),3);
+                        for n in before.nodes.iter().filter(|n|(100..=111).contains(&n.id)) {
+                            let card=scene.nodes.iter().find(|c|c.id==n.id).unwrap();
+                            assert_eq!(card.rect,n.rect);
+                        }
+                        assert!(!scene.nodes.iter().any(|n|drag_control(n.id) && n.actionable));
+                    }
+                    let selected=browser.selected_path();
+                    browser.activate(1); // outside action dismisses, not navigates
+                    assert!(!browser.view.context_menu);
+                    assert_eq!(browser.mode,mode);
+                    assert_eq!(browser.selected_path(),selected);
+                }
+            }
+        }
     }
     #[test]
     fn mouse_notice_rejects_stale_recycled_slot() {
