@@ -340,6 +340,8 @@ type TimeRange = (f64,f64);
 enum Undo { CueLane(usize,Vec<Event>), Item(ItemKey,Option<TimeRange>,Option<Kind>), Track(ItemKey,Option<usize>), Group(Vec<Undo>) }
 const GROUP_TOGGLE:u32=17;
 const OVERLAP_TOGGLE:u32=18;
+const SPLIT_RANGE:u32=19;
+const MAX_FRAGMENTS:usize=256;
 const MAX_GROUP_ITEMS:usize=256;
 #[derive(Clone,Copy,Debug)]
 struct ItemDrag { target:u32, key:ItemKey, before:TimeRange, preview:TimeRange, press:f32, resume:bool,
@@ -348,6 +350,8 @@ struct ItemDrag { target:u32, key:ItemKey, before:TimeRange, preview:TimeRange, 
 struct Browser { timeline: Timeline, first: f64, span: f64, cursor:f64, page:usize, selected:Option<Select>, actions:BTreeMap<u32,Select>, transport:Transport, cues:Option<usize>, undo:Vec<Undo>, scrub:Option<Scrub>, track_offset:f64, header_width:u16, track_height:u16, layout_drag:Option<LayoutDrag>,
     local_times:BTreeMap<ItemKey,TimeRange>, local_values:BTreeMap<ItemKey,Kind>, item_drag:Option<ItemDrag>, redo:Vec<Undo>,
     local_lanes:BTreeMap<ItemKey,usize>,
+    // Append-only fragment keys retain their immutable root source identity.
+    fragment_sources:BTreeMap<ItemKey,ItemKey>,
     group_lanes:BTreeMap<ItemKey,usize>, reject_overlap:bool,
     ripple:bool, overwrite:bool, ripple_preview:BTreeMap<ItemKey,TimeRange>,
     group:BTreeSet<ItemKey>, group_before:BTreeMap<ItemKey,TimeRange>, group_delta:f64, group_overflow:bool,
@@ -387,7 +391,7 @@ impl Browser {
         }
         snap_points.sort_by(f64::total_cmp);snap_points.dedup();
         Self {timeline,first:0.,span,cursor:0.,page:0,selected:None,actions:BTreeMap::new(),transport:Transport::new(span),cues:None,undo:vec![],scrub:None,track_offset:0.,header_width:200,track_height:132,layout_drag:None,
-            range:None,loop_enabled:false,snap_enabled:true,snap_points,local_times:BTreeMap::new(),local_values:BTreeMap::new(),item_drag:None,redo:vec![],local_lanes:BTreeMap::new(),group_lanes:BTreeMap::new(),reject_overlap:false,ripple:false,overwrite:false,ripple_preview:BTreeMap::new(),
+            range:None,loop_enabled:false,snap_enabled:true,snap_points,local_times:BTreeMap::new(),local_values:BTreeMap::new(),item_drag:None,redo:vec![],local_lanes:BTreeMap::new(),fragment_sources:BTreeMap::new(),group_lanes:BTreeMap::new(),reject_overlap:false,ripple:false,overwrite:false,ripple_preview:BTreeMap::new(),
             group:BTreeSet::new(),group_before:BTreeMap::new(),group_delta:0.,group_overflow:false}
     }
     fn clamp(&mut self) { self.span=self.span.clamp(self.timeline.duration.min(0.05),self.timeline.duration); self.first=self.first.clamp(0.,(self.timeline.duration-self.span).max(0.)); }
@@ -692,6 +696,43 @@ impl Browser {
             }
         }
         Some(result)
+    }
+    // Select a media clip after defining a ruler range. Its left edge is
+    // the razor position, already expressed in the source timeline clock.
+    fn split_target(&self)->Option<(ItemKey,f64)> {
+        let key=self.selected_item()?;
+        if self.group_active() || !self.media_clip(key) || self.fragment_sources.len()>=MAX_FRAGMENTS
+            || self.timeline.lanes.iter().map(|lane|lane.events.len()).sum::<usize>()>=MAX_EVENTS {return None;}
+        let cut=self.range?.0;
+        let (start,end)=self.committed_times(key);
+        let step=self.timeline.edit_step;
+        (cut.is_finite() && cut>start && cut<end && cut-start+1e-9>=step && end-cut+1e-9>=step).then_some((key,cut))
+    }
+    fn split_selected(&mut self) {
+        let Some((key,cut))=self.split_target() else {return;};
+        let (start,end)=self.committed_times(key);
+        let lane=self.committed_lane(key);
+        let source=self.fragment_sources.get(&key).copied().unwrap_or(key);
+        // The original record and its source metadata are never shortened.
+        // Create an append-only sibling, then project both visible intervals.
+        let copy=self.timeline.lanes[key.0].events[key.1].clone();
+        let fragment=(key.0,self.timeline.lanes[key.0].events.len());
+        self.timeline.lanes[key.0].events.push(copy);
+        self.fragment_sources.insert(fragment,source);
+        let previous=self.local_times.insert(key,(start,cut));
+        self.local_times.insert(fragment,(cut,end));
+        let mut changes=vec![Undo::Item(key,previous,self.local_values.get(&key).copied()),
+            Undo::Item(fragment,Some((cut,cut)),None)];
+        if lane!=fragment.0 {
+            self.local_lanes.insert(fragment,lane);
+            changes.push(Undo::Track(fragment,None));
+        }
+        // Undo hides the new sibling via the existing media tombstone. Never
+        // delete or recycle a key; redo and later edits may still refer to it.
+        self.push_undo(Undo::Group(changes));
+        self.clear_group();
+        self.selected=Some(Select::Event(fragment.0,fragment.1));
+        self.transport.seek(cut);self.cursor=cut;
     }
     // A fully covered positive-length source clip is represented by a
     // zero-width local timing override. It is not removed from source storage.
@@ -1137,6 +1178,7 @@ impl Browser {
             SNAP_TOGGLE=>self.snap_enabled=!self.snap_enabled,
             RANGE_CLEAR=>{self.clear_range();self.clear_group();},
             GROUP_TOGGLE=>self.toggle_group(),
+            SPLIT_RANGE=>self.split_selected(),
             OVERLAP_TOGGLE=>{
                 if self.overwrite {self.overwrite=false;self.reject_overlap=false;}
                 else if self.ripple {self.ripple=false;self.overwrite=true;}
@@ -1310,8 +1352,12 @@ impl Browser {
         nodes.push(solid(23,[10,510,215,40],&format!("{:.2}-{:.2}s / track {}",self.first,last,self.track_offset as usize/usize::from(self.track_pitch())+1),DARK,false,8,0));
         nodes.push(solid(OVERLAP_TOGGLE,[235,510,110,40],if self.overwrite {"OVERWRITE"}else if self.ripple {"RIPPLE PUSH"}else if self.reject_overlap {"NO OVERLAP"}else{"OVERLAP OK"},if self.reject_overlap{GOLD}else{CONTROL},true,18,0));
         let cue_selected=matches!((&self.selected,self.cues),(Some(Select::Event(l,_)),Some(c)) if *l==c);
-        for (i,(id,title)) in [(8,if self.transport.playing(){"PAUSE"}else{"PLAY"}),(9,"ADD CUE"),(10,"CUE -"),(11,"CUE +"),(12,"UNDO"),(REDO,"REDO")].into_iter().enumerate(){
-            let enabled=match id{10|11=>cue_selected&&!self.group_active(),12=>!self.undo.is_empty(),REDO=>!self.redo.is_empty(),_=>true};
+        let media_selected=selected_item.is_some_and(|key|self.media_clip(key));
+        let split=self.split_target();
+        let split_label=split.map_or_else(||"SET RANGE".to_string(),|(_,cut)|format!("SPLIT {cut:.2}"));
+        let cue_or_split=if media_selected {(SPLIT_RANGE,split_label.as_str())}else{(10,"CUE -")};
+        for (i,(id,title)) in [(8,if self.transport.playing(){"PAUSE"}else{"PLAY"}),(9,"ADD CUE"),cue_or_split,(11,"CUE +"),(12,"UNDO"),(REDO,"REDO")].into_iter().enumerate(){
+            let enabled=match id{SPLIT_RANGE=>split.is_some(),10|11=>cue_selected&&!self.group_active(),12=>!self.undo.is_empty(),REDO=>!self.redo.is_empty(),_=>true};
             nodes.push(solid(id,[350+i as u16*107,510,102,40],title,if enabled{CONTROL}else{DARK},enabled,18,0));
         }
         let capture=pointer::capture_marker(self.scrub.as_ref().map(|_|Target(SCRUB))
@@ -1375,6 +1421,31 @@ fn main()->io::Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn razor_split_keeps_identity_and_atomic_history() {
+        let mut t=Timeline::new("Razor".into(),"Seconds".into(),10.).unwrap();
+        t.edit_step=0.01;
+        t.typed_lane("Video A",vec![event(1.,7.,"Clip","Source frames",Kind::Block)],TrackRole::Video).unwrap();
+        t.typed_lane("Video B",vec![],TrackRole::Video).unwrap();
+        let mut b=Browser::new(t);
+        b.local_lanes.insert((0,0),1);
+        b.selected=Some(Select::Event(0,0));b.range=Some((3.,5.));
+        assert!(b.scene(1).nodes.iter().any(|n|n.id==SPLIT_RANGE && n.actionable));
+        b.activate(SPLIT_RANGE);
+        assert_eq!(b.event_times((0,0)),(1.,3.));assert_eq!(b.event_times((0,1)),(3.,7.));
+        assert_eq!(b.event_lane((0,1)),1);assert_eq!(b.fragment_sources[&(0,1)],(0,0));
+        assert_eq!(b.timeline.lanes[0].events[0].end,7.);assert_eq!(b.timeline.lanes[0].events[1].detail,"Source frames");
+        assert_eq!(b.undo.len(),1);b.scene(2).validate().unwrap();
+        b.activate(12);assert_eq!(b.event_times((0,0)),(1.,7.));assert!(!b.event_visible((0,1)));
+        b.activate(REDO);assert!(b.event_visible((0,1)));assert_eq!(b.event_lane((0,1)),1);
+        b.selected=Some(Select::Event(0,1));b.range=Some((5.,6.));b.activate(SPLIT_RANGE);
+        assert_eq!(b.fragment_sources[&(0,2)],(0,0));assert_eq!(b.event_times((0,2)),(5.,7.));
+        b.activate(12);assert!(!b.event_visible((0,2)));
+        b.selected=Some(Select::Event(0,1));b.range=Some((6.,6.5));b.activate(SPLIT_RANGE);
+        assert_eq!(b.event_times((0,3)),(6.,7.));assert!(!b.event_visible((0,2)));assert!(b.redo.is_empty());
+        b.range=Some((6.,7.));assert!(b.split_target().is_none());b.scene(3).validate().unwrap();
+    }
 
     #[test]
     fn overwrite_trims_and_hides_without_mutating_source_or_splitting() {
