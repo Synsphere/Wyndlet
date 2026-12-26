@@ -40,3 +40,9 @@ See [M1 qualification](m1-qualification.md) for commands, evidence and limitatio
 ## Current evidence
 
 Initial source CI passed Linux compilation/tests and Windows compilation. These bootstrap builds preceded the committed dependency lock and do not establish exact-head graphical acceptance. The new locked builds and software-rendered smoke remain pending until run on the updated source. No physical-GPU capture or performance qualification has been obtained. See [M1 qualification](m1-qualification.md).
+
+## M2.2 nine-slice regression checks
+
+- [ ] Widen and shorten windows independently, then rotate: chrome corners retain their physical dimensions where the face can fit them, body patterns repeat without distortion, title borders stretch only on their designated axes.
+- [ ] Verify thin sides and narrow title-bar edges fit opposing borders without overlap; focus colour and controls remain correct after resizing and restore.
+- [ ] Record real resized desktop screenshots and driver/backend. See [nine-slice contract](nine-slicing.md). The original app content remains aspect-correct, never nine-sliced.

@@ -1,12 +1,19 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
-if ! command -v cargo >/dev/null 2>&1; then
-    printf '%s\n' 'Cargo is required; install Rust via rustup.' >&2
-    exit 127
-fi
 if [[ ! -f Cargo.lock ]]; then
-    printf '%s\n' 'Cargo.lock is missing. Explicitly run cargo generate-lockfile, review it, then retry.' >&2
+    printf '%s\n' 'Cargo.lock is missing. Restore the reviewed lockfile from the repository.' >&2
     exit 1
 fi
-exec cargo run --release --locked -- "$@"
+# shellcheck source=scripts/bootstrap.sh
+source scripts/bootstrap.sh
+wyndlet_bootstrap "$PWD"
+if [[ ${WYNDLET_BOOTSTRAP_ONLY:-0} == 1 ]]; then
+    printf '%s\n' 'Wyndlet prerequisites verified.'
+    exit 0
+fi
+if [[ -z ${DISPLAY:-} && -z ${WAYLAND_DISPLAY:-} ]]; then
+    printf '%s\n' 'Wyndlet requires an active graphical session (X11, Wayland or WSLg).' >&2
+    exit 1
+fi
+exec "$WYNDLET_RUSTUP" run "$WYNDLET_TOOLCHAIN" cargo run --release --locked -- "$@"

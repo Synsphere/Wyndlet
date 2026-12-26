@@ -1,5 +1,7 @@
 //! Pure desktop policy and hit-testing. No renderer or platform dependencies.
 
+pub mod nine_slice;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AppId {
     Terminal,

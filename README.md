@@ -60,48 +60,40 @@ Exact engine/toolchain/API compatibility is subject to compilation. The [archite
 
 ## Getting started
 
-### Requirements
+### One-command launch from a fresh checkout
 
-- Native Windows or Linux development host with suitable GPU drivers; Git and [Rustup](https://rustup.rs/).
-- Windows: Visual Studio Build Tools with Desktop development with C++ / MSVC and Windows SDK.
-- Linux: system development dependencies, e.g. Ubuntu:
-
-```sh
-sudo apt-get update
-sudo apt-get install -y --no-install-recommends build-essential pkg-config libudev-dev libx11-dev libxi-dev libxkbcommon-dev libwayland-dev libvulkan1 mesa-vulkan-drivers
-```
-
-Python 3.10+ is optional for development check scripts. The existing demo asset generator also uses Pillow. Neither is an app runtime dependency.
-
-### Build and run
-
-```sh
-git clone https://github.com/Synsphere/Wyndlet.git
-cd Wyndlet
-rustup show
-```
-
-The pinned toolchain is selected by `rust-toolchain.toml`. `Cargo.lock` is committed from the initial Ubuntu CI resolution (see [M1 evidence](docs/m1-qualification.md)); every normal check and build uses `--locked`. Dependency changes require an explicit reviewed update; a missing lockfile is a failure.
-
-```sh
-cargo test -p wyndlet-core --locked
-cargo check --workspace --all-targets --locked
-cargo run --release --locked
-```
-
-Windows PowerShell:
+Windows (PowerShell or double-click the CMD file):
 
 ```powershell
-.\scripts\run.ps1
+.\Run-Wyndlet.cmd
 ```
 
-Or `Run-Wyndlet.cmd`, which honours the installed PowerShell execution policy. Linux:
+Linux:
 
 ```sh
 bash scripts/run.sh
 ```
 
-Wrappers locate the repository relative to their own location, require the lockfile, pass app arguments and report failures. No elevation, background service or Potbot installation change. The first build downloads crates and compiles Bevy. Once built, the static demo has embedded assets and needs no internet. Diagnose adapter/driver issues with the appropriate wgpu backend setting (e.g. `WGPU_BACKEND=vulkan` or `WGPU_BACKEND=dx12`), subject to actual qualification. Prefer a host-native Windows build before testing WSL graphics.
+The launchers locate the checkout relative to the script, require its committed Cargo.lock and automatically prepare the build environment. They reuse existing Rustup installations, including Cargo's standard directory when PATH is stale; install Rustup from the official Rust distribution with its SHA-256 checksum if absent; and select the exact Rust pin from `rust-toolchain.toml`. They do not switch an existing global default toolchain. Windows tests a real Rust/MSVC link and installs missing Visual Studio C++ Build Tools and Windows SDK using Microsoft's signed installer (approve UAC if prompted). Linux checks native development libraries and installs missing prerequisites using apt, dnf, pacman or zypper. An existing working environment skips package installation. The first build needs network access and sufficient storage; the resulting static desktop runs offline.
+
+Supported bootstrap targets are native 64-bit Windows and glibc Linux (x86-64/ARM64; ARM64 remains unqualified). Linux requires Bash, a supported package manager or existing prerequisites, an active X11/Wayland display, and a working graphics driver. Other distributions, headless systems and managed machines with restricted installation policies may require manual setup. GPU drivers are not replaced. A pending OS restart, failed installation or invalid checksum stops the launcher explicitly.
+
+See [bootstrap details and recovery](docs/bootstrap.md). Set `WYNDLET_NO_BOOTSTRAP=1` to prohibit prerequisite installation, or `WYNDLET_BOOTSTRAP_ONLY=1` to prepare/verify without starting the GUI. These are process environment options, not persistent machine settings. Neither launcher regenerates Cargo.lock, modifies Potbot, or requires Python at runtime.
+
+### Manual build / development
+
+```sh
+git clone https://github.com/Synsphere/Wyndlet.git
+cd Wyndlet
+rustup show
+cargo test -p wyndlet-core --locked
+cargo check --workspace --all-targets --locked
+cargo run --release --locked
+```
+
+Run the bootstrap first if necessary. If the current Windows terminal has not inherited Rustup's new user PATH, start a new terminal or prepend `$env:USERPROFILE\.cargo\bin` (or `$env:CARGO_HOME\bin`). The launcher refreshes its own PATH automatically. See [M1 evidence](docs/m1-qualification.md) for lockfile provenance. Python 3.10+ is optional for development scripts; demo texture generation may require Pillow. Neither is a runtime dependency.
+
+Use the wgpu backend selection (e.g. `WGPU_BACKEND=vulkan` or `WGPU_BACKEND=dx12`) to diagnose adapter/driver issues. Prefer a host-native Windows build before testing WSL graphics.
 
 ### Controls
 

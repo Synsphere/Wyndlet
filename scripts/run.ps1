@@ -1,12 +1,14 @@
 $ErrorActionPreference = 'Stop'
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
-Get-Command cargo -ErrorAction Stop | Out-Null
+. (Join-Path $PSScriptRoot 'bootstrap.ps1')
 Push-Location -LiteralPath $root
 try {
     if (-not (Test-Path -LiteralPath 'Cargo.lock' -PathType Leaf)) {
-        throw 'Cargo.lock is missing. Run cargo generate-lockfile explicitly, review it, then retry.'
+        throw 'Cargo.lock is missing. Restore the reviewed lockfile from the repository.'
     }
-    & cargo run --release --locked -- @args
+    $runtime = Initialize-Wyndlet $root
+    if ($env:WYNDLET_BOOTSTRAP_ONLY -eq '1') { Write-Host 'Wyndlet prerequisites verified.'; return }
+    & $runtime.Rustup run $runtime.Toolchain cargo run --release --locked -- @args
     $status = $LASTEXITCODE
     if ($status -ne 0) { throw "Wyndlet failed (exit $status)" }
 } finally {

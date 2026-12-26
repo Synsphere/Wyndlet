@@ -7,7 +7,7 @@ Portable lessons are adapted from [Potbot at 627a517](https://github.com/Synsphe
 | Windows/Linux line-ending divergence | LF in Git and checkout; CRLF only for BAT/CMD checkout; explicit binary attributes; EditorConfig |
 | Generated files accidentally committed | Ignore targets, caches, logs, machine-local settings, scratch and generated evidence; keep Cargo.lock tracked |
 | Redirected, stale or unwritable Windows temp directories | Unique run under LOCALAPPDATA/Wyndlet/test-tmp, write/read/rename/delete probe, child-only TEMP/TMP/TMPDIR, own-directory cleanup |
-| Launch scripts depend on current directory or swallow errors | Self-relative quoted shell and PowerShell paths, explicit lockfile, checked exits; no implicit installs or UAC |
+| Launch scripts depend on current directory or swallow errors | Self-relative quoted shell and PowerShell paths, explicit lockfile, checked exits; deliberate automatic prerequisite bootstrap only on normal launch; system installation needs the OS approval path |
 | Ambiguous test selection | Explicit core/workspace/release scopes |
 | CI and release reproducibility | Exact toolchain and engine pins, immutable action refs, read-only token, no retained checkout credentials, independent OS outcomes, bounded jobs |
 | False acceptance claims | Source evidence separated from real GPU/input and release qualification |

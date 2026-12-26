@@ -10,6 +10,7 @@ use bevy::{
     prelude::*,
     window::{PrimaryWindow, WindowResolution},
 };
+use wyndlet_core::nine_slice::{Borders, NineSlice, SliceMode};
 use wyndlet_core::{Action, AppId, Desktop, Mode, Pose, WindowLayout, ray_box};
 
 #[derive(Resource, Default)]
@@ -33,6 +34,24 @@ struct WindowPiece {
     app: AppId,
     kind: PieceKind,
 }
+/// A dedicated mesh per textured solid; regenerate only if its dimensions change.
+#[derive(Component)]
+struct SlicedChrome {
+    spec: NineSlice,
+    size: Vec3,
+}
+const BODY_SLICE: NineSlice = NineSlice {
+    texture: [64, 64],
+    borders: Borders::uniform(8),
+    units_per_pixel: 0.012,
+    mode: SliceMode::Tiled,
+};
+const TITLE_SLICE: NineSlice = NineSlice {
+    texture: [64, 64],
+    borders: Borders::uniform(8),
+    units_per_pixel: 0.010,
+    mode: SliceMode::Sliced,
+};
 #[derive(Component)]
 struct DesktopCamera;
 #[derive(Component)]
@@ -131,6 +150,7 @@ fn main() {
                 camera_controls,
                 sync_scene,
                 sync_pieces,
+                sync_chrome,
                 style_scene,
             )
                 .chain(),
@@ -159,6 +179,10 @@ fn image_for(id: AppId) -> Image {
         AppId::Monitor => include_bytes!("../assets/monitor.png"),
         AppId::Notes => include_bytes!("../assets/notes.png"),
     };
+    embedded_png(data)
+}
+
+fn embedded_png(data: &[u8]) -> Image {
     Image::from_buffer(
         data,
         ImageType::Extension("png"),
@@ -167,7 +191,7 @@ fn image_for(id: AppId) -> Image {
         ImageSampler::Default,
         RenderAssetUsages::default(),
     )
-    .expect("embedded demo image must be a valid PNG")
+    .expect("embedded image must be a valid PNG")
 }
 
 fn box_part(
@@ -242,6 +266,16 @@ fn setup(
     let cube = meshes.add(Cuboid::new(1., 1., 1.));
     let quad = meshes.add(Rectangle::new(1., 1.));
     let frame = colour(&mut materials, [0.16, 0.21, 0.30], false);
+    let chrome_texture = images.add(embedded_png(include_bytes!("../assets/chrome.png")));
+    let chrome_material = |materials: &mut Assets<StandardMaterial>, tint: [f32; 3]| {
+        materials.add(StandardMaterial {
+            base_color: Color::srgb(tint[0], tint[1], tint[2]),
+            base_color_texture: Some(chrome_texture.clone()),
+            perceptual_roughness: 0.45,
+            ..default()
+        })
+    };
+    let window_frame = chrome_material(&mut materials, [0.32, 0.39, 0.50]);
     let bezel = colour(&mut materials, [0.043, 0.065, 0.095], false);
     let white = colour(&mut materials, [0.91, 0.96, 1.0], true);
     let button = colour(&mut materials, [0.23, 0.31, 0.42], false);
@@ -252,8 +286,8 @@ fn setup(
         [0.74, 0.47, 0.19],
         [0.51, 0.34, 0.75],
     ];
-    let title_active = accents.map(|c| colour(&mut materials, c, false));
-    let title_idle = accents.map(|c| colour(&mut materials, c.map(|v| v * 0.64), false));
+    let title_active = accents.map(|c| chrome_material(&mut materials, c));
+    let title_idle = accents.map(|c| chrome_material(&mut materials, c.map(|v| v * 0.64)));
     let dock_active = colour(&mut materials, [0.18, 0.60, 0.58], false);
     let dock_idle = colour(&mut materials, [0.17, 0.27, 0.38], false);
     let dock_hidden = colour(&mut materials, [0.51, 0.37, 0.18], false);
@@ -310,13 +344,21 @@ fn setup(
             &mut commands,
             root,
             &cube,
-            &frame,
+            &window_frame,
             "Window body",
             Vec3::ZERO,
             Vec3::ONE,
             hit(Part::Body),
         );
         register_piece(&mut commands, body, id, layout, PieceKind::Body);
+        register_chrome(
+            &mut commands,
+            &mut meshes,
+            body,
+            layout,
+            PieceKind::Body,
+            BODY_SLICE,
+        );
         let bezel_entity = box_part(
             &mut commands,
             root,
@@ -355,6 +397,14 @@ fn setup(
         );
         commands.entity(title).insert(TitleBar(id));
         register_piece(&mut commands, title, id, layout, PieceKind::Title);
+        register_chrome(
+            &mut commands,
+            &mut meshes,
+            title,
+            layout,
+            PieceKind::Title,
+            TITLE_SLICE,
+        );
         let title_text = label(
             &mut commands,
             &mut meshes,
@@ -562,6 +612,45 @@ fn sync_pieces(model: Res<Model>, mut pieces: Query<(&WindowPiece, &mut Transfor
         let target = piece_transform(model.0.layout(piece.app), piece.kind);
         if *transform != target {
             *transform = target;
+        }
+    }
+}
+
+fn register_chrome(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    entity: Entity,
+    layout: WindowLayout,
+    kind: PieceKind,
+    spec: NineSlice,
+) {
+    let size = piece_transform(layout, kind).scale;
+    let mesh = geometry::sliced_cuboid(size, spec).expect("valid built-in chrome slice layout");
+    commands.entity(entity).insert((
+        Mesh3d(meshes.add(mesh)),
+        SlicedChrome { spec, size },
+    ));
+}
+
+fn sync_chrome(
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut chrome: Query<(&Transform, &Mesh3d, &mut SlicedChrome), Changed<Transform>>,
+) {
+    for (transform, handle, mut slice) in &mut chrome {
+        let size = transform.scale;
+        if size == slice.size {
+            continue;
+        }
+        // Replace the asset in place; do not grow asset storage on every drag.
+        // The unit cuboid bounds and collider are unchanged.
+        match geometry::sliced_cuboid(size, slice.spec) {
+            Ok(updated) => {
+                if let Some(mesh) = meshes.get_mut(&handle.0) {
+                    *mesh = updated;
+                    slice.size = size;
+                }
+            }
+            Err(error) => eprintln!("Invalid nine-slice geometry: {error}"),
         }
     }
 }

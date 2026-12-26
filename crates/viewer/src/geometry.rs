@@ -92,3 +92,74 @@ pub fn lettering(text: &str, pixel: f32, depth: f32) -> Mesh {
     .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
     .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs)
 }
+
+/// A unit cuboid, with UVs calculated from the *physical* dimensions of each
+/// face. Its collider remains a unit box and its transform supplies size.
+/// Rotation/translation never affect the slice layout.
+pub fn sliced_cuboid(
+    size: Vec3,
+    spec: wyndlet_core::nine_slice::NineSlice,
+) -> Result<Mesh, wyndlet_core::nine_slice::SliceError> {
+    let mut positions = Vec::new();
+    let mut normals = Vec::new();
+    let mut uvs = Vec::new();
+    // Unit face basis: cross(u, v) points outwards, with v upwards.
+    for (normal, u, v) in [
+        (Vec3::Z, Vec3::X, Vec3::Y),
+        (Vec3::NEG_Z, Vec3::NEG_X, Vec3::Y),
+        (Vec3::X, Vec3::NEG_Z, Vec3::Y),
+        (Vec3::NEG_X, Vec3::Z, Vec3::Y),
+        (Vec3::Y, Vec3::X, Vec3::NEG_Z),
+        (Vec3::NEG_Y, Vec3::X, Vec3::Z),
+    ] {
+        let face_size = [size.dot(u.abs()), size.dot(v.abs())];
+        for quad in spec.quads(face_size)? {
+            let [l, t, r, b] = quad.rect;
+            let [ul, ut, ur, ub] = quad.uv;
+            let corners = [
+                (l, b, ul, ub),
+                (r, b, ur, ub),
+                (r, t, ur, ut),
+                (l, t, ul, ut),
+            ];
+            for i in [0, 1, 2, 0, 2, 3] {
+                let (x, y, s, t) = corners[i];
+                positions.push((normal * 0.5 + u * (x - 0.5) + v * (0.5 - y)).to_array());
+                normals.push(normal.to_array());
+                uvs.push([s, t]);
+            }
+        }
+    }
+    Ok(Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::default(),
+    )
+    .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
+    .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
+    .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wyndlet_core::nine_slice::{Borders, NineSlice, SliceMode};
+
+    #[test]
+    fn all_six_faces_accept_thin_and_large_shells() {
+        for mode in [SliceMode::Sliced, SliceMode::Tiled] {
+            let spec = NineSlice {
+                texture: [64, 64],
+                borders: Borders::uniform(8),
+                units_per_pixel: 0.012,
+                mode,
+            };
+            for size in [
+                Vec3::new(3.36, 1.606, 0.26),
+                Vec3::new(7.392, 4.818, 0.26),
+                Vec3::new(7.282, 0.36, 0.10),
+            ] {
+                assert!(sliced_cuboid(size, spec).is_ok());
+            }
+        }
+    }
+}

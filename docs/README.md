@@ -14,3 +14,5 @@ Start with the active development plan. Design documents are not evidence of imp
 | [v2 — Xpra / Potbot](plans/02-xpra-potbot.md) | Superseded milestone ordering; backend direction retained |
 
 Historical plans reconstruct the initial design discussion and its assumptions, including why each was superseded. Do not overwrite history to make earlier decisions look current. Amend the active plan or add a new numbered plan when scope changes.
+
+- [Fresh-host bootstrap and recovery](bootstrap.md) — Windows and Linux launchers, prerequisite detection and verification.
