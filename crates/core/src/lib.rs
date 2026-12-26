@@ -17,10 +17,13 @@ pub enum AppId {
     Notes,
     Xeyes,
     Minesweeper,
-    MinesweeperHelp,
+    Auxiliary1,
+    Auxiliary2,
+    Auxiliary3,
+    Auxiliary4,
 }
 
-pub const APP_COUNT: usize = 7;
+pub const APP_COUNT: usize = 10;
 
 impl AppId {
     pub const STATIC: [Self; 4] = [Self::Terminal, Self::Files, Self::Monitor, Self::Notes];
@@ -32,11 +35,18 @@ impl AppId {
         Self::Notes,
         Self::Xeyes,
         Self::Minesweeper,
-        Self::MinesweeperHelp,
+        Self::Auxiliary1,
+        Self::Auxiliary2,
+        Self::Auxiliary3,
+        Self::Auxiliary4,
     ];
 
+    pub const AUXILIARY: [Self; 4] = [Self::Auxiliary1, Self::Auxiliary2, Self::Auxiliary3, Self::Auxiliary4];
+    pub const fn is_auxiliary(self) -> bool {
+        self.index() >= 6
+    }
     pub const fn is_native(self) -> bool {
-        matches!(self, Self::Xeyes | Self::Minesweeper | Self::MinesweeperHelp)
+        self.index() >= 4
     }
     pub const fn index(self) -> usize {
         match self {
@@ -46,7 +56,10 @@ impl AppId {
             Self::Notes => 3,
             Self::Xeyes => 4,
             Self::Minesweeper => 5,
-            Self::MinesweeperHelp => 6,
+            Self::Auxiliary1 => 6,
+            Self::Auxiliary2 => 7,
+            Self::Auxiliary3 => 8,
+            Self::Auxiliary4 => 9,
         }
     }
     pub const fn title(self) -> &'static str {
@@ -57,7 +70,10 @@ impl AppId {
             Self::Notes => "Notes",
             Self::Xeyes => "Xeyes",
             Self::Minesweeper => "Minesweeper",
-            Self::MinesweeperHelp => "Mine Help",
+            Self::Auxiliary1 => "Surface 1",
+            Self::Auxiliary2 => "Surface 2",
+            Self::Auxiliary3 => "Surface 3",
+            Self::Auxiliary4 => "Surface 4",
         }
     }
 }
@@ -271,7 +287,10 @@ impl Default for Desktop {
         Self {
             windows,
             order: [
-                AppId::MinesweeperHelp,
+                AppId::Auxiliary1,
+                AppId::Auxiliary2,
+                AppId::Auxiliary3,
+                AppId::Auxiliary4,
                 AppId::Xeyes,
                 AppId::Minesweeper,
                 AppId::Terminal,
@@ -314,7 +333,9 @@ impl Desktop {
             .filter(|&entry| self.window(entry).mode.visible())
             .position(|entry| entry == id)
             .unwrap_or(0);
-        rank as f32 * 0.16
+        let count = self.order.iter().filter(|&&entry| self.window(entry).mode.visible()).count();
+        let step = if count > 7 { 0.96 / (count - 1) as f32 } else { 0.16 };
+        rank as f32 * step
     }
     pub fn displayed_pose(&self, id: AppId) -> Pose {
         let state = self.window(id);
@@ -410,19 +431,24 @@ impl Desktop {
             .copied()
             .find(|&id| self.window(id).mode.visible());
     }
-    /// The reserved auxiliary shell can be opened only by a live child announcement.
-    pub fn open_auxiliary(&mut self) {
-        let id = AppId::MinesweeperHelp;
-        if self.window(AppId::Minesweeper).mode == Mode::Closed { return; }
-        if self.window(id).mode == Mode::Closed {
-            self.windows[id.index()] = WindowState { mode: Mode::Normal, pose: Pose { x: -0.85, y: 1.65, width_scale: 1.0, height_scale: 1.0, ..Pose::default() } };
+    /// A supervisor-owned, previously unbound shell. The owner is tracked in
+    /// the viewer's process registry, not inferred from the shell index.
+    pub fn open_auxiliary(&mut self, id: AppId) -> bool {
+        if !id.is_auxiliary() || self.window(id).mode != Mode::Closed {
+            return false;
         }
-        self.dispatch(id, Action::Restore);
+        let offset = (id.index() - 6) as f32;
+        self.windows[id.index()] = WindowState {
+            mode: Mode::Normal,
+            pose: Pose { x: -0.85 + offset * 0.55, y: 1.65 - offset * 0.40, ..Pose::default() },
+        };
+        self.focus(id);
+        true
     }
 
-    /// Retire the shell even if it is minimised or its parent has crashed.
-    pub fn close_auxiliary(&mut self) {
-        let id = AppId::MinesweeperHelp;
+    /// Retire a transient shell, including its docking and group membership.
+    pub fn close_auxiliary(&mut self, id: AppId) {
+        if !id.is_auxiliary() { return; }
         self.windows[id.index()] = Desktop::default().window(id);
         self.docking[id.index()] = None;
         for (index, group) in self.groups.iter_mut().enumerate() {
@@ -438,13 +464,16 @@ impl Desktop {
         self.prune_selection();
     }
 
-    pub fn dispatch(&mut self, id: AppId, action: Action) {
-        if id == AppId::MinesweeperHelp {
-            if action == Action::Close { self.close_auxiliary(); return; }
-            if self.window(id).mode == Mode::Closed { return; }
+    pub fn close_all_auxiliary(&mut self) {
+        for id in AppId::AUXILIARY.into_iter().rev() {
+            self.close_auxiliary(id);
         }
-        if id == AppId::Minesweeper && action == Action::Close {
-            self.close_auxiliary();
+    }
+
+    pub fn dispatch(&mut self, id: AppId, action: Action) {
+        if id.is_auxiliary() {
+            if action == Action::Close { self.close_auxiliary(id); return; }
+            if self.window(id).mode == Mode::Closed { return; }
         }
         match action {
             Action::Focus => self.focus(id),
@@ -794,23 +823,30 @@ mod tests {
 mod auxiliary_tests {
     use super::*;
     #[test]
-    fn help_is_child_created_and_parent_close_retires_it_even_if_minimised() {
+    fn auxiliary_shells_are_independent_and_cannot_self_restore() {
         let mut model = Desktop::native_demo();
-        let help = AppId::MinesweeperHelp;
-        model.dispatch(help, Action::Restore);
-        assert_eq!(model.window(help).mode, Mode::Closed);
-        model.open_auxiliary();
-        assert_eq!(model.focused(), Some(help));
-        model.dispatch(help, Action::Minimise);
-        model.dispatch(help, Action::Restore);
-        assert!(model.presented(help));
-        model.dispatch(help, Action::Close);
-        assert_eq!(model.window(AppId::Minesweeper).mode, Mode::Normal);
-        model.open_auxiliary();
-        model.dispatch(help, Action::Minimise);
-        model.dispatch(AppId::Minesweeper, Action::Close);
-        assert_eq!(model.window(help).mode, Mode::Closed);
-        model.open_auxiliary();
-        assert_eq!(model.window(help).mode, Mode::Closed);
+        let first = AppId::Auxiliary1;
+        let second = AppId::Auxiliary2;
+        model.dispatch(first, Action::Restore);
+        assert_eq!(model.window(first).mode, Mode::Closed);
+        assert!(model.open_auxiliary(first));
+        assert!(model.open_auxiliary(second));
+        assert!(!model.open_auxiliary(first));
+        assert!(!model.open_auxiliary(AppId::Minesweeper));
+        model.toggle_selection(first);
+        model.toggle_selection(second);
+        model.group_selection();
+        model.dock(first, DockSlot::Left);
+        model.dispatch(first, Action::Minimise);
+        model.close_auxiliary(first);
+        assert_eq!(model.window(first).mode, Mode::Closed);
+        assert_eq!(model.window(second).mode, Mode::Normal);
+        assert!(model.group_members(second).is_empty());
+        assert_eq!(model.docked_slot(first), None);
+        model.dispatch(first, Action::Restore);
+        assert_eq!(model.window(first).mode, Mode::Closed);
+        assert!(model.open_auxiliary(first));
+        model.close_all_auxiliary();
+        assert!(AppId::AUXILIARY.into_iter().all(|id| model.window(id).mode == Mode::Closed));
     }
 }

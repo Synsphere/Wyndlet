@@ -1,6 +1,6 @@
 # M3.3 — Multiplexed independent application surfaces
 
-**Source candidate.** The desktop no longer assumes that one process is one texture. Xeyes and Minesweeper are still separate native executables. Minesweeper owns a game surface and may announce an auxiliary Help surface after the user clicks its Help button. The auxiliary surface has its own raster baseline, logical window state, resize negotiation, hit target, focus and lifecycle. Closing it does not reset or terminate the board. Closing or losing the owner closes both shells. Minimising either does not stop the process.
+**Historical M3.3 source candidate.** The single reserved shell and WYM3 envelope described here are superseded by [M3.5 shared dynamic shells](m3-dynamic-shells.md). The desktop no longer assumes that one process is one texture. Xeyes and Minesweeper are still separate native executables. Minesweeper owns a game surface and may announce an auxiliary Help surface after the user clicks its Help button. The auxiliary surface has its own raster baseline, logical window state, resize negotiation, hit target, focus and lifecycle. Closing it does not reset or terminate the board. Closing or losing the owner closes both shells. Minimising either does not stop the process.
 
 ## Process and surface identity
 

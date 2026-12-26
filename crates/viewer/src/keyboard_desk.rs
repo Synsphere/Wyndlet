@@ -142,7 +142,7 @@ impl Command {
         let selection = model.selection();
         let selected_ready = !selection.is_empty() && selection.intersection(allowed) == selection;
         match self {
-            Self::Show => app != AppId::MinesweeperHelp || model.window(app).mode != Mode::Closed,
+            Self::Show => !app.is_auxiliary() || model.window(app).mode != Mode::Closed,
             Self::Minimise | Self::Maximise | Self::Close => visible,
             Self::Undock => normal && model.docked_slot(app).is_some(),
             Self::SelectAll => !allowed
@@ -156,7 +156,8 @@ impl Command {
                         .iter()
                         .any(|id| !model.group_members(id).is_empty())
             }
-            Self::Tile | Self::Cascade => selected_ready,
+            Self::Tile => selected_ready && selection.len() <= 6,
+            Self::Cascade => selected_ready,
             _ => normal,
         }
     }
@@ -227,7 +228,7 @@ impl Control {
         self.visible(desk)
             && match self {
                 Self::Execute(_, cmd) => cmd.enabled(model, desk.app, allowed),
-                Self::App(AppId::MinesweeperHelp) => model.window(AppId::MinesweeperHelp).mode != Mode::Closed,
+                Self::App(id) if id.is_auxiliary() => model.window(id).mode != Mode::Closed,
                 _ => true,
             }
     }
@@ -769,6 +770,11 @@ pub(crate) fn sync(
         return;
     }
     *was_open = Some(desk.open);
+    if desk.app.is_auxiliary() && model.0.window(desk.app).mode == Mode::Closed {
+        desk.app = model.0.focused().unwrap_or(AppId::Terminal);
+        desk.cursor = Control::App(desk.app);
+        desk.armed = None;
+    }
     let allowed = ready(&model.0, &presentation);
     let available = desk.available(&model.0, allowed);
     if !available.contains(&desk.cursor) {
@@ -793,7 +799,8 @@ pub(crate) fn sync(
     }
     let mut focus_entity = None;
     for (entity, &control, mut node, mut background, mut border, mut semantic) in &mut buttons {
-        let visible = control.visible(&desk);
+        let visible = control.visible(&desk)
+            && !matches!(control, Control::App(id) if id.is_auxiliary() && model.0.window(id).mode == Mode::Closed);
         let enabled = control.enabled(&desk, &model.0, allowed);
         let active = control == desk.cursor && desk.open;
         let display = if visible {

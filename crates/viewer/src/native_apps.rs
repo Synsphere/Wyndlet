@@ -11,7 +11,7 @@ use bevy::{
     window::PrimaryWindow,
 };
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     path::PathBuf,
     process::{Child, Command, Stdio},
     sync::{
@@ -22,7 +22,7 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
-use wyndlet_core::{APP_COUNT, AppId, Desktop, Mode, surface_pixel};
+use wyndlet_core::{APP_COUNT, AppId, Desktop, Mode, groups::WindowSet, surface_pixel};
 use wyndlet_surface::{Frame, HEIGHT, Input, Resolution, Update, WIDTH, multiplex::{PRIMARY, Reply as SurfaceReply, Request, SurfaceBook, SurfaceId, read_reply, write_request}};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -52,7 +52,7 @@ pub(crate) fn placeholder(failed: bool) -> Image {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct SurfaceKey { epoch: u64, id: SurfaceId }
+pub(crate) struct SurfaceKey { owner: AppId, epoch: u64, id: SurfaceId }
 
 #[derive(Clone, Copy)]
 pub(crate) struct SurfacePress {
@@ -136,7 +136,7 @@ impl Worker {
         let thread = thread::Builder::new()
             .name(format!("wyndlet-app-{app:?}"))
             .spawn(move || {
-                if let Err(error) = run_child(path, app == AppId::Minesweeper, &signal, commands, &replies) {
+                if let Err(error) = run_child(path, true, &signal, commands, &replies) {
                     if !signal.load(Ordering::Acquire) {
                         // Never block the supervisor on a closing renderer.
                         let _ = replies.try_send(Reply::Failed(error));
@@ -351,8 +351,17 @@ struct Slot {
     pid: Option<u32>,
     epoch: u64,
     primary: SurfaceState,
-    auxiliary: Option<(SurfaceId, SurfaceState)>,
+    auxiliary: BTreeMap<SurfaceId, Auxiliary>,
+    last_served: SurfaceId,
+    denied: u64,
     inflight: Option<Request>,
+}
+
+// `None` means the announcement was valid, but no shell was available.
+// It still needs a CloseSurface acknowledgement to retire the wire ID.
+struct Auxiliary {
+    shell: Option<AppId>,
+    state: SurfaceState,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -364,26 +373,35 @@ impl Slot {
         self.stopped = true;
         self.pid = None;
         self.primary = SurfaceState::default();
-        self.auxiliary = None;
+        self.auxiliary.clear();
+        self.last_served = 0;
+        self.denied = 0;
         self.inflight = None;
     }
 
-    fn fail(&mut self, app: AppId, error: &str) {
+    fn close_bound(&self, model: &mut Desktop) {
+        for aux in self.auxiliary.values() {
+            if let Some(shell) = aux.shell { model.close_auxiliary(shell); }
+        }
+    }
+
+    fn fail(&mut self, app: AppId, error: &str, model: &mut Desktop) {
         eprintln!("Wyndlet {app:?}: {error}");
+        self.close_bound(model);
         self.stop();
         self.failed = true;
     }
 
     fn state_mut(&mut self, surface: SurfaceId) -> Option<&mut SurfaceState> {
         if surface == PRIMARY { Some(&mut self.primary) }
-        else { self.auxiliary.as_mut().filter(|(id, _)| *id == surface).map(|(_, state)| state) }
+        else { self.auxiliary.get_mut(&surface).map(|aux| &mut aux.state) }
     }
 
-    fn poll(&mut self, app: AppId, model: &mut Desktop, policy: &[SurfacePolicy; APP_COUNT]) -> Vec<(AppId, ImageChange)> {
+    fn poll(&mut self, app: AppId, model: &mut Desktop, policy: &[SurfacePolicy; APP_COUNT], free: &mut WindowSet) -> Vec<(AppId, ImageChange)> {
         let mut changes = Vec::new();
         let mode = model.window(app).mode;
-        let help = AppId::MinesweeperHelp;
         if mode == Mode::Closed && (!self.stopped || self.failed) {
+            self.close_bound(model);
             self.stop();
             self.failed = false;
         }
@@ -401,7 +419,7 @@ impl Slot {
                     self.inflight = Some(Request { surface: PRIMARY, input: Input::Configure(Resolution::Standard) });
                 }
                 Err(error) => {
-                    self.fail(app, &error);
+                    self.fail(app, &error, model);
                     return vec![(app, ImageChange::Clear(true))];
                 }
             }
@@ -420,20 +438,28 @@ impl Slot {
                         failure = Some("unexpected surface reply".into()); break;
                     }
                     if request.is_some_and(|r| r.input == Input::CloseSurface) {
-                        self.auxiliary = None;
+                        self.auxiliary.remove(&reply.surface);
                         continue;
                     }
-                    let target = if reply.surface == PRIMARY { app } else { help };
+                    let target = if reply.surface == PRIMARY { Some(app) }
+                        else { self.auxiliary.get(&reply.surface).and_then(|aux| aux.shell) };
                     let Some(state) = self.state_mut(reply.surface) else {
                         failure = Some("unbound auxiliary reply".into()); break;
                     };
-                    if let Some(change) = state.observe(reply.frame) { changes.push((target, change)); }
+                    if let Some(change) = state.observe(reply.frame) {
+                        if let Some(target) = target { changes.push((target, change)); }
+                    }
                     if let Some(id) = reply.opened {
-                        self.auxiliary = Some((id, SurfaceState::default()));
-                        changes.push((help, ImageChange::Clear(false)));
-                        // The shell is driven by the application's announcement,
-                        // never by a compositor-side interpretation of Help pixels.
-                        model.open_auxiliary();
+                        // A shared allocator, independent of process or wire ID.
+                        // Denial is a normal retirement, not a process failure.
+                        let shell = free.iter().next().filter(|&shell| model.open_auxiliary(shell));
+                        if let Some(shell) = shell {
+                            *free = free.without(shell);
+                            changes.push((shell, ImageChange::Clear(false)));
+                        } else {
+                            self.denied = self.denied.saturating_add(1);
+                        }
+                        self.auxiliary.insert(id, Auxiliary { shell, state: SurfaceState::default() });
                     }
                 }
                 Ok(Reply::Failed(error)) => { failure = Some(error); break; }
@@ -442,33 +468,50 @@ impl Slot {
             }
         }
         if let Some(error) = failure {
-            self.fail(app, &error);
-            if app == AppId::Minesweeper { model.close_auxiliary(); }
+            self.fail(app, &error, model);
             changes.push((app, ImageChange::Clear(true)));
             return changes;
         }
         if self.inflight.is_some() { return changes; }
-        let mut next = None;
-        if let Some((id, state)) = &mut self.auxiliary {
-            let input = if model.window(help).mode == Mode::Closed { Some(Input::CloseSurface) }
-                else if state.seq == 0 { Some(Input::Configure(Resolution::Standard)) }
-                else { state.next(policy[help.index()].visible, policy[help.index()].configure) };
-            next = input.map(|input| Request { surface: *id, input });
-        }
-        let primary_policy = policy[app.index()];
-        let request = next.or_else(|| self.primary.next(primary_policy.visible, primary_policy.configure)
-            .map(|input| Request { surface: PRIMARY, input }));
+        // Give every live surface a turn even when the primary continuously
+        // emits gaze/input events. Close acknowledgements have first priority.
+        let closing = self.auxiliary.iter().find(|(_, aux)| {
+            aux.shell.is_none_or(|shell| model.window(shell).mode == Mode::Closed)
+        }).map(|(&id, _)| Request { surface: id, input: Input::CloseSurface });
+        let request = closing.or_else(|| {
+            let mut ids = vec![PRIMARY];
+            ids.extend(self.auxiliary.keys().copied());
+            let start = ids.partition_point(|id| *id <= self.last_served);
+            let n = ids.len();
+            ids.rotate_left(start % n);
+            for id in ids {
+                let input = if id == PRIMARY {
+                    let p = policy[app.index()];
+                    self.primary.next(p.visible, p.configure)
+                } else {
+                    let aux = self.auxiliary.get_mut(&id).expect("live surface");
+                    let Some(shell) = aux.shell else { continue; };
+                    if aux.state.seq == 0 { Some(Input::Configure(Resolution::Standard)) }
+                    else {
+                        let p = policy[shell.index()];
+                        aux.state.next(p.visible, p.configure)
+                    }
+                };
+                if let Some(input) = input { return Some(Request { surface: id, input }); }
+            }
+            None
+        });
         if let Some(request) = request {
             let Some(worker) = &self.worker else { return changes; };
             match worker.tx.try_send(request) {
                 Ok(()) => {
                     self.inflight = Some(request);
+                    self.last_served = request.surface;
                     if let Some(state) = self.state_mut(request.surface) { state.sent(request.input); }
                 }
                 Err(TrySendError::Full(_)) => {}
                 Err(TrySendError::Disconnected(_)) => {
-                    self.fail(app, "application command channel disconnected");
-                    if app == AppId::Minesweeper { model.close_auxiliary(); }
+                    self.fail(app, "application command channel disconnected", model);
                     changes.push((app, ImageChange::Clear(true)));
                 }
             }
@@ -481,22 +524,36 @@ impl Slot {
 pub(crate) struct NativeApps([Slot; 2]);
 
 impl NativeApps {
-    fn owner_index(app: AppId) -> Option<usize> {
-        match app { AppId::Xeyes => Some(0), AppId::Minesweeper | AppId::MinesweeperHelp => Some(1), _ => None }
+    fn binding(&self, app: AppId) -> Option<(usize, SurfaceId)> {
+        if app == AppId::Xeyes { return Some((0, PRIMARY)); }
+        if app == AppId::Minesweeper { return Some((1, PRIMARY)); }
+        if !app.is_auxiliary() { return None; }
+        self.0.iter().enumerate().find_map(|(owner, slot)| {
+            slot.auxiliary.iter().find_map(|(&id, aux)| {
+                (aux.shell == Some(app)).then_some((owner, id))
+            })
+        })
     }
+
+    fn free_shells(&self, model: &Desktop, presentation: &Presentation, busy: bool) -> WindowSet {
+        WindowSet::from_filter(|id| !busy && id.is_auxiliary()
+            && model.window(id).mode == Mode::Closed
+            && !presentation.window(id).drawn()
+            && self.binding(id).is_none())
+    }
+
     fn surface_mut(&mut self, app: AppId) -> Option<&mut SurfaceState> {
-        let slot = &mut self.0[Self::owner_index(app)?];
-        if app == AppId::MinesweeperHelp { slot.auxiliary.as_mut().map(|(_, state)| state) }
-        else { Some(&mut slot.primary) }
+        let (owner, id) = self.binding(app)?;
+        self.0[owner].state_mut(id)
     }
+
     pub fn key(&self, app: AppId) -> Option<SurfaceKey> {
-        let slot = &self.0[Self::owner_index(app)?];
+        let (owner, id) = self.binding(app)?;
+        let slot = &self.0[owner];
         if slot.pid.is_none() || slot.stopped || slot.failed { return None; }
-        let (id, state) = if app == AppId::MinesweeperHelp {
-            let (id, state) = slot.auxiliary.as_ref()?;
-            (*id, state)
-        } else { (PRIMARY, &slot.primary) };
-        (state.seq != 0).then_some(SurfaceKey { epoch: slot.epoch, id })
+        let state = if id == PRIMARY { &slot.primary }
+            else { &slot.auxiliary.get(&id)?.state };
+        (state.seq != 0).then_some(SurfaceKey { owner: AppId::NATIVE[owner], epoch: slot.epoch, id })
     }
     pub fn click(&mut self, press: SurfacePress) {
         // A click captured against a retired surface/connection must never
@@ -536,10 +593,26 @@ impl NativeApps {
     pub fn surface_report(&self) -> [SurfaceReport; 2] {
         self.0.each_ref().map(|slot| slot.primary.report())
     }
+    // Retained for older smoke consumers that exercised a single Minesweeper Help.
     pub fn auxiliary_report(&self) -> Option<(SurfaceId, u32, u32, SurfaceReport)> {
         let slot = &self.0[1];
-        let (id, state) = slot.auxiliary.as_ref()?;
-        Some((*id, slot.pid?, state.seq, state.report()))
+        let (&id, aux) = slot.auxiliary.iter().find(|(_, aux)| aux.shell.is_some())?;
+        Some((id, slot.pid?, aux.state.seq, aux.state.report()))
+    }
+
+    pub fn denied_report(&self) -> [u64; 2] { self.0.each_ref().map(|slot| slot.denied) }
+
+    pub fn auxiliaries_report(&self) -> Vec<(usize, usize, SurfaceId, u32, u32, SurfaceReport)> {
+        let mut report = Vec::new();
+        for (owner, slot) in self.0.iter().enumerate() {
+            let Some(pid) = slot.pid else { continue; };
+            for (&id, aux) in &slot.auxiliary {
+                if let Some(shell) = aux.shell {
+                    report.push((shell.index(), AppId::NATIVE[owner].index(), id, pid, aux.state.seq, aux.state.report()));
+                }
+            }
+        }
+        report
     }
 }
 
@@ -670,8 +743,10 @@ pub(crate) fn update(
             state.pointer = (state.last_pointer != Some(gaze)).then_some(gaze);
         }
     }
+    let busy = desk.blocks_scene() || interaction.grab.is_some() || interaction.surface_press.is_some() || interaction.press.held().is_some();
+    let mut free = apps.free_shells(&model.0, &presentation, busy);
     for (index, owner) in AppId::NATIVE.into_iter().enumerate() {
-        let changes = apps.0[index].poll(owner, &mut model.0, &policy);
+        let changes = apps.0[index].poll(owner, &mut model.0, &policy, &mut free);
         for (app, change) in changes {
             let Some(texture) = textures.iter().find(|texture| texture.0 == app) else { continue; };
             if let Some(mut image) = images.get_mut(&texture.1) {
@@ -679,8 +754,7 @@ pub(crate) fn update(
                     ImageChange::Clear(failed) => *image = placeholder(failed),
                     ImageChange::Frame(frame) => {
                         if let Err(error) = update_texture(&mut image, frame) {
-                            apps.0[index].fail(owner, &error.to_string());
-                            if owner == AppId::Minesweeper { model.0.close_auxiliary(); }
+                            apps.0[index].fail(owner, &error.to_string(), &mut model.0);
                             *image = placeholder(true);
                             break;
                         }
@@ -694,24 +768,62 @@ pub(crate) fn update(
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn auxiliary(shell: AppId) -> Auxiliary {
+        Auxiliary { shell: Some(shell), state: SurfaceState { seq: 3, ..default() } }
+    }
+
     #[test]
-    fn stale_surface_capture_is_rejected_after_reopen() {
+    fn stale_capture_rejected_after_id_epoch_or_owner_change() {
         let mut apps = NativeApps::default();
+        let shell = AppId::Auxiliary1;
         apps.0[1].pid = Some(123);
         apps.0[1].epoch = 1;
-        apps.0[1].auxiliary = Some((2, SurfaceState { seq: 3, ..default() }));
-        let key = apps.key(AppId::MinesweeperHelp).unwrap();
-        let press = SurfacePress { app: AppId::MinesweeperHelp, key, button: MouseButton::Left, cursor: Vec2::ZERO, pixel: (1, 1) };
-        apps.0[1].auxiliary = Some((3, SurfaceState { seq: 4, ..default() }));
+        apps.0[1].auxiliary.insert(2, auxiliary(shell));
+        let key = apps.key(shell).unwrap();
+        let press = SurfacePress { app: shell, key, button: MouseButton::Left, cursor: Vec2::ZERO, pixel: (1, 1) };
+        apps.0[1].auxiliary.clear();
+        apps.0[1].auxiliary.insert(3, auxiliary(shell));
         apps.click(press);
-        assert!(apps.surface_mut(AppId::MinesweeperHelp).unwrap().clicks.is_empty());
+        assert!(apps.surface_mut(shell).unwrap().clicks.is_empty());
         apps.0[1].epoch = 2;
-        apps.0[1].auxiliary = Some((2, SurfaceState { seq: 3, ..default() }));
+        apps.0[1].auxiliary.clear();
+        apps.0[1].auxiliary.insert(2, auxiliary(shell));
         apps.click(press);
-        assert!(apps.surface_mut(AppId::MinesweeperHelp).unwrap().clicks.is_empty());
-        let key = apps.key(AppId::MinesweeperHelp).unwrap();
-        apps.click(SurfacePress { key, ..press });
-        assert_eq!(apps.surface_mut(AppId::MinesweeperHelp).unwrap().clicks.len(), 1);
+        assert!(apps.surface_mut(shell).unwrap().clicks.is_empty());
+        apps.0[1].auxiliary.clear();
+        apps.0[0].pid = Some(321);
+        apps.0[0].epoch = 1;
+        apps.0[0].auxiliary.insert(2, auxiliary(shell));
+        apps.click(press);
+        assert!(apps.surface_mut(shell).unwrap().clicks.is_empty());
+        apps.click(SurfacePress { key: apps.key(shell).unwrap(), ..press });
+        assert_eq!(apps.surface_mut(shell).unwrap().clicks.len(), 1);
+    }
+
+    #[test]
+    fn shared_shells_are_exclusive_until_acknowledged_and_not_reallocated_mid_grab() {
+        let mut apps = NativeApps::default();
+        let mut model = Desktop::native_demo();
+        let presentation = Presentation::new(&model);
+        assert_eq!(apps.free_shells(&model, &presentation, false).len(), 4);
+        assert!(apps.free_shells(&model, &presentation, true).is_empty());
+        let a = AppId::Auxiliary1;
+        let b = AppId::Auxiliary2;
+        assert!(model.open_auxiliary(a));
+        assert!(model.open_auxiliary(b));
+        apps.0[0].auxiliary.insert(2, auxiliary(a));
+        apps.0[1].auxiliary.insert(2, auxiliary(b));
+        assert_eq!(apps.binding(a), Some((0, 2)));
+        assert_eq!(apps.binding(b), Some((1, 2)));
+        let visible = Presentation::new(&model);
+        model.close_auxiliary(a);
+        assert!(!apps.free_shells(&model, &presentation, false).contains(a));
+        apps.0[0].auxiliary.remove(&2);
+        assert!(!apps.free_shells(&model, &visible, false).contains(a));
+        assert!(apps.free_shells(&model, &presentation, false).contains(a));
+        apps.0[1].close_bound(&mut model);
+        assert_eq!(model.window(b).mode, Mode::Closed);
+        assert_eq!(model.window(AppId::Xeyes).mode, Mode::Normal);
     }
 
     #[test]

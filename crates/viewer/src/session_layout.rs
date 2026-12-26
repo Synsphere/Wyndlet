@@ -17,7 +17,8 @@ use wyndlet_core::{
     snapshot::DesktopSnapshot, spatial::DockSlot,
 };
 
-const PROFILE: &str = "wyndlet.layout/3";
+const PROFILE: &str = "wyndlet.layout/4";
+const MULTI_PROFILE: &str = "wyndlet.layout/3";
 const NATIVE_PROFILE: &str = "wyndlet.layout/2";
 const LEGACY_PROFILE: &str = "wyndlet.layout/1";
 const LIMIT: u64 = 64 * 1024;
@@ -43,7 +44,7 @@ impl Snapshot {
     fn capture(desktop: &Desktop, view: &View) -> Self {
         // Runtime child-owned surfaces cannot survive a process connection.
         let mut durable = desktop.clone();
-        durable.close_auxiliary();
+        durable.close_all_auxiliary();
         Self {
             desktop: durable.snapshot(),
             camera_mode: view.target(),
@@ -104,12 +105,16 @@ fn id_name(id: AppId) -> String {
         AppId::Notes => "notes",
         AppId::Xeyes => "xeyes",
         AppId::Minesweeper => "minesweeper",
-        AppId::MinesweeperHelp => "minesweeper-help",
+        AppId::Auxiliary1 => "surface-1",
+        AppId::Auxiliary2 => "surface-2",
+        AppId::Auxiliary3 => "surface-3",
+        AppId::Auxiliary4 => "surface-4",
     }
     .to_owned()
 }
 
 fn parse_id(name: &str) -> Result<AppId, String> {
+    if name == "minesweeper-help" { return Ok(AppId::Auxiliary1); }
     AppId::ALL
         .into_iter()
         .find(|&id| id_name(id) == name)
@@ -200,13 +205,16 @@ impl Wire {
     fn decode(self) -> Result<Snapshot, String> {
         let legacy = self.profile == LEGACY_PROFILE;
         let previous = self.profile == NATIVE_PROFILE;
-        if !legacy && !previous && self.profile != PROFILE {
+        let multi = self.profile == MULTI_PROFILE;
+        if !legacy && !previous && !multi && self.profile != PROFILE {
             return Err(format!("unsupported layout profile: {}", self.profile));
         }
         let count = if legacy {
             AppId::STATIC.len()
         } else if previous {
-            APP_COUNT - 1
+            6
+        } else if multi {
+            7
         } else {
             APP_COUNT
         };
@@ -237,6 +245,9 @@ impl Wire {
                 None => None,
             };
         }
+        // Preserve old order, prepending exactly the IDs not present in that profile.
+        let missing: Vec<_> = desktop.order.into_iter().filter(|id| id.index() >= count).collect();
+        desktop.order[..APP_COUNT - count].copy_from_slice(&missing);
         for (index, name) in self.back_to_front.iter().enumerate() {
             desktop.order[index + APP_COUNT - count] = parse(name)?;
         }
@@ -276,14 +287,19 @@ impl Wire {
             ],
             radius: self.camera.radius,
         };
-        // A saved file cannot create a new auxiliary without a child announcement.
-        let aux = AppId::MinesweeperHelp.index();
-        if snapshot.desktop.windows[aux].mode != Mode::Closed || snapshot.desktop.docking[aux].is_some() || !snapshot.desktop.groups[aux].is_empty() {
-            return Err("saved layout contains a live transient surface".into());
+        // A saved file cannot create any child-owned transient surface.
+        for id in AppId::AUXILIARY {
+            let aux = id.index();
+            if snapshot.desktop.windows[aux].mode != Mode::Closed
+                || snapshot.desktop.docking[aux].is_some()
+                || !snapshot.desktop.groups[aux].is_empty()
+            {
+                return Err("saved layout contains a live transient surface".into());
+            }
         }
-        // All model invariants and camera bounds must pass before returning.
-        snapshot.clone().restore()?;
-        Ok(snapshot)
+        // Validate before canonicalising the unused shells, including old layout/3.
+        let (desktop, view) = snapshot.restore()?;
+        Ok(Snapshot::capture(&desktop, &view))
     }
 }
 
@@ -604,16 +620,27 @@ mod tests {
     }
 
     #[test]
-    fn previous_native_layout_migrates_and_live_help_is_not_persisted() {
+    fn previous_layouts_migrate_and_live_auxiliaries_are_not_persisted() {
         let mut desktop = Desktop::native_demo();
         let before = Snapshot::capture(&desktop, &View::default());
         let mut wire = Wire::from_snapshot(&before);
         wire.profile = NATIVE_PROFILE.into();
-        wire.windows.retain(|w| w.id != "minesweeper-help");
-        wire.back_to_front.retain(|id| id != "minesweeper-help");
+        wire.windows.retain(|w| !parse_id(&w.id).unwrap().is_auxiliary());
+        wire.back_to_front.retain(|id| !parse_id(id).unwrap().is_auxiliary());
         assert_eq!(wire.decode().unwrap(), before);
-        desktop.open_auxiliary();
-        assert_eq!(desktop.window(AppId::MinesweeperHelp).mode, Mode::Normal);
+        let mut old = Wire::from_snapshot(&before);
+        old.profile = MULTI_PROFILE.into();
+        old.windows.retain(|w| parse_id(&w.id).unwrap().index() < 7);
+        old.back_to_front.retain(|id| parse_id(id).unwrap().index() < 7);
+        for w in &mut old.windows {
+            if w.id == "surface-1" { w.id = "minesweeper-help".into(); }
+        }
+        for id in &mut old.back_to_front {
+            if id == "surface-1" { *id = "minesweeper-help".into(); }
+        }
+        assert_eq!(old.decode().unwrap(), before);
+        assert!(desktop.open_auxiliary(AppId::Auxiliary1));
+        assert!(desktop.open_auxiliary(AppId::Auxiliary3));
         assert_eq!(Snapshot::capture(&desktop, &View::default()), before);
     }
 

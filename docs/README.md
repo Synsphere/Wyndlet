@@ -30,3 +30,5 @@ Historical plans reconstruct the initial design discussion and its assumptions, 
 - [Fresh-host bootstrap and recovery](bootstrap.md) — Windows and Linux launchers, prerequisite detection and verification.
 
 - [M3.4 native keyboard/text/wheel input](m3-native-input.md) — capture, wire fields, safety and acceptance.
+
+- [M3.5 shared dynamic native shells](m3-dynamic-shells.md) — pooled allocation, process ownership, retirement, layout migration and acceptance.

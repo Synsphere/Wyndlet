@@ -22,7 +22,7 @@ The viewer supports `--acceptance-trace` for disposable graphical test fixtures.
 
 ## Native application surface boundary (M3.1–M3.3)
 
-See [M3.1 native apps](m3-native-apps.md) for the two process-backed applications, inherited pipe protocol, supervision, lifecycle semantics and evidence gates. The viewer links only the wire protocol, not the app implementations. M3.2 extends this initial adapter with negotiated raster density and bounded rectangular damage. M3.3 adds [connection-scoped surface identities and child-announced auxiliary surfaces](m3-multiple-surfaces.md). The first shell adapter reserves one auxiliary role for Minesweeper Help; arbitrary dynamic shell allocation, Xpra streams and partial GPU uploads remain future work.
+See [M3.1 native apps](m3-native-apps.md) for the two process-backed applications, inherited pipe protocol, supervision, lifecycle semantics and evidence gates. The viewer links only the wire protocol, not the app implementations. M3.2 extends this initial adapter with negotiated raster density and bounded rectangular damage. M3.3 adds [connection-scoped surface identities and child-announced auxiliary surfaces](m3-multiple-surfaces.md). [M3.5](m3-dynamic-shells.md) replaces the first reserved role with four dynamically bound, shared generic shells; elastic shell creation, asynchronous events, app-supplied metadata, Xpra streams and partial GPU uploads remain future work.
 
 ## Future backend boundary (design only)
 

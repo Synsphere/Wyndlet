@@ -1,7 +1,7 @@
 //! Xeyes-style native application. No Bevy, X server, host cursor hook or
 //! shared desktop state. It receives only Wyndlet-local pointer samples.
 use wyndlet_native_apps::Canvas;
-use wyndlet_surface::{Input, multiplex::serve_multi};
+use wyndlet_surface::{Input, multiplex::{PRIMARY, serve_multi}};
 
 fn pupil(center: (i32, i32), pointer: Option<(i32, i32)>) -> (i32, i32) {
     let Some((x, y)) = pointer else {
@@ -19,7 +19,17 @@ fn pupil(center: (i32, i32), pointer: Option<(i32, i32)>) -> (i32, i32) {
 
 fn main() -> std::io::Result<()> {
     let mut pointer = None;
-    serve_multi(|_, input, resolution, pixels| {
+    serve_multi(|surface, input, resolution, pixels| {
+        if surface != PRIMARY {
+            let mut c = Canvas::new(pixels, resolution);
+            c.clear([16, 29, 46]);
+            c.text(20, 22, "ABOUT XEYES", 4, [130, 225, 220]);
+            c.text(20, 80, "THIS IS A SECOND SURFACE", 3, [227, 237, 245]);
+            c.text(20, 122, "SAME INDEPENDENT XEYES PROCESS", 2, [227, 237, 245]);
+            c.text(20, 170, &format!("SURFACE {}", surface), 3, [130, 225, 220]);
+            c.text(20, 244, "CLOSE WITHOUT CLOSING XEYES", 2, [156, 184, 207]);
+            return false;
+        }
         match input {
             Input::Pointer(x, y) => pointer = Some((x, y)),
             Input::PointerGone => pointer = None,
@@ -36,8 +46,8 @@ fn main() -> std::io::Result<()> {
             c.ellipse(x, y, 22, 23, [7, 14, 25]);
             c.ellipse(x - 7, y - 9, 7, 7, [248, 251, 255]);
         }
-        c.text(90, 258, "FOLLOW THE DESKTOP POINTER", 2, [156, 184, 207]);
-        false
+        c.text(26, 258, "RIGHT CLICK FOR ABOUT", 2, [156, 184, 207]);
+        matches!(input, Input::Right(..) | Input::Text('h' | 'H'))
     })
 }
 

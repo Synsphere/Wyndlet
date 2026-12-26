@@ -122,10 +122,16 @@ The merged accessibility/native-app source at `b84997a` failed locked resolution
 
 ## M3.3 — Child-announced multiple surfaces
 
-- [ ] Run the display-free process verifier on Windows and Linux. Verify that Minesweeper opens a second surface in the same child, negotiates independent raster sizes, maintains independent baselines, retires its ID on close and allocates a fresh ID on reopen. Reject cross-surface responses and reused or unconfigured IDs. Xeyes must never announce auxiliary surfaces.
+- [ ] Run the display-free process verifier on Windows and Linux. Verify that Minesweeper opens a second surface in the same child, negotiates independent raster sizes, maintains independent baselines, retires its ID on close and allocates a fresh ID on reopen. Reject cross-surface responses and reused or unconfigured IDs. At M3.3 Xeyes did not announce auxiliary surfaces; M3.5 explicitly exercises its About windows.
 - [ ] In `--native-preview`, click Help, capture the separate visible shell and move it independently; close/reopen it and compare the original game PID and board. Close the primary while Help is open and verify both surfaces retire while Xeyes remains alive. Save/restart with Help open: transient child-owned surfaces must not be restored from disk.
 - [ ] Retain actual PNGs and MP4, the exact commit and renderer backend. This is a source candidate until those gates pass. See [multiplexed native surfaces](m3-multiple-surfaces.md).
 
 ### M3.4 native input
 
 Run the native preview with recording enabled. Capture focused Minesweeper with F6; check that arrows and wheel move the selected cell, F flags it, Space reveals, and R does not reset the desktop. Verify camera state remains unchanged. Escape returns to the desktop; a pointer click or focus loss must also revoke capture. Verify child PID stays fixed and no stale input reaches a reopened surface. Record the actual capture, flag, wheel, reveal and release screenshots. See [native input](m3-native-input.md).
+
+### M3.5 shared auxiliary shell pool
+
+- [ ] Open four auxiliary shells across both independent native owners, check unique shell indices and correct owner/PID bindings. Deny an excess request without process failure; close a shell and reassign it to the other owner, verifying fresh input identity and texture baseline.
+- [ ] Minimise and restore a live auxiliary; close the primary with several auxiliaries still live, including minimised ones. Verify its peer and that peer’s auxiliary surfaces survive. Crash either owner in the isolated test; verify all its shells retire. Retain real screenshots and MP4 and compare before/after with actual binary and commit identifiers.
+- [ ] Migrate layout profiles 1–3, with no live child surfaces restored. Check the active-only auxiliary dock/keyboard targets, bounded depth and over-capacity tile rejection. See [M3.5](m3-dynamic-shells.md).

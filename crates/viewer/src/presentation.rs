@@ -20,7 +20,7 @@ impl Sample {
             // Collapse into the corresponding physical dock button. The model
             // retains the full normal layout and pose, even after closing.
             transform =
-                Transform::from_xyz(super::dock_x(app), -3.43, 1.68).with_scale(Vec3::splat(0.12));
+                Transform::from_xyz(super::dock_x(app), -3.43 + super::dock_y(app), 1.68).with_scale(Vec3::splat(0.12));
         }
         Self {
             transform,

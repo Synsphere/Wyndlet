@@ -95,7 +95,7 @@ def check_tiling(trace, members):
 
 
 
-APP_KEYS = ('terminal', 'files', 'monitor', 'notes', 'xeyes', 'minesweeper', 'minesweeper-help')
+APP_KEYS = ('terminal', 'files', 'monitor', 'notes', 'xeyes', 'minesweeper', 'surface-1', 'surface-2', 'surface-3', 'surface-4')
 
 
 def layout_signature(trace):
@@ -117,7 +117,7 @@ def saved_layout_matches(wire, trace):
     def near(a, b):
         return len(a) == len(b) and all(abs(x - y) <= .00002 for x, y in zip(a, b))
     count = len(trace['windows'])
-    profile = {4: 'wyndlet.layout/1', 6: 'wyndlet.layout/2', 7: 'wyndlet.layout/3'}.get(count)
+    profile = {4: 'wyndlet.layout/1', 6: 'wyndlet.layout/2', 10: 'wyndlet.layout/4'}.get(count)
     if profile is None or wire.get('profile') != profile:
         return False
     if wire['focused'] != (APP_KEYS[trace['focused']] if trace['focused'] >= 0 else None):
@@ -916,6 +916,60 @@ class DesktopSmoke:
         self.screenshot('04e-native-auxiliary-reopened')
         self.click(6, 'Close')
         self.wait('help close acknowledged', lambda t: t['settled'] and t['nativeAuxiliary'] is None)
+        # Two owners, overlapping connection-local IDs, multiple live surfaces.
+        def focus_shell(app):
+            self.click(app, 'Dock')
+            self.wait('focus requested shell', lambda t: t['settled'] and t['focused'] == app)
+
+        def open_mine_help(count):
+            focus_shell(5)
+            app_click('help', 1)
+            return self.wait('additional mine Help ready', lambda t:
+                             t['settled'] and len(t['nativeAuxiliaries']) == count and
+                             all(row[4] > 0 for row in t['nativeAuxiliaries']))
+
+        def open_eye_about(count):
+            focus_shell(4)
+            self.move(self.position(4, 'left-eye'))
+            self.command('mousedown', 3, 'mouseup', 3)
+            return self.wait('additional Xeyes About ready', lambda t:
+                             t['settled'] and len(t['nativeAuxiliaries']) == count and
+                             all(row[4] > 0 for row in t['nativeAuxiliaries']))
+
+        # Xeyes has never opened a window in this lane; its first ID is 2.
+        shared = open_eye_about(1)
+        first_eye = shared['nativeAuxiliaries'][0]
+        shared = open_mine_help(2)
+        shared = open_mine_help(3)
+        shared = open_eye_about(4)
+        owners = shared['nativeAuxiliaries']
+        if sorted(row[1] for row in owners) != [4, 4, 5, 5] or len({row[0] for row in owners}) != 4:
+            raise RuntimeError('Generic auxiliary pool failed to assign exclusive shells')
+        if any(row[3] != (eyes if row[1] == 4 else mines) for row in owners):
+            raise RuntimeError('Auxiliary surface bound to wrong process')
+        self.screenshot('04f-native-shared-pool')
+        focus_shell(4)
+        old_denials = self.state()['nativeDenied'][0]
+        self.move(self.position(4, 'left-eye'))
+        self.command('mousedown', 3, 'mouseup', 3)
+        self.wait('full pool retires excess announcement without killing owner', lambda t:
+                  t['nativeDenied'][0] > old_denials and len(t['nativeAuxiliaries']) == 4 and
+                  t['nativeApps'][0][0] == eyes and t['nativeApps'][1][0] == mines)
+        focus_shell(first_eye[0])
+        self.click(first_eye[0], 'Close')
+        self.wait('one shell retired while others remain', lambda t:
+                  t['settled'] and len(t['nativeAuxiliaries']) == 3)
+        reused = open_mine_help(4)
+        if not any(row[0] == first_eye[0] and row[1] == 5 for row in reused['nativeAuxiliaries']):
+            raise RuntimeError('Released shell was not reusable by another owner')
+        self.screenshot('04g-native-cross-owner-reuse')
+        for row in list(reused['nativeAuxiliaries']):
+            focus_shell(row[0])
+            self.click(row[0], 'Close')
+            self.wait('close acknowledged', lambda t, slot=row[0]:
+                      t['settled'] and not any(s[0] == slot for s in t['nativeAuxiliaries']))
+        focus_shell(5)
+        self.screenshot('04h-native-pool-released')
         # Exercise real projection-driven density negotiation without restarting
         # the child. A flagged/revealed board must survive both density tiers.
         original_size = self.state()['nativeSurfaces'][1]['width']
@@ -985,16 +1039,23 @@ class DesktopSmoke:
         # A right drag on the title rotates the shell; app right click does not.
         self.burst_drag(5, 'Title', 3, 30, 9)
         self.screenshot('07-native-rotated', e)
-        app_click('help', 1)
-        self.wait('auxiliary live before parent close', lambda t:
-                  t['settled'] and state_of(t, 6)['presented'] and t['nativeAuxiliary'] is not None and t['nativeAuxiliary'][2] > 0)
-        # Focus the primary shell using its title before closing both surfaces.
-        self.click(5, 'Dock')
-        self.wait('primary focused for close', lambda t: t['settled'] and t['focused'] == 5)
+        open_mine_help(1)
+        live = open_mine_help(2)
+        mine_slots = [row[0] for row in live['nativeAuxiliaries']]
+        live = open_eye_about(3)
+        peer = next(row for row in live['nativeAuxiliaries'] if row[1] == 4)
+        focus_shell(mine_slots[0])
+        self.click(mine_slots[0], 'Minimise')
+        self.wait('minimised auxiliary remains bound', lambda t:
+                  t['settled'] and state_of(t, mine_slots[0])['mode'] == 'Minimised' and
+                  len(t['nativeAuxiliaries']) == 3)
+        focus_shell(5)
         self.click(5, 'Close')
-        self.wait('close stops only Minesweeper', lambda t: t['settled'] and state_of(t, 5)['mode'] == 'Closed' and
+        self.wait('close retires all and only Minesweeper surfaces', lambda t:
+                  t['settled'] and state_of(t, 5)['mode'] == 'Closed' and
                   t['nativeApps'][1][0] is None and t['nativeApps'][0][0] == eyes and
-                  state_of(t, 6)['mode'] == 'Closed' and t['nativeAuxiliary'] is None)
+                  all(state_of(t, slot)['mode'] == 'Closed' for slot in mine_slots) and
+                  len(t['nativeAuxiliaries']) == 1 and t['nativeAuxiliaries'][0][:4] == peer[:4])
         # Linux CI can independently verify that the old child actually exited.
         deadline = time.monotonic() + 8
         while Path(f'/proc/{mines}').exists() and time.monotonic() < deadline:
@@ -1011,7 +1072,9 @@ class DesktopSmoke:
         current = self.state()['nativeApps'][1][0]
         os.kill(eyes, signal.SIGKILL)
         self.wait('one crashed app does not stop its peer or the viewer', lambda t:
-                  t['nativeApps'][0][2] and t['nativeApps'][1][0] == current and not t['nativeApps'][1][2])
+                  t['settled'] and t['nativeApps'][0][2] and t['nativeApps'][1][0] == current and
+                  not t['nativeApps'][1][2] and not t['nativeAuxiliaries'] and
+                  state_of(t, peer[0])['mode'] == 'Closed')
         self.screenshot('10-native-crash-isolated')
         self.click(4, 'Close')
         self.wait('failed shell closed', lambda t: state_of(t, 4)['mode'] == 'Closed' and t['settled'])

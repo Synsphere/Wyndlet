@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise actual independent Rust children using the WYM3/WYAP/3 wire protocol.
+"""Exercise actual independent Rust children using the WYM4/WYAP/3 wire protocol.
 
 Display-free and cross-platform. Not graphical or physical-GPU evidence.
 """
@@ -16,11 +16,12 @@ FRAME_BYTES = WIDTH * HEIGHT * 4
 HEADER = struct.Struct('<4sBBH8I')
 ENVELOPE = struct.Struct('<4sII')
 PRIMARY = 1
+MAX_AUXILIARY = 4
 SIZES = {(480, 280), (960, 560)}
 
 
 def command(seq, kind, x=0, y=0, surface=PRIMARY):
-    return ENVELOPE.pack(b'WYM3', surface, 0) + struct.pack('<4sBBHIii', b'WYAP', 3, kind, 0, seq, x, y)
+    return ENVELOPE.pack(b'WYM4', surface, 0) + struct.pack('<4sBBHIii', b'WYAP', 3, kind, 0, seq, x, y)
 
 
 def configure(seq, density=1, surface=PRIMARY):
@@ -37,7 +38,7 @@ def frames(blob, commands, allow_auxiliary=True):
             raise RuntimeError('Truncated native reply header')
         envelope, surface, opened = ENVELOPE.unpack_from(blob, offset)
         cmd_magic, target, reserved = ENVELOPE.unpack_from(cmd)
-        if envelope != b'WYM3' or cmd_magic != b'WYM3' or reserved != 0 or surface != target or target not in live:
+        if envelope != b'WYM4' or cmd_magic != b'WYM4' or reserved != 0 or surface != target or target not in live:
             raise RuntimeError('Invalid or retired surface identity')
         offset += ENVELOPE.size
         magic, version, kind, reserved, reply_seq, w, h, x, y, rw, rh, length = HEADER.unpack_from(blob, offset)
@@ -56,7 +57,7 @@ def frames(blob, commands, allow_auxiliary=True):
         elif size != (w, h) or previous is None:
             raise RuntimeError('Unexpected resolution or missing baseline')
         may_open = op in (4, 5, 9) or (op == 8 and bool(struct.unpack_from('<i', cmd, ENVELOPE.size + 16)[0] & 1))
-        if opened and (not allow_auxiliary or surface != PRIMARY or len(live) != 1 or opened <= highest or not may_open):
+        if opened and (not allow_auxiliary or len(live) > MAX_AUXILIARY or opened <= highest or not may_open):
             raise RuntimeError('Invalid auxiliary announcement')
         if kind == 130:
             if (x, y, rw, rh, length) != (0, 0, 0, 0, 0):
@@ -115,7 +116,15 @@ def smoke(directory):
             raise RuntimeError('Expected two separate child process IDs')
         eye_commands = [configure(1), command(2, 2, -800, 140), command(3, 2, -800, 140),
                         command(4, 2, 1000, 140), command(5, 3), configure(6, 2),
-                        command(7, 2, 1000, 140), command(8, 3), command(9, 1)]
+                        command(7, 2, 1000, 140), command(8, 3), command(9, 1),
+                        command(10, 5, 140, 142), configure(11, surface=2),
+                        command(12, 5, 140, 142), configure(13, 2, surface=3),
+                        command(14, 5, 140, 142), configure(15, surface=4),
+                        command(16, 5, 140, 142), configure(17, surface=5),
+                        command(18, 5, 140, 142), command(19, 7, surface=3),
+                        command(20, 5, 140, 142), configure(21, surface=6),
+                        command(22, 1, surface=2), command(23, 1, surface=4),
+                        command(24, 1, surface=5), command(25, 1, surface=6)]
         mine_commands = [configure(1), command(2, 5, 338, 256), command(3, 1), configure(4, 2),
                          command(5, 4, 138, 56), configure(6), command(7, 4, 418, 25),
                          command(8, 4, 418, 249), configure(9, 2, surface=2),
@@ -133,7 +142,7 @@ def smoke(directory):
             data, error = proc.communicate(b''.join(inputs), timeout=20)
             if proc.returncode != 0:
                 raise RuntimeError(f'Native app exited {proc.returncode}: {error.decode(errors="replace")}')
-            decoded = list(frames(data, inputs, allow_auxiliary=proc is mines))
+            decoded = list(frames(data, inputs, allow_auxiliary=True))
             results.append([f for f, _ in decoded])
             metrics.append([m for _, m in decoded])
         e, m = results
@@ -144,6 +153,12 @@ def smoke(directory):
             raise RuntimeError('Expected reduced Xeyes damage and zero-payload no-op')
         if em[6]['kind'] != 129 or not 0 < em[6]['payloadBytes'] < 4 * FRAME_BYTES or em[8]['payloadBytes'] != 0:
             raise RuntimeError('Expected reduced 2x Xeyes damage and zero-payload no-op')
+        if [em[i]['opened'] for i in (9, 11, 13, 15, 17, 19)] != [2, 3, 4, 5, None, 6]:
+            raise RuntimeError('Xeyes multiple-window capacity or monotonic reuse failed')
+        if not em[18]['closed'] or e[8] != e[9] or e[8] != e[19]:
+            raise RuntimeError('Creating/closing an About surface changed primary pixels')
+        if any(e[a] != e[b] or em[b]['kind'] != 130 for a, b in ((10, 21), (14, 22), (16, 23), (20, 24))):
+            raise RuntimeError('Independent surface baseline was lost under multiplexing')
         if m[0] == m[1] or m[1] != m[2] or mm[1]['kind'] != 129 or mm[2]['kind'] != 130:
             raise RuntimeError('Flag must produce damage and repeated render must be unchanged')
         for frame, density in ((m[1], 1), (m[3], 2), (m[4], 2), (m[5], 1)):
@@ -175,7 +190,7 @@ def smoke(directory):
             raise RuntimeError('Focus loss failed to clear keyboard mode or ignored input')
         return {'viewerIndependent': True, 'childPids': [eyes.pid, mines.pid],
                 'frameHashes': [[hashlib.sha256(f).hexdigest() for f in fs] for fs in results],
-                'wireUpdates': metrics, 'protocolVersion': 3, 'surfaceProtocolVersion': 3,
+                'wireUpdates': metrics, 'protocolVersion': 3, 'surfaceProtocolVersion': 4,
                 'cleanEofExit': True, 'renderedDesktopQualified': False}
     finally:
         for proc in (eyes, mines):

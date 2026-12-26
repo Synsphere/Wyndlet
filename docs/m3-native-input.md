@@ -11,7 +11,7 @@ Each native application continues to run in its own supervised sibling executabl
 
 ## Wire format
 
-The existing 12-byte WYM3 envelope is unchanged; the inner WYAP version is now **3**. All binaries must be rebuilt together. Each message still has the fixed 20-byte inner command header, no unbounded string payload, and independent negotiated raster baselines. New command kinds encode the following using its two little-endian signed i32 fields:
+At M3.4 the existing 12-byte WYM3 envelope was unchanged (M3.5 uses WYM4); the inner WYAP version is now **3**. All binaries must be rebuilt together. Each message still has the fixed 20-byte inner command header, no unbounded string payload, and independent negotiated raster baselines. New command kinds encode the following using its two little-endian signed i32 fields:
 
 | Kind | x | y |
 |---|---|---|
@@ -28,4 +28,4 @@ Queues retain order within a surface and one outstanding command per process. Pr
 
 Display-free process smoke tests send the actual child executable focus, physical key down/up, Unicode text, wheel, reveal and Help commands, inspect pixels and assert that unfocused input does not change the board. The Python wire-decoder fixtures additionally reject auxiliary announcements from key release, wheel and focus commands. Rust tests cover protocol bounds, key mapping, wheel conversion, stale epochs, overflow and cancellation, and Minesweeper's keyboard behaviour.
 
-The native graphical lane exercises F6 capture, keyboard flag/reveal, wheel selection, desktop-shortcut isolation and Escape release, with real PNG screenshots and an MP4 recording under the existing visual-evidence policy. The candidate patch contains no fabricated screenshot. Require actual Windows/Linux Rust build and process-test success, a rendered recording, and physical-device input review before qualification. Arbitrary dynamic shell allocation remains a separate next increment; the one reserved auxiliary shell is unchanged.
+The native graphical lane exercises F6 capture, keyboard flag/reveal, wheel selection, desktop-shortcut isolation and Escape release, with real PNG screenshots and an MP4 recording under the existing visual-evidence policy. The candidate patch contains no fabricated screenshot. Require actual Windows/Linux Rust build and process-test success, a rendered recording, and physical-device input review before qualification. The input capture work is extended by [M3.5](m3-dynamic-shells.md), which adds owner identity to the key and replaces the reserved slot with a shared pool.

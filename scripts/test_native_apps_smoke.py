@@ -6,7 +6,7 @@ from native_apps_smoke import ENVELOPE, HEADER, WIDTH, HEIGHT, command, configur
 
 
 def packet(seq, kind, w, h, rect, data, surface=1, opened=0):
-    return ENVELOPE.pack(b'WYM3', surface, opened) + HEADER.pack(b'WYAP', 3, kind, 0, seq, w, h, *rect, len(data)) + data
+    return ENVELOPE.pack(b'WYM4', surface, opened) + HEADER.pack(b'WYAP', 3, kind, 0, seq, w, h, *rect, len(data)) + data
 
 
 class NativeSurfaceTests(unittest.TestCase):
@@ -67,6 +67,27 @@ class NativeSurfaceTests(unittest.TestCase):
             list(frames(wire[:-ENVELOPE.size-HEADER.size] + ack(6, opened=2), inputs))
         with self.assertRaises(RuntimeError):
             list(frames(self.full + ack(2, surface=2), [configure(1), command(2, 1)]))
+
+    def test_multiple_live_surfaces_and_capacity(self):
+        def ack(seq, surface=1, opened=0):
+            return packet(seq, 130, WIDTH, HEIGHT, (0, 0, 0, 0), b'', surface, opened)
+        inputs = [configure(1)]
+        replies = [self.full]
+        for target in range(2, 6):
+            seq = len(inputs) + 1
+            inputs.extend([command(seq, 4, 1, 1), configure(seq + 1, surface=target)])
+            replies.extend([ack(seq, opened=target), packet(seq + 1, 128, WIDTH, HEIGHT,
+                           (0, 0, WIDTH, HEIGHT), bytes([target, 0, 0, 255]) * (WIDTH * HEIGHT), target)])
+        seq = len(inputs) + 1
+        with self.assertRaises(RuntimeError):
+            list(frames(b''.join(replies) + ack(seq, opened=6), inputs + [command(seq, 4, 1, 1)]))
+        inputs.extend([command(seq, 7, surface=3), command(seq + 1, 4, 1, 1, surface=2), configure(seq + 2, surface=6)])
+        replies.extend([ack(seq, surface=3), ack(seq + 1, surface=2, opened=6),
+                        packet(seq + 2, 128, WIDTH, HEIGHT, (0, 0, WIDTH, HEIGHT), bytes(WIDTH * HEIGHT * 4), 6)])
+        decoded = list(frames(b''.join(replies), inputs))
+        self.assertEqual(decoded[-2][1]['opened'], 6)
+        self.assertEqual(pixel(decoded[-2][0], 0, 0), (2, 0, 0, 255))
+        self.assertEqual(decoded[-1][1]['surface'], 6)
 
     def test_keyboard_announcement_requires_pressed_key_or_text(self):
         ack = packet(2, 130, WIDTH, HEIGHT, (0, 0, 0, 0), b'', opened=2)

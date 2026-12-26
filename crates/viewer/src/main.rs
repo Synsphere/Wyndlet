@@ -50,7 +50,15 @@ impl DemoMode {
 }
 
 fn dock_x(id: AppId) -> f32 {
-    (id.index() as f32 - (APP_COUNT as f32 - 1.0) / 2.0) * 1.75
+    if id.is_auxiliary() {
+        (id.index() as f32 - 7.5) * 1.75
+    } else {
+        (id.index() as f32 - 2.5) * 1.75
+    }
+}
+
+fn dock_y(id: AppId) -> f32 {
+    if id.is_auxiliary() { -0.56 } else { 0.0 }
 }
 #[derive(Component)]
 struct WindowRoot(AppId);
@@ -310,7 +318,7 @@ fn image_for(id: AppId) -> Image {
         AppId::Files => include_bytes!("../assets/files.png"),
         AppId::Monitor => include_bytes!("../assets/monitor.png"),
         AppId::Notes => include_bytes!("../assets/notes.png"),
-        AppId::Xeyes | AppId::Minesweeper | AppId::MinesweeperHelp => return native_apps::placeholder(false),
+        AppId::Xeyes | AppId::Minesweeper | AppId::Auxiliary1 | AppId::Auxiliary2 | AppId::Auxiliary3 | AppId::Auxiliary4 => return native_apps::placeholder(false),
     };
     embedded_png(data)
 }
@@ -473,7 +481,7 @@ fn setup(
     let accents: [[f32; 3]; APP_COUNT] = std::array::from_fn(|i| match i {
         4 => [0.18, 0.65, 0.61],
         5 => [0.68, 0.39, 0.19],
-        6 => [0.48, 0.55, 0.72],
+        6..=9 => [0.48, 0.55, 0.72],
         _ => p.accents[i],
     });
     let title_active = accents.map(|c| chrome_material(&mut materials, c, &title_image));
@@ -660,7 +668,7 @@ fn setup(
             "Extruded title text",
             id.title(),
             Vec3::ZERO,
-            if matches!(id, AppId::Minesweeper | AppId::MinesweeperHelp) {
+            if id == AppId::Minesweeper || id.is_auxiliary() {
                 0.023
             } else {
                 0.027
@@ -769,18 +777,19 @@ fn setup(
         &frame,
         "Dock housing",
         Vec3::ZERO,
-        Vec3::new(1.75 * APP_COUNT as f32 + 0.30, 0.60, 0.28),
+        Vec3::new(1.75 * 6.0 + 0.30, 0.60, 0.28),
         None,
     );
     for id in AppId::ALL {
         let x = dock_x(id);
+        let y = dock_y(id);
         let entity = box_part(
             &mut commands,
             dock,
             &cube,
             &dock_idle,
             "Launcher button",
-            Vec3::new(x, 0., 0.18),
+            Vec3::new(x, y, 0.18),
             Vec3::new(1.61, 0.46, 0.16),
             Some(Hit {
                 app: id,
@@ -789,7 +798,7 @@ fn setup(
         );
         commands.entity(entity).insert(DockPiece {
             app: id,
-            rest: Transform::from_xyz(x, 0., 0.18).with_scale(Vec3::new(1.61, 0.46, 0.16)),
+            rest: Transform::from_xyz(x, y, 0.18).with_scale(Vec3::new(1.61, 0.46, 0.16)),
         });
         let text = label(
             &mut commands,
@@ -798,8 +807,8 @@ fn setup(
             &white,
             "Dock label",
             id.title(),
-            Vec3::new(x, 0., 0.28),
-            if matches!(id, AppId::Minesweeper | AppId::MinesweeperHelp) {
+            Vec3::new(x, y, 0.28),
+            if id == AppId::Minesweeper || id.is_auxiliary() {
                 0.020
             } else {
                 0.023
@@ -807,7 +816,7 @@ fn setup(
         );
         commands.entity(text).insert(DockPiece {
             app: id,
-            rest: Transform::from_xyz(x, 0., 0.28),
+            rest: Transform::from_xyz(x, y, 0.28),
         });
     }
     commands.insert_resource(Theme {
@@ -962,7 +971,7 @@ fn sync_dock(
     mut pieces: Query<(&DockPiece, &mut Transform, &mut Visibility)>,
 ) {
     for (piece, mut transform, mut visibility) in &mut pieces {
-        let desired = if piece.app == AppId::MinesweeperHelp && model.0.window(piece.app).mode == Mode::Closed {
+        let desired = if piece.app.is_auxiliary() && model.0.window(piece.app).mode == Mode::Closed {
             Visibility::Hidden
         } else { Visibility::Inherited };
         if *visibility != desired { *visibility = desired; }
@@ -1099,7 +1108,7 @@ fn hit_at(
     let ray = camera.0.viewport_to_world(camera.1, cursor).ok()?;
     let mut nearest: Option<(f32, Hit)> = None;
     for (hit, global) in hits {
-        if hit.part == Part::Dock && hit.app == AppId::MinesweeperHelp && model.window(hit.app).mode == Mode::Closed {
+        if hit.part == Part::Dock && hit.app.is_auxiliary() && model.window(hit.app).mode == Mode::Closed {
             continue;
         }
         if hit.part != Part::Dock && !presentation.window(hit.app).drawn() {

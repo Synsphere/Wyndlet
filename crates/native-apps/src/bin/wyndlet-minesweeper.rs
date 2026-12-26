@@ -277,10 +277,11 @@ impl Game {
     }
 }
 
-fn help(resolution: Resolution, pixels: &mut [u8]) {
+fn help(surface: u32, resolution: Resolution, pixels: &mut [u8]) {
     let mut c = Canvas::new(pixels, resolution);
     c.clear([17, 29, 42]);
     c.text(20, 18, "HOW TO PLAY", 4, [132, 229, 215]);
+    c.text(342, 20, &format!("ID {}", surface), 2, [132, 229, 215]);
     let text = [227, 237, 245];
     for (y, line) in [
         (62, "LEFT CLICK TO REVEAL A CELL"),
@@ -300,7 +301,7 @@ fn main() -> std::io::Result<()> {
     let mut game = Game::new(seed);
     serve_multi(|surface, input, resolution, pixels| {
         if surface != PRIMARY {
-            help(resolution, pixels);
+            help(surface, resolution, pixels);
             return false;
         }
         let show_help = matches!(input, Input::Left(x, y) if (368..468).contains(&x) && (233..265).contains(&y))

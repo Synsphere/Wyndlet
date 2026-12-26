@@ -5,7 +5,7 @@ use crate::{APP_COUNT, AppId, Desktop, Mode, Pose, WINDOW_HEIGHT, WINDOW_WIDTH};
 use crate::{MAX_SCALE, MIN_HEIGHT_SCALE, MIN_WIDTH_SCALE};
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct WindowSet(u8);
+pub struct WindowSet(u16);
 
 impl WindowSet {
     pub const fn one(id: AppId) -> Self {
@@ -253,6 +253,9 @@ impl Desktop {
         if selected.is_empty() || selected.intersection(allowed) != selected {
             return;
         }
+        // More than six minimum-sized shells cannot fit this desk's 2x3
+        // tile grid without overlap. Reject the tile transaction intact.
+        if kind == Arrangement::Tile && selected.len() > 6 { return; }
         // Back-to-front order makes cascaded title bars deterministic.
         let order = self.order;
         for (i, id) in order
@@ -356,7 +359,7 @@ mod tests {
 
     #[test]
     fn tile_fits_every_selection_size_and_never_overlaps() {
-        for count in 1..=APP_COUNT {
+        for count in 1..=6 {
             let mut d = Desktop::default();
             for id in AppId::NATIVE {
                 d.dispatch(id, Action::Restore);
@@ -381,6 +384,21 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn over_capacity_tile_is_atomic_and_auxiliary_members_fit_in_bitset() {
+        let mut d = Desktop::default();
+        for id in AppId::NATIVE { d.dispatch(id, Action::Restore); }
+        for id in AppId::AUXILIARY { assert!(d.open_auxiliary(id)); }
+        d.select_all(all());
+        assert_eq!(d.selection().len(), APP_COUNT);
+        assert!(d.selection().contains(AppId::Auxiliary4));
+        let before = d.snapshot();
+        d.arrange_selection(Arrangement::Tile, all());
+        assert_eq!(d.snapshot(), before);
+        d.arrange_selection(Arrangement::Cascade, all());
+        assert_ne!(d.snapshot(), before);
     }
 
     #[test]

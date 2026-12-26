@@ -1,13 +1,14 @@
-//! WYM3 envelope around bounded WYAP/3 pixel messages. Surface IDs belong to
+//! WYM4 envelope around bounded WYAP/3 pixel messages. Surface IDs belong to
 //! one process connection; a fresh connection starts at PRIMARY. IDs are
-//! never recycled within that connection. At most one auxiliary is live in
-//! this first implementation, and only the primary may request its creation.
+//! never recycled within that connection. Each process can own four auxiliary
+//! surfaces; every live configured surface may request another via user input.
 use super::{Frame, Input, Resolution, Update, difference, invalid, read_frame, read_input, write_frame, write_input};
 use std::{collections::BTreeMap, io::{self, Read, Write}};
 
-const MAGIC: [u8; 4] = *b"WYM3";
+const MAGIC: [u8; 4] = *b"WYM4";
 pub type SurfaceId = u32;
 pub const PRIMARY: SurfaceId = 1;
+pub const MAX_AUXILIARY: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Request {
@@ -101,7 +102,7 @@ impl SurfaceBook {
         }
         reply.frame.validate_reply(seq, request.input, previous)?;
         if let Some(id) = reply.opened {
-            if !self.allow_auxiliary || request.surface != PRIMARY || self.live.len() != 1
+            if !self.allow_auxiliary || self.live.len() > MAX_AUXILIARY
                 || id <= self.highest || !matches!(request.input, Input::Left(..) | Input::Right(..) | Input::Text(_) | Input::Key { pressed: true, .. }) {
                 return Err(invalid("invalid auxiliary announcement"));
             }
@@ -122,9 +123,9 @@ struct Raster {
     pixels: Vec<u8>,
 }
 
-/// Return true from the primary draw callback to request an auxiliary window.
+/// Return true from a draw callback to request an auxiliary window.
 /// Only the application decides when to make this request. The compositor
-/// supplies its own shell, routes by ID, and may decline unsupported roles.
+/// supplies its own shell, routes by ID, and may decline when capacity is full.
 pub fn serve_multi(draw: impl FnMut(SurfaceId, Input, Resolution, &mut [u8]) -> bool) -> io::Result<()> {
     serve_stream(io::stdin().lock(), io::stdout().lock(), draw)
 }
@@ -152,7 +153,7 @@ fn serve_stream(mut reader: impl Read, mut writer: impl Write, mut draw: impl Fn
             let update = if configured { Update::Full(raster.pixels.clone()) } else { difference(size, &raster.previous, &raster.pixels) };
             std::mem::swap(&mut raster.previous, &mut raster.pixels);
             raster.pixels.resize(size.byte_len(), 0);
-            let opened = if open && request.surface == PRIMARY && surfaces.len() == 1
+            let opened = if open && surfaces.len() <= MAX_AUXILIARY
                 && matches!(request.input, Input::Left(..) | Input::Right(..) | Input::Text(_) | Input::Key { pressed: true, .. }) {
                 highest = highest.checked_add(1).ok_or_else(|| invalid("surface id exhausted"))?;
                 surfaces.insert(highest, Raster::default());
@@ -201,6 +202,34 @@ mod tests {
         assert!(stream.is_empty());
         assert!(book.check_request(Request { surface: 2, input: Render }).is_err());
         assert!(book.check_request(Request { surface: 1, input: CloseSurface }).is_err());
+    }
+
+    #[test]
+    fn several_live_surfaces_allow_nested_requests_and_enforce_capacity() {
+        let size = Resolution::Standard;
+        let mut book = SurfaceBook::new(true);
+        let mut seq = 1;
+        let configure = |seq, id| Reply { surface: id, opened: None, frame: Frame { seq, size, update: Update::Full(vec![0; size.byte_len()]) } };
+        book.accept(seq, Request { surface: PRIMARY, input: Input::Configure(size) }, &configure(seq, PRIMARY)).unwrap();
+        let input = Input::Left(1, 1);
+        for id in 2..=5 {
+            seq += 1;
+            let owner = if id == 2 { PRIMARY } else { 2 };
+            let reply = Reply { surface: owner, opened: Some(id), frame: Frame { seq, size, update: Update::Unchanged } };
+            book.accept(seq, Request { surface: owner, input }, &reply).unwrap();
+            seq += 1;
+            book.accept(seq, Request { surface: id, input: Input::Configure(size) }, &configure(seq, id)).unwrap();
+        }
+        seq += 1;
+        let open = Reply { surface: PRIMARY, opened: Some(6), frame: Frame { seq, size, update: Update::Unchanged } };
+        assert!(book.accept(seq, Request { surface: PRIMARY, input }, &open).is_err());
+        assert!(book.check_request(Request { surface: 6, input: Input::Configure(size) }).is_err());
+        let close = Reply { surface: 3, opened: None, frame: Frame { seq, size, update: Update::Unchanged } };
+        book.accept(seq, Request { surface: 3, input: Input::CloseSurface }, &close).unwrap();
+        seq += 1;
+        let open = Reply { surface: PRIMARY, opened: Some(6), frame: Frame { seq, size, update: Update::Unchanged } };
+        book.accept(seq, Request { surface: PRIMARY, input }, &open).unwrap();
+        assert!(book.check_request(Request { surface: 3, input: Input::Render }).is_err());
     }
 
     #[test]
