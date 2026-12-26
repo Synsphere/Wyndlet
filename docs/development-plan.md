@@ -49,13 +49,14 @@ Gate: real GPU usability, predictable focus and restore, no orphaned grabs, safe
 - M3.7 source candidate: [asynchronous native events](m3-async-events.md) separates command acknowledgements from app-driven raster damage and primary-owned auxiliary announcements. Xeyes demonstrates autonomous animation and a delayed About window.
 - M3.8 source candidate: [full-baseline refresh and connection recovery](m3-recovery.md) restores an intact app's latest raster without changing its state; explicit restart replaces a failed or running app while preserving its primary shell. Persistent live reattachment is not supported by inherited stdio.
 - M3.9 source candidate: [decoded surface boundary](m3-surface-interface.md) shares scoped surface identities, bounded live lifecycle validation, arbitrary bounded RGBA raster sizes and ordered installed revisions between adapters. Native process scheduling and physical shell assignment remain local; the remote adapter and shared backend registration are not implemented.
+- **M3.10 owner-directed refinement: defer M4 and introduce native spatial Type-interface Cogs.** [MediaSlide directory browser](m3-spatial-cogs.md) is the first candidate, with separate process ownership, real child geometry and a proposed Syn Type-to-Cog association. Qualify it, then build general scene hierarchy, scoped Syn object invocation and registry support before resuming Xpra.
 - Events for open/metadata/close/disconnect/full/damage; commands for visibility, refresh, focus, pointer/button/wheel/key/resize. Support child and popup semantics.
 - Synthetic damage generator: dimensions, crop bounds, byte counts, generations, ordered sequences, full refresh on gap/resize/restore/reconnect, bounded queues and allocations.
 - Persistent textures and partial uploads; measure cost compared with full copies. Ray-to-surface UV/pixel mapping through rotation/scaling.
 
 Gate: separate app processes and crash isolation, deterministic dynamic surfaces, resync, stale-ID rejection, transformed input and bounded memory/upload. Real screenshots and ideally video required. No Xpra prerequisite.
 
-## M4 — Optional read-only Potbot Xpra adapter
+## M4 — Optional read-only Potbot Xpra adapter (deferred)
 
 - Separate crate/module; preserve standalone demo. Connect only via existing admitted per-window transport and pinned decoder initially.
 - Reuse session discovery, scoped tickets and viewer bridge; no service bearer, host socket, Xauthority or custody credentials in scene.

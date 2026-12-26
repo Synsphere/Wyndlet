@@ -6350,6 +6350,7 @@ version = "0.1.0"
 name = "wyndlet-native-apps"
 version = "0.1.0"
 dependencies = [
+ "image",
  "wyndlet-surface",
 ]
 

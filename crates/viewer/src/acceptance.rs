@@ -36,6 +36,7 @@ pub(crate) fn trace_scene(
     view: Res<View>,
     desk: Res<crate::keyboard_desk::KeyboardDesk>,
     apps: Res<crate::native_apps::NativeApps>,
+    spatial: Res<crate::spatial_app::SpatialApp>,
     capture: Res<crate::app_input::Capture>,
     content: Query<(&crate::WindowPiece, &GlobalTransform)>,
     hits: Query<(&Hit, &GlobalTransform)>,
@@ -94,6 +95,16 @@ pub(crate) fn trace_scene(
                             point.y
                         ));
                     }
+                }
+            }
+        }
+    }
+    if spatial.enabled() && presentation.window(AppId::Files).interactive() {
+        for (hit, global) in &hits {
+            if let Part::Spatial { node, .. } = hit.part {
+                if let Ok(point) = camera.world_to_viewport(transform, global.translation()) {
+                    let point = point * window.scale_factor() as f32;
+                    if point.is_finite() { points.push(format!("\"1:spatial-{node}\":[{:.0},{:.0}]", point.x, point.y)); }
                 }
             }
         }
@@ -197,8 +208,10 @@ pub(crate) fn trace_scene(
     let metadata = serde_json::to_string(&apps.metadata_report()).expect("window metadata trace");
     let denied = serde_json::to_string(&apps.denied_report()).expect("denied surface count");
     let app_input = capture.target().map_or(-1, |app| app.index() as i32);
+    let spatial_state = serde_json::to_string(&spatial.trace()).expect("spatial process trace");
+    let spatial_nodes = serde_json::to_string(&spatial.node_trace()).expect("spatial nodes trace");
     let line = format!(
-        "{{\"appInput\":{app_input},\"nativeSurfaces\":{surfaces},\"nativeMetadata\":{metadata},\"nativeAuxiliary\":{auxiliary},\"nativeAuxiliaries\":{auxiliaries},\"nativeDenied\":{denied},\"nativeApps\":{native},\"nativeConnections\":{connections},\"deskOpen\":{desk_open},\"deskApp\":{desk_app},\"deskPage\":\"{desk_page}\",\"deskFocus\":{desk_focus},\"focused\":{focused},\"order\":{order:?},\"cameraOrbits\":{orbits:?},\"grabbed\":{grabbed},\"selection\":[{selection}],\"groups\":[{groups}],\"snapGuides\":[{guide_x},{guide_y}],\"pressed\":{pressed},\"hovered\":{hovered},\"depression\":{depression:.5},\"settled\":{settled},\"keyShadows\":{shadows},\"cameraMode\":\"{mode}\",\"cameraTarget\":\"{:?}\",\"cameraTransition\":{},\"cameraFlatten\":{:.5},\"cameraOrbit\":[{:.5},{:.5}],\"cameraZoom\":{:.5},\"windowFocused\":{},\"windows\":[{}],\"points\":{{{}}}}}",
+        "{{\"spatialApp\":{spatial_state},\"spatialNodes\":{spatial_nodes},\"appInput\":{app_input},\"nativeSurfaces\":{surfaces},\"nativeMetadata\":{metadata},\"nativeAuxiliary\":{auxiliary},\"nativeAuxiliaries\":{auxiliaries},\"nativeDenied\":{denied},\"nativeApps\":{native},\"nativeConnections\":{connections},\"deskOpen\":{desk_open},\"deskApp\":{desk_app},\"deskPage\":\"{desk_page}\",\"deskFocus\":{desk_focus},\"focused\":{focused},\"order\":{order:?},\"cameraOrbits\":{orbits:?},\"grabbed\":{grabbed},\"selection\":[{selection}],\"groups\":[{groups}],\"snapGuides\":[{guide_x},{guide_y}],\"pressed\":{pressed},\"hovered\":{hovered},\"depression\":{depression:.5},\"settled\":{settled},\"keyShadows\":{shadows},\"cameraMode\":\"{mode}\",\"cameraTarget\":\"{:?}\",\"cameraTransition\":{},\"cameraFlatten\":{:.5},\"cameraOrbit\":[{:.5},{:.5}],\"cameraZoom\":{:.5},\"windowFocused\":{},\"windows\":[{}],\"points\":{{{}}}}}",
         view.target(),
         view.transitioning(),
         view.flatten(),

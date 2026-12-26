@@ -40,3 +40,5 @@ Historical plans reconstruct the initial design discussion and its assumptions, 
 - [M3.8 surface refresh and recovery](m3-recovery.md) — full-baseline resync, epoch-safe restart, lightweight native-protocol CI and evidence requirements.
 
 - [M3.9 decoded surface boundary](m3-surface-interface.md) — transport-neutral lifecycle validation, decoded raster dimensions/revisions, common texture installation and adapter integration limits.
+
+- [M3.10 native spatial Type-interface Cogs](m3-spatial-cogs.md) — bounded 3D scene content, independent Rust MediaSlide directory browser and candidate Syn Cog association; draft pending qualification.

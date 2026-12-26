@@ -6,9 +6,9 @@
 
 Wyndlet is a standalone native Rust windowing environment for the [Synsphere](https://github.com/Synsphere) ecosystem. Its desktop is a genuine three-dimensional scene: a window is a solid spatial object, not a flat desktop screenshot with a visual transform applied. Its title, controls, body and content are independently modelled and rendered.
 
-The long-term goal is an extensible spatial desktop for local and remote Potbot applications via Xpra. The current priority is **building and qualifying the independent desktop with process-backed native applications**, before the optional Xpra backend is introduced.
+The long-term goal is an extensible spatial desktop for local and remote Potbot applications via Xpra. The current priority is **native spatial UI interface Cogs for Syn Types**, with independent process-backed applications. The optional Xpra backend is deferred by owner direction.
 
-> **Status:** M3.9 source candidate, not a production release. The initial commit compiled on Linux and Windows in provisional CI. The lockfile repair from the exact M3.2 CI run adds two missing Bevy dependency edges without changing pinned versions; the new locked build still needs qualification. Exact-head locked builds, software-rendered smoke, physical-GPU graphical acceptance and performance measurements remain separate qualification gates. No Potbot, Xpra or Syn service is needed to run the desktop or its two native apps. Building requires a Rust toolchain and dependencies.
+> **Status:** M3.10 source candidate, not a production release. The initial commit compiled on Linux and Windows in provisional CI. The lockfile repair from the exact M3.2 CI run adds two missing Bevy dependency edges without changing pinned versions; the new locked build still needs qualification. Exact-head locked builds, software-rendered smoke, physical-GPU graphical acceptance and performance measurements remain separate qualification gates. No Potbot, Xpra or Syn service is needed to run the desktop or the local native apps. Building requires a Rust toolchain and dependencies.
 
 ## Features in the current source
 
@@ -21,6 +21,10 @@ The long-term goal is an extensible spatial desktop for local and remote Potbot 
 - Unlit application textures, separate from material lighting.
 - A GPU-independent Rust core for state, transforms and hit-testing.
 - Independent native Xeyes and Minesweeper processes, with private bounded surface/input IPC.
+
+### Native spatial Type-interface Cog (M3.10)
+
+MediaSlide is being ported to Rust as a directory browser composed of real 3D nodes, rather than a React page on a flat texture. Run ` .\Run-Wyndlet.cmd --directory "C:\path\to\pictures" ` (Windows) or `./scripts/run.sh --directory "$HOME/Pictures"` (Linux). The approved sibling `wyndlet-mediaslide` process owns the directory view, selection, paging and PNG previews; Wyndlet owns physical geometry, camera and ray picking. The proposed [Cog descriptor](interfaces/mediaslide-directory.json) is available through `--list-interface-cogs`. Live Syn association and invocation are not implemented. See [M3.10 spatial Cogs](docs/m3-spatial-cogs.md) for the protocol, trust boundary, remaining limitations and visual acceptance lane.
 
 ### Native applications (M3.1–M3.9)
 

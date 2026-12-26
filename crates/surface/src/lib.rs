@@ -6,6 +6,7 @@ use std::io::{self, Read, Write};
 pub mod multiplex;
 pub mod metadata;
 pub mod scene;
+pub mod spatial_ui;
 
 pub const WIDTH: u32 = 480;
 pub const HEIGHT: u32 = 280;

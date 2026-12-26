@@ -1,0 +1,27 @@
+{
+  "profile": "syn.ui-interface-cog/1",
+  "status": "local-source-candidate",
+  "cogRef": "syn://cog/mediaslide-directory",
+  "cogTypeRef": "syn://type/ui-interface",
+  "typeAssociations": [
+    {
+      "sourceRef": "syn://type/directory-listing",
+      "targetRef": "syn://cog/mediaslide-directory",
+      "relationshipType": "has-ui-interface"
+    }
+  ],
+  "name": "MediaSlide Directory Browser",
+  "presentationModes": ["list", "details", "thumbnails", "slide"],
+  "implementation": {
+    "runtime": "wyndlet-spatial/1",
+    "builtinExecutable": "wyndlet-mediaslide",
+    "processModel": "independent-local-process"
+  },
+  "invocation": {
+    "intendedInput": "Syn directory-listing object reference",
+    "localPrototypeInput": "explicit operator-selected directory root",
+    "capabilities": ["directory.enumerate", "file.metadata.read", "file.png.preview"],
+    "writes": false,
+    "network": false
+  }
+}

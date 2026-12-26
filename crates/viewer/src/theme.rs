@@ -554,9 +554,10 @@ impl LoadedTheme {
 }
 
 pub(crate) enum Launch {
-    Run(Option<PathBuf>, crate::session_layout::LayoutChoice, bool),
+    Run(Option<PathBuf>, crate::session_layout::LayoutChoice, bool, Option<PathBuf>),
     Check(PathBuf),
     Help,
+    ListInterfaceCogs,
 }
 
 pub(crate) fn arguments(args: impl IntoIterator<Item = OsString>) -> Result<Launch, String> {
@@ -567,11 +568,20 @@ pub(crate) fn arguments(args: impl IntoIterator<Item = OsString>) -> Result<Laun
     let mut layout = LayoutChoice::Default;
     let mut trace = false;
     let mut static_demo = false;
+    let mut directory = None;
     while let Some(arg) = args.next() {
         if arg == "--acceptance-trace" {
             trace = true;
         } else if arg == "--static-demo" {
             static_demo = true;
+        } else if arg == "--list-interface-cogs" {
+            if theme.is_some() || check || trace || static_demo || directory.is_some() || layout != LayoutChoice::Default || args.next().is_some() { return Err("--list-interface-cogs must be used alone".into()); }
+            return Ok(Launch::ListInterfaceCogs);
+        } else if arg == "--directory" {
+            if directory.is_some() { return Err("Select one directory root".into()); }
+            let path = args.next().ok_or("--directory requires a path")?;
+            if path.is_empty() || path.to_string_lossy().starts_with("--") { return Err("--directory requires a path".into()); }
+            directory = Some(PathBuf::from(path));
         } else if arg == "--help" || arg == "-h" {
             return Ok(Launch::Help);
         } else if arg == "--theme" || arg == "--check-theme" {
@@ -605,16 +615,18 @@ pub(crate) fn arguments(args: impl IntoIterator<Item = OsString>) -> Result<Laun
         }
     }
     if check {
-        if trace || static_demo || layout != LayoutChoice::Default {
+        if trace || static_demo || directory.is_some() || layout != LayoutChoice::Default {
             return Err("Layout and trace options require a running desktop".into());
         }
         return Ok(Launch::Check(theme.expect("theme check requires path")));
     }
+    if static_demo && directory.is_some() { return Err("--directory cannot be combined with --static-demo".into()); }
+    // Directory invocations are transient by default; do not persist a path.
     // Ordinary smoke tests never access a user's persistent desktop.
-    if (trace || static_demo) && layout == LayoutChoice::Default {
+    if (trace || static_demo || directory.is_some()) && layout == LayoutChoice::Default {
         layout = LayoutChoice::Disabled;
     }
-    Ok(Launch::Run(theme, layout, static_demo))
+    Ok(Launch::Run(theme, layout, static_demo, directory))
 }
 
 #[cfg(test)]
@@ -742,7 +754,7 @@ mod tests {
         let parse = |args: &[&str]| arguments(args.iter().map(|arg| OsString::from(*arg)));
         assert!(matches!(
             parse(&["--theme", "test.json"]).unwrap(),
-            Launch::Run(Some(_), _, false)
+            Launch::Run(Some(_), _, false, None)
         ));
         assert!(matches!(
             parse(&["--check-theme", "test.json"]).unwrap(),
@@ -754,12 +766,15 @@ mod tests {
         use crate::session_layout::LayoutChoice;
         assert!(matches!(
             parse(&["--acceptance-trace"]).unwrap(),
-            Launch::Run(None, LayoutChoice::Disabled, false)
+            Launch::Run(None, LayoutChoice::Disabled, false, None)
         ));
         assert!(matches!(
             parse(&["--acceptance-trace", "--layout", "demo.json"]).unwrap(),
-            Launch::Run(None, LayoutChoice::Explicit(_), false)
+            Launch::Run(None, LayoutChoice::Explicit(_), false, None)
         ));
+        assert!(matches!(parse(&["--directory", "demo"]).unwrap(), Launch::Run(None, LayoutChoice::Disabled, false, Some(_))));
+        assert!(parse(&["--directory", "demo", "--static-demo"]).is_err());
+        assert!(parse(&["--directory"]).is_err());
         assert!(parse(&["--layout"]).is_err());
         assert!(parse(&["--layout", "a", "--no-layout"]).is_err());
         assert!(parse(&["--check-theme", "a", "--layout", "b"]).is_err());

@@ -109,6 +109,8 @@ jobs:
         run: |
           python3 -B -m unittest discover -s scripts -p test_native_apps_smoke.py
           python3 -B scripts/native_apps_smoke.py --bin-dir target/release
+          python3 -B -m unittest discover -s scripts -p test_spatial_app_smoke.py
+          python3 -B scripts/spatial_app_smoke.py --bin-dir target/release
   check:
     needs: lockfile
     strategy:
@@ -153,7 +155,10 @@ jobs:
       - name: Native surface wire verifier fixture tests
         run: python -B -m unittest discover -s scripts -p test_native_apps_smoke.py
       - name: Exercise independent native processes over bounded stdio (no display)
-        run: python -B scripts/native_apps_smoke.py --bin-dir target/release
+        run: |
+          python -B scripts/native_apps_smoke.py --bin-dir target/release
+          python -B -m unittest discover -s scripts -p test_spatial_app_smoke.py
+          python -B scripts/spatial_app_smoke.py --bin-dir target/release
       - name: Validate external theme manifests with the built application (no display)
         run: |
           cargo run --release --locked -- --check-theme themes/aurora.json
@@ -192,6 +197,7 @@ jobs:
           xvfb-run -a -s '-screen 0 1600x1000x24 -nolisten tcp' /usr/bin/python3 -B scripts/gui_smoke.py --disposable-display --binary target/release/wyndlet --out artifacts/gui-smoke/layout --layout-preview --record || status=1
           xvfb-run -a -s '-screen 0 1600x1000x24 -nolisten tcp' /usr/bin/python3 -B scripts/gui_smoke.py --disposable-display --binary target/release/wyndlet --out artifacts/gui-smoke/keyboard --keyboard-preview --record || status=1
           xvfb-run -a -s '-screen 0 1600x1000x24 -nolisten tcp' /usr/bin/python3 -B scripts/gui_smoke.py --disposable-display --binary target/release/wyndlet --out artifacts/gui-smoke/native-apps --native-preview --record || status=1
+          xvfb-run -a -s '-screen 0 1600x1000x24 -nolisten tcp' /usr/bin/python3 -B scripts/gui_smoke.py --disposable-display --binary target/release/wyndlet --out artifacts/gui-smoke/directory --directory-preview --record || status=1
           exit "$status"
       - name: Retain rendered evidence and logs (including failed smoke)
         if: always() && runner.os == 'Linux'

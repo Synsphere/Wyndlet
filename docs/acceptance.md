@@ -157,3 +157,7 @@ Run the native preview with recording enabled. Capture focused Minesweeper with 
 - [ ] Run the shared lifecycle and raster tests with distinct backend/source/epoch/incarnation keys, parent retirement, arbitrary bounded extents, malformed damage and missing revisions.
 - [ ] Run the viewer texture ingress tests for an arbitrary non-native size and full refresh after a revision gap.
 - [ ] Rerun the real native preview and confirm that autonomous animation and F10 full refresh advance installed pixel revisions without PID changes or game reset. Preserve actual screenshots, MP4 and trace. See [M3.9](m3-surface-interface.md).
+
+## M3.10 spatial Cog evidence
+
+See [M3.10 spatial Cogs](m3-spatial-cogs.md) for the independent wire/process test, synthetic directory fixture and real X11 screenshot/recording lane. Treat implementation, CI rendering and hardware acceptance as distinct; no live Syn registration or Xpra qualification is claimed.

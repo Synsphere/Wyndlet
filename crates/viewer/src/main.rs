@@ -11,6 +11,7 @@ mod pointer;
 mod presentation;
 mod session_layout;
 mod spatial_guides;
+mod spatial_app;
 mod surface_scene;
 mod theme;
 
@@ -39,13 +40,16 @@ struct Model(Desktop);
 #[derive(Resource)]
 struct DemoMode {
     static_demo: bool,
+    directory: bool,
 }
 impl DemoMode {
     fn initial(&self) -> Desktop {
         if self.static_demo {
             Desktop::default()
         } else {
-            Desktop::native_demo()
+            let mut desktop = Desktop::native_demo();
+            if self.directory { desktop.dispatch(AppId::Files, Action::Restore); desktop.set_window_metadata(AppId::Files, "MediaSlide".into(), Default::default()); }
+            desktop
         }
     }
 }
@@ -105,6 +109,7 @@ enum Part {
     Close,
     Resize,
     Dock,
+    Spatial { epoch: u64, revision: u64, node: u32 },
 }
 impl Part {
     fn control_slot(self) -> Option<usize> {
@@ -199,19 +204,24 @@ fn main() {
             std::process::exit(2);
         }
     };
-    let (path, check_only, layout, static_demo) = match launch {
+    let (path, check_only, layout, static_demo, directory) = match launch {
+        theme::Launch::ListInterfaceCogs => {
+            println!("{}", spatial_app::COG_DESCRIPTOR);
+            return;
+        }
         theme::Launch::Help => {
             println!(
-                "Wyndlet [--theme <manifest.json>] [--layout <file.json> | --no-layout] [--static-demo] [--acceptance-trace]\nWyndlet --check-theme <manifest.json>"
+                "Wyndlet [--theme <manifest.json>] [--layout <file.json> | --no-layout] [--static-demo | --directory <path>] [--acceptance-trace]\nWyndlet --check-theme <manifest.json>\nWyndlet --list-interface-cogs"
             );
             return;
         }
-        theme::Launch::Run(path, layout, static_demo) => (path, false, layout, static_demo),
+        theme::Launch::Run(path, layout, static_demo, directory) => (path, false, layout, static_demo, directory),
         theme::Launch::Check(path) => (
             Some(path),
             true,
             session_layout::LayoutChoice::Disabled,
             false,
+            None,
         ),
     };
     let loaded = match theme::LoadedTheme::load(path.as_deref()) {
@@ -226,9 +236,10 @@ fn main() {
         return;
     }
     let settings = loaded.config;
-    let demo = DemoMode { static_demo };
-    let (desktop, view, layout_store) =
+    let demo = DemoMode { static_demo, directory: directory.is_some() };
+    let (mut desktop, view, layout_store) =
         session_layout::LayoutStore::open_with_default(layout, demo.initial());
+    if demo.directory { desktop.dispatch(AppId::Files, Action::Restore); desktop.set_window_metadata(AppId::Files, "MediaSlide".into(), Default::default()); }
     let presentation = Presentation::new(&desktop);
     App::new()
         .add_plugins(DefaultPlugins.set(WindowPlugin {
@@ -255,6 +266,7 @@ fn main() {
         .insert_resource(settings)
         .insert_resource(loaded.chrome)
         .insert_resource(Model(desktop))
+        .insert_resource(spatial_app::SpatialApp::new(directory))
         .insert_resource(demo)
         .init_resource::<native_apps::NativeApps>()
         .init_resource::<app_input::Capture>()
@@ -274,11 +286,12 @@ fn main() {
                 interact,
                 camera_view::controls,
                 toggle_shadows,
-                (native_apps::update, native_apps::sync_labels).chain(),
+                (native_apps::update, native_apps::sync_labels, spatial_app::update).chain(),
                 presentation::animate_windows,
                 presentation::animate_controls,
                 sync_scene,
                 sync_pieces,
+                spatial_app::sync,
                 sync_dock,
                 sync_chrome,
                 style_scene,
@@ -389,6 +402,7 @@ fn setup(
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
     model: Res<Model>,
+    demo: Res<DemoMode>,
     view: Res<View>,
     settings: Res<ThemeConfig>,
     mut chrome: ResMut<PreparedChrome>,
@@ -612,7 +626,7 @@ fn setup(
             PieceKind::Bezel,
             geometry,
         );
-        let surface_image = images.add(image_for(id));
+        let surface_image = images.add(if id == AppId::Files && demo.directory { native_apps::placeholder(false) } else { image_for(id) });
         let surface_mat = materials.add(StandardMaterial {
             base_color_texture: Some(surface_image.clone()),
             unlit: true,
@@ -668,7 +682,7 @@ fn setup(
             root,
             &white,
             "Extruded title text",
-            id.title(),
+            model.0.title(id),
             Vec3::ZERO,
             if id == AppId::Minesweeper || id.is_auxiliary() {
                 0.023
@@ -809,7 +823,7 @@ fn setup(
             dock,
             &white,
             "Dock label",
-            id.title(),
+            model.0.title(id),
             Vec3::new(x, y, 0.28),
             if id == AppId::Minesweeper || id.is_auxiliary() {
                 0.020
@@ -1268,6 +1282,7 @@ fn interact(
     mut presentation: ResMut<Presentation>,
     demo: Res<DemoMode>,
     mut apps: ResMut<native_apps::NativeApps>,
+    mut spatial: ResMut<spatial_app::SpatialApp>,
     buttons: Res<ButtonInput<MouseButton>>,
     keys: Res<ButtonInput<KeyCode>>,
     mut native_events: MessageReader<WindowEvent>,
@@ -1315,6 +1330,7 @@ fn interact(
     if shortcuts && keys.just_pressed(KeyCode::KeyR) {
         model.0 = demo.initial();
         apps.reset();
+        spatial.reset();
         *presentation = Presentation::new(&model.0);
         interaction.cancel();
         interaction.pointer.reset(true, window.cursor_position());
@@ -1461,7 +1477,9 @@ fn interact(
                     && interaction.surface_press.is_none() =>
             {
                 if let Some(hit) = hit_at(cursor, &model.0, &presentation, camera, &hits) {
-                    if button == MouseButton::Left && hit.part.click_action().is_some() {
+                    if button == MouseButton::Left && matches!(hit.part, Part::Spatial { .. }) {
+                        interaction.press.arm(hit);
+                    } else if button == MouseButton::Left && hit.part.click_action().is_some() {
                         interaction.press.arm(hit);
                     } else if button == MouseButton::Left
                         && ctrl
@@ -1557,7 +1575,9 @@ fn interact(
                     let over = cursor
                         .and_then(|cursor| hit_at(cursor, &model.0, &presentation, camera, &hits));
                     if let Some(hit) = interaction.press.release(over) {
-                        activate_control(&mut model.0, hit);
+                        if let Part::Spatial { epoch, revision, node } = hit.part {
+                            if spatial.activate(epoch, revision, node) { model.0.dispatch(hit.app, Action::Focus); model.0.clear_selection(); }
+                        } else { activate_control(&mut model.0, hit); }
                     }
                 }
             }

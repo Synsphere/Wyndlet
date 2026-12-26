@@ -188,7 +188,7 @@ def binary_sha256(path):
 
 
 class DesktopSmoke:
-    def __init__(self, binary: Path, out: Path, theme: Path | None = None, record=False, layout: Path | None = None, native: bool = False):
+    def __init__(self, binary: Path, out: Path, theme: Path | None = None, record=False, layout: Path | None = None, native: bool = False, directory: Path | None = None):
         self.out = out
         self.binary = binary
         self.theme = theme
@@ -199,7 +199,9 @@ class DesktopSmoke:
         self.log = out / 'viewer.log'
         self.log_file = self.log.open('xb')
         command = [str(binary), '--acceptance-trace']
-        if not native:
+        if directory is not None:
+            command += ['--directory', str(directory)]
+        elif not native:
             command.append('--static-demo')
         if theme is not None:
             command += ['--theme', str(theme)]
@@ -1184,6 +1186,56 @@ class DesktopSmoke:
             raise RuntimeError('Resync changed the rendered Minesweeper interior')
 
 
+    def directory_preview(self):
+        self.find_window()
+        first = self.wait('MediaSlide process and first scene', lambda t: t['settled'] and t['spatialApp'][0] and t['spatialApp'][2] == 1 and not t['spatialApp'][4])
+        pid, epoch = first['spatialApp'][:2]
+        self.start_recording()
+        self.key('f')
+        self.wait('maximised directory', lambda t: t['settled'] and state_of(t,1)['mode']=='Maximised')
+        original = self.screenshot('01-directory-thumbnail-solids')
+
+        def activate(node):
+            before = self.state()['spatialApp'][2]
+            self.move(self.position(1, f'spatial-{node}'))
+            self.command('mousedown','1')
+            try:
+                self.wait('pressed spatial solid', lambda t: t['pressed'] is not None and 'Spatial' in t['pressed'])
+            finally:
+                self.command('mouseup','1')
+            return self.wait('new scene from same child', lambda t: t['spatialApp'][2] == before+1 and not t['spatialApp'][4] and t['spatialApp'][:2] == [pid,epoch])
+
+        activate(101)
+        slide = activate(4)
+        if not any(n[3] for n in slide['spatialNodes']) or not any(n[0] == 21 and n[4] for n in slide['spatialNodes']):
+            raise RuntimeError('slide scene lacks turned cards or PNG stage')
+        self.screenshot('02-directory-3d-filmstrip', original, min_change=.005)
+        activate(1)
+        self.screenshot('03-directory-list')
+        activate(2)
+        self.screenshot('04-directory-details')
+        activate(7)
+        self.screenshot('05-directory-next-page')
+        activate(6)
+        activate(100)
+        activate(8)
+        self.screenshot('06-directory-enter-folder')
+        activate(5)
+        activate(3)
+        self.key('f')
+        self.wait('restored directory', lambda t: t['settled'] and state_of(t,1)['mode']=='Normal')
+        self.drag(1,'Title',3,55,12,lambda t: abs(state_of(t,1)['pose'][2]) > .12)
+        self.screenshot('07-directory-rotated-real-geometry')
+        self.key('m')
+        self.wait('minimised child retained',lambda t: t['settled'] and state_of(t,1)['mode']=='Minimised' and t['spatialApp'][0] == pid)
+        self.key('2')
+        self.wait('restored same child',lambda t: t['settled'] and state_of(t,1)['mode']=='Normal' and t['spatialApp'][0] == pid)
+        self.key('Delete')
+        self.wait('closed directory child', lambda t: t['settled'] and t['spatialApp'][0] is None)
+        self.key('2')
+        self.wait('new connection epoch',lambda t: t['settled'] and t['spatialApp'][0] and t['spatialApp'][1] > epoch and t['spatialApp'][2]==1)
+        self.screenshot('08-directory-reopened')
+
     def keyboard_preview(self):
         initial, regions = self.initial_desktop()
         initial_screen = self.screenshot('01-keyboard-desktop', regions=regions)
@@ -1307,13 +1359,14 @@ def main():
     previews.add_argument('--spatial-preview', action='store_true', help='Exercise alignment guides and docking on an isolated desktop')
     previews.add_argument('--group-preview', action='store_true', help='Exercise native multi-selection, grouping and arrangements')
     previews.add_argument('--layout-preview', action='store_true', help='Save and restore a private desktop across two real processes')
+    previews.add_argument('--directory-preview', action='store_true', help='Exercise native MediaSlide spatial directory scene')
     previews.add_argument('--native-preview', action='store_true', help='Exercise independent native Xeyes and Minesweeper processes')
     previews.add_argument('--keyboard-preview', action='store_true', help='Exercise the real keyboard desk and direct keyboard controls')
     args = parser.parse_args()
     if args.lighting_preview:
         if not args.theme or args.preview_baseline:
             parser.error('--lighting-preview requires --theme and forbids --preview-baseline')
-    elif args.camera_preview or args.spatial_preview or args.group_preview or args.layout_preview or args.keyboard_preview or args.native_preview:
+    elif args.camera_preview or args.spatial_preview or args.group_preview or args.layout_preview or args.keyboard_preview or args.native_preview or args.directory_preview:
         if args.preview_baseline:
             parser.error('Camera/spatial/group/layout/keyboard previews forbid --preview-baseline')
     elif bool(args.theme) != bool(args.preview_baseline):
@@ -1326,7 +1379,12 @@ def main():
     binary = args.binary.resolve(strict=True)
     digest = binary_sha256(binary)
     layout = args.out.resolve() / 'layout.json' if args.layout_preview else None
-    run = DesktopSmoke(binary, args.out, theme, args.record, layout, native=args.native_preview)
+    directory = None
+    if args.directory_preview:
+        from spatial_app_smoke import fixture
+        directory = args.out.resolve() / 'fixture'
+        fixture(directory)
+    run = DesktopSmoke(binary, args.out, theme, args.record, layout, native=args.native_preview, directory=directory)
     passed = False
     try:
         if args.lighting_preview:
@@ -1339,6 +1397,8 @@ def main():
             run.group_preview()
         elif args.layout_preview:
             run.layout_preview()
+        elif args.directory_preview:
+            run.directory_preview()
         elif args.native_preview:
             run.native_apps_preview()
         elif args.keyboard_preview:
@@ -1362,6 +1422,7 @@ def main():
             'layoutPreview': args.layout_preview,
             'keyboardPreview': args.keyboard_preview,
             'nativePreview': args.native_preview,
+            'directoryPreview': args.directory_preview,
             'restoredRecording': run.restored_recording,
             'cameraTransitionsObserved': sorted(run.camera_motion_seen),
             'ciSourceCommit': os.environ.get('GITHUB_SHA'),
