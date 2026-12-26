@@ -72,6 +72,16 @@ impl Plane {
     }
 }
 
+/// Same rest-space coordinates as captured pointer frames, without capture.
+pub(crate) fn canvas_at(scene: &Scene, node: u32, solid: &GlobalTransform,
+    camera: (&Camera, &GlobalTransform), cursor: Vec2) -> Option<[f32;2]> {
+    let n=scene.nodes.iter().find(|n|n.id==node && n.actionable)?;
+    let transforms=scene.transforms().ok()?;
+    let (center,axes,extent)=n.placed(*transforms.get(&n.parent)?);
+    let g=Plane {solid:*solid,center,axes,extent}.geometry(camera,cursor)?;
+    Some([g.position[0]+500.,280.-g.position[1]])
+}
+
 pub(crate) struct Drag {
     pub(crate) hit: Hit,
     target: Target,

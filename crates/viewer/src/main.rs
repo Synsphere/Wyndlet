@@ -182,6 +182,7 @@ struct Interaction {
     pointer: PointerTimeline,
     surface_press: Option<native_apps::SurfacePress>,
     spatial_wheel: bool,
+    spatial_press_origin: Option<Vec2>,
     guides: Guides,
 }
 impl Interaction {
@@ -190,6 +191,7 @@ impl Interaction {
         self.hovered = None;
         self.press.cancel();
         self.surface_press = None;
+        self.spatial_press_origin = None;
         self.guides = Guides::default();
     }
 }
@@ -1549,6 +1551,10 @@ fn interact(
                 interaction.cancel();
             }
             PointerAction::Move(cursor) => {
+                if interaction.spatial_press_origin.is_some_and(|p|p.distance(cursor)>4.) {
+                    interaction.spatial_press_origin=None;
+                    interaction.press.cancel();
+                }
                 if let Some(hit) = interaction.press.held().filter(|&h| spatial_drag::is_control(h)) {
                     let over = hit_at(cursor, &model.0, &presentation, camera, &hits);
                     spatial.move_pointer(hit, camera, cursor, spatial_drag::modifiers(&keys), over);
@@ -1566,7 +1572,7 @@ fn interact(
                             if hits.iter().find(|(candidate, _, _)| **candidate == hit).is_some_and(|(_, solid, _)| {
                                 spatial.begin_pointer(hit, solid, camera, cursor, spatial_drag::modifiers(&keys))
                             }) { interaction.press.arm(hit); }
-                        } else { interaction.press.arm(hit); }
+                        } else { interaction.press.arm(hit); interaction.spatial_press_origin=Some(cursor); }
                     } else if button == MouseButton::Left && hit.part.click_action().is_some() {
                         interaction.press.arm(hit);
                     } else if button == MouseButton::Left
@@ -1670,7 +1676,14 @@ fn interact(
                         if finished { model.0.dispatch(hit.app, Action::Focus); model.0.clear_selection(); }
                     } else if let Some(hit) = interaction.press.release(over) {
                         if let Part::Spatial { epoch, revision, node } = hit.part {
-                            if spatial.activate(hit.app, epoch, revision, node) { model.0.dispatch(hit.app, Action::Focus); model.0.clear_selection(); }
+                            let origin=interaction.spatial_press_origin.take();
+                            if let Some(cursor)=cursor.filter(|c|origin.is_some_and(|p|p.distance(*c)<=4.)) {
+                                let delivered=hits.iter().find(|(candidate,_,_)|**candidate==hit).is_some_and(|(_,solid,_)|
+                                    spatial.click_control(hit,solid,camera,cursor,spatial_drag::modifiers(&keys)));
+                                if delivered || spatial.activate(hit.app, epoch, revision, node) {
+                                    model.0.dispatch(hit.app, Action::Focus); model.0.clear_selection();
+                                }
+                            }
                         } else { activate_control(&mut model.0, hit); }
                     }
                 }
@@ -1703,11 +1716,16 @@ fn interact(
     }
     if !buttons.pressed(MouseButton::Left) {
         interaction.press.cancel();
+        interaction.spatial_press_origin=None;
     }
     interaction.hovered = interaction
         .pointer
         .cursor()
         .and_then(|cursor| hit_at(cursor, &model.0, &presentation, camera, &hits));
+    if shortcuts && interaction.press.held().is_none() && interaction.surface_press.is_none() {
+        let hovered=interaction.hovered.and_then(|h|hits.iter().find(|(candidate,_,_)|**candidate==h).map(|(_,solid,_)|(h,solid)));
+        spatial.hover_control(hovered,camera,interaction.pointer.cursor(),spatial_drag::modifiers(&keys));
+    }
 }
 
 /// Toggle only the shadow map. Camera, materials, local window state and the

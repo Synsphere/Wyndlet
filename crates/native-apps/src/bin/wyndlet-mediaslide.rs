@@ -7,8 +7,8 @@ use wyndlet_surface::{
     spatial_controls::{Axis, ClippedRect3D, ScrollBar3D, ScrollView3D, SmoothScroll3D, SplitPane3D, VirtualStrip3D},
     spatial_graph::{self as graph, Rigid},
     spatial_clip::{self as viewport_clip, ClipRect},
-    spatial_pointer::{Kind, PointerType, Target},
-    spatial_events::{EventPhase, EventTree, UiEvent},
+    spatial_pointer::{Kind, PointerType, Target, Router, Sample},
+    spatial_events::{EventKind, EventPhase, EventTree, UiEvent},
     spatial_pointer_wire::{self as pointer, PointerFrame, Request, RootInput, ScrollRegion, DeltaMode, NavigationKey},
 };
 
@@ -1085,18 +1085,96 @@ fn pose_inside(node: &Node, parent: &Group, child: &Group, viewport: [u16;4]) ->
         && center[2]-half[2]>=0. && center[2]+half[2]<=180.
 }
 
+/// Connection-local ordinary mouse listener state. Hover is observational;
+/// only an admitted click executes the existing Browser default action.
+struct MouseEvents {
+    router: Router,
+    started: Instant,
+    hovered: Option<Target>,
+    last_click: Option<(PathBuf, Instant, [f32;2])>,
+}
+impl MouseEvents {
+    fn new() -> Self {
+        Self {router:Router::default(),started:Instant::now(),hovered:None,last_click:None}
+    }
+    fn receive(&mut self, browser:&mut Browser, scene:&Scene, event:RootInput) -> io::Result<()> {
+        let RootInput::Mouse {node,click,client,canvas,modifiers}=event else {return Err(invalid("not a mouse notice"));};
+        if !event.valid() || !viewport_clip::mouse_advertised(scene) {return Err(invalid("unnegotiated mouse notice"));}
+        let target=(node!=0).then_some(Target(u32::from(node)));
+        if target.is_some_and(|t|!scene.actionable(Command {revision:scene.revision,node:t.0})) {
+            return Err(invalid("disabled mouse target"));
+        }
+        let root=Target(pointer::ROOT_INPUT_NODE);
+        let tree=EventTree::new(std::iter::once((root,None)).chain(scene.nodes.iter()
+            .filter(|n|n.actionable && u16::try_from(n.id).is_ok()).map(|n|(Target(n.id),Some(root)))))
+            .map_err(|_|invalid("invalid mouse event tree"))?;
+        let now=Instant::now();
+        let sample=Sample {pointer_id:1,pointer_type:PointerType::Mouse,is_primary:true,client,canvas,
+            button:if click {0} else {-1},buttons:0,pressure:0.,width:1.,height:1.,tilt_x:0,tilt_y:0,
+            twist:0,modifiers,timestamp_ms:now.saturating_duration_since(self.started).as_secs_f64()*1000.};
+        if !click {
+            if self.hovered.is_some_and(|t|!tree.contains(t)) {
+                self.router.cancel_all(); self.hovered=None;
+            }
+            let mut events=Vec::new();
+            for e in self.router.route(sample,target) {tree.expand_pointer(e,&mut events);}
+            for e in events {
+                tree.dispatch(&e,|listener| {
+                    if listener.phase!=EventPhase::AtTarget || listener.capture_listener || listener.current_target==root {return;}
+                    match listener.event.kind {
+                        EventKind::Pointer(Kind::Enter) => self.hovered=Some(listener.current_target),
+                        EventKind::Pointer(Kind::Leave) if self.hovered==Some(listener.current_target) => self.hovered=None,
+                        _ => {}
+                    }
+                });
+            }
+            return Ok(());
+        }
+        let target=target.ok_or_else(||invalid("click requires target"))?;
+        let gallery=(100..=111).contains(&target.0);
+        // Resolve against the exact published slot mapping, not an old slot ID.
+        let path=if gallery {browser.view.visible_gallery.get((target.0-100) as usize)
+            .and_then(|&i|browser.entries.get(i)).map(|e|e.path.clone())} else {None};
+        let previous=self.last_click.take();
+        let double=modifiers==0 && path.as_ref().is_some_and(|path|previous.as_ref().is_some_and(|(old,time,point)|
+            old==path && now.saturating_duration_since(*time)<=Duration::from_millis(500)
+                && (point[0]-client[0]).hypot(point[1]-client[1])<=4.));
+        let click=UiEvent {kind:EventKind::Click,target,related_target:None,sample,detail:if double {2} else {1}};
+        if !tree.dispatch(&click, |_| {}).is_some_and(|r|!r.default_prevented) {return Ok(());}
+        browser.activate(target.0);
+        if let Some(path)=path.filter(|p|browser.selected_path().as_ref()==Some(p)) {
+            if double {
+                let dbl=UiEvent {kind:EventKind::DoubleClick,..click};
+                if tree.dispatch(&dbl, |_| {}).is_some_and(|r|!r.default_prevented) {browser.activate(8);}
+            } else if modifiers==0 {self.last_click=Some((path,now,client));}
+        }
+        Ok(())
+    }
+}
+
 fn serve_connection(browser: &mut Browser, mut input: impl io::Read, mut output: impl io::Write) -> io::Result<()> {
     // Scene revisions are scoped to the connection; directory, selection and
     // presentation mode remain owned by the persistent application process.
     let mut current: Option<Scene> = None;
     let mut held=None;
+    let mut mouse=MouseEvents::new();
     browser.stop_scroll(); // Do not carry a timed gesture across reattachments.
     browser.view.renderer_clip=false;
     while let Some((request, clipped)) = viewport_clip::read_request(&mut input)? {
         if clipped && !current.as_ref().is_some_and(viewport_clip::advertised) {
             return Err(invalid("unnegotiated viewport clipping"));
         }
+        if let Request::Input(frame)=request {
+            if frame.event.observation() {
+                let scene=current.as_ref().ok_or_else(||invalid("initial scene required"))?;
+                if !frame.valid() || frame.revision!=scene.revision || held.is_some() {return Err(invalid("stale hover notice"));}
+                mouse.receive(browser,scene,frame.event)?;
+                continue; // Observations never produce a response or change revisions.
+            }
+        }
         browser.view.renderer_clip=clipped;
+        if !matches!(request, Request::Input(frame) if frame.event.mouse())
+            && !matches!(request, Request::Activation(command) if command.node==wire::POLL_NODE) {mouse.last_click=None;}
         let revision = if let Some(scene) = &current {
             match request {
                 Request::Activation(command) => {
@@ -1140,7 +1218,8 @@ fn serve_connection(browser: &mut Browser, mut input: impl io::Read, mut output:
                         || !scene.nodes.iter().any(|n| n.id == pointer::ROOT_INPUT_NODE && !n.actionable) {
                         return Err(invalid("stale or conflicting root input"));
                     }
-                    browser.root_input(frame.event, scene);
+                    if frame.event.mouse() {mouse.receive(browser,scene,frame.event)?;}
+                    else {browser.root_input(frame.event, scene);}
                 }
             }
             scene.revision.checked_add(1).ok_or_else(|| invalid("scene revision exhausted"))?
@@ -1158,6 +1237,36 @@ fn serve_connection(browser: &mut Browser, mut input: impl io::Read, mut output:
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mouse_observations_do_not_advance_revisions_and_double_click_opens() {
+        let fixture=Fixture::new();
+        fs::create_dir(fixture.0.join("album")).unwrap();
+        let mut browser=Browser::new(fixture.0.clone()).unwrap();
+        let mut input=Vec::new();
+        pointer::write_request(&mut input,Request::Activation(Command::INITIAL)).unwrap();
+        for (revision,node,click) in [(1,100,false),(1,0,false),(1,100,true),(2,100,true)] {
+            let event=RootInput::Mouse {node,click,client:[10.,10.],canvas:[20.,20.],modifiers:0};
+            pointer::write_request(&mut input,Request::Input(pointer::InputFrame {revision,event})).unwrap();
+        }
+        let mut output=Vec::new();
+        serve_connection(&mut browser,input.as_slice(),&mut output).unwrap();
+        let mut stream=output.as_slice();
+        for revision in 1..=3 {assert_eq!(wire::read_scene(&mut stream).unwrap().revision,revision);}
+        assert!(stream.is_empty());
+        assert_eq!(browser.directory,browser.root.join("album"));
+    }
+    #[test]
+    fn mouse_notice_rejects_stale_recycled_slot() {
+        let fixture=Fixture::new();
+        fs::create_dir(fixture.0.join("album")).unwrap();
+        let mut browser=Browser::new(fixture.0.clone()).unwrap();
+        let mut input=Vec::new();
+        pointer::write_request(&mut input,Request::Activation(Command::INITIAL)).unwrap();
+        let event=RootInput::Mouse {node:100,click:true,client:[10.,10.],canvas:[20.,20.],modifiers:0};
+        for _ in 0..2 {pointer::write_request(&mut input,Request::Input(pointer::InputFrame {revision:1,event})).unwrap();}
+        assert!(serve_connection(&mut browser,input.as_slice(),Vec::new()).is_err());
+        assert_eq!(browser.directory,browser.root);
+    }
     #[test]
     fn modes_share_selection_and_all_scenes_are_bounded() {
         let mut browser = Browser { root: PathBuf::from("root"), directory: PathBuf::from("root"), entries: (0..13).map(|i| Entry {path: PathBuf::from(format!("root/file-{i}.txt")), name: format!("file-{i}.txt").into(), directory: false, bytes: i, modified: None }).collect(), selected: Some(0), page: 0, mode: Mode::Thumbnails, tilted: false, status: "13 ITEMS".into(), preview_cache: Default::default(), tree: Default::default(), view: Default::default(), history: Default::default(), slideshow: None };

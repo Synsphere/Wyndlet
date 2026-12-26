@@ -78,7 +78,8 @@ impl Worker {
     fn spawn(source: Source, endpoint: String, profile: Option<Arc<Profile>>) -> std::io::Result<Self> {
         let mut exe = std::env::current_exe()?;
         exe.set_file_name(format!("{}{}", source.cog.executable(), std::env::consts::EXE_SUFFIX));
-        let (tx, commands) = mpsc::sync_channel(1);
+        // One observation may precede the single scene-producing request.
+        let (tx, commands) = mpsc::sync_channel(2);
         let (replies, rx) = mpsc::sync_channel(2);
         let stop = Arc::new(AtomicBool::new(false));
         let signal = stop.clone();
@@ -143,6 +144,7 @@ fn run_child(exe: PathBuf, source: Source, endpoint: String, stop: &AtomicBool, 
                 return Err("unnegotiated viewport metadata".into());
             }
             clip_enabled = root_input && wyndlet_surface::spatial_clip::advertised(&scene);
+            let mouse_enabled = root_input && wyndlet_surface::spatial_clip::mouse_advertised(&scene);
             let current = scene.nodes.iter().filter(|node| {
                 if node.id == pointer::ROOT_INPUT_NODE { root_input && !node.actionable }
                 else { node.actionable || (node.id == wire::POLL_NODE && !node.actionable) }
@@ -155,7 +157,13 @@ fn run_child(exe: PathBuf, source: Source, endpoint: String, stop: &AtomicBool, 
                 if !matches!(receive.try_recv(), Err(TryRecvError::Empty)) { return Err("unsolicited spatial scene".into()); }
                 match commands.recv_timeout(Duration::from_millis(15)) {
                     Ok(request) if request.admitted(revision, &current)
-                        && (!matches!(request, Request::Input(_)) || root_input) => break request,
+                        && (!matches!(request, Request::Input(_)) || root_input)
+                        && (!matches!(request, Request::Input(i) if i.event.mouse()) || mouse_enabled) => {
+                        if matches!(request, Request::Input(i) if i.event.observation()) {
+                            // Hover is a notification, not a scene-producing command.
+                            wyndlet_surface::spatial_clip::write_request(&mut input,request,clip_enabled).map_err(|e|e.to_string())?;
+                        } else { break request; }
+                    }
                     Ok(_) => return Err("stale spatial action".into()),
                     Err(mpsc::RecvTimeoutError::Timeout) => {},
                     Err(_) => return Ok(()),
@@ -177,10 +185,11 @@ struct Instance {
     drag: Option<Drag>,
     input: VecDeque<RootInput>,
     input_reply: Option<u64>,
+    hover_sent: Option<(u64, RootInput)>,
 }
 impl Instance {
     fn new(root: Source, endpoint: String, profile: Option<Arc<Profile>>) -> Self {
-        Self { root, endpoint, profile, worker: None, scene: None, epoch: 0, pid: None, busy: false, failed: false, last_poll: Instant::now(), displayed: None, retained: RetainedScene::default(), drag: None, input: VecDeque::new(), input_reply: None }
+        Self { root, endpoint, profile, worker: None, scene: None, epoch: 0, pid: None, busy: false, failed: false, last_poll: Instant::now(), displayed: None, retained: RetainedScene::default(), drag: None, input: VecDeque::new(), input_reply: None, hover_sent: None }
     }
     pub(crate) fn reset(&mut self) { self.clear(true); }
     fn clear(&mut self, terminate: bool) {
@@ -191,6 +200,7 @@ impl Instance {
         self.drag = None;
         self.input.clear();
         self.input_reply = None;
+        self.hover_sent = None;
     }
     pub(crate) fn retry(&mut self) -> bool {
         if self.failed { self.failed = false; true } else { false }
@@ -268,6 +278,45 @@ impl SpatialApp {
     pub(crate) fn activate(&mut self, id: AppId, epoch: u64, revision: u64, node: u32) -> bool {
         self.get_mut(id).is_some_and(|app| app.activate(epoch, revision, node))
     }
+    fn mouse_event(app: &Instance, hit: Hit, solid: &GlobalTransform,
+        camera: (&Camera,&GlobalTransform), cursor: Vec2, modifiers: u8, click: bool) -> Option<(u64,RootInput)> {
+        let Part::Spatial {epoch,revision,node}=hit.part else {return None;};
+        let scene=app.scene.as_ref()?;
+        if app.root.cog!=Cog::MediaSlide || app.failed || app.busy || app.drag.is_some()
+            || app.retained.motion.is_some() || app.epoch!=epoch || scene.revision!=revision
+            || app.displayed!=Some((epoch,revision,false)) || !wyndlet_surface::spatial_clip::mouse_advertised(scene) {return None;}
+        let node16=u16::try_from(node).ok()?;
+        let canvas=crate::spatial_drag::canvas_at(scene,node,solid,camera,cursor)?;
+        let event=RootInput::Mouse {node:node16,click,client:cursor.to_array(),canvas,modifiers};
+        event.valid().then_some((revision,event))
+    }
+    pub(crate) fn click_control(&mut self, hit: Hit, solid: &GlobalTransform,
+        camera: (&Camera,&GlobalTransform), cursor: Vec2, modifiers: u8) -> bool {
+        let Some(app)=self.get_mut(hit.app) else {return false;};
+        let Some((revision,event))=Self::mouse_event(app,hit,solid,camera,cursor,modifiers,true) else {return false;};
+        if app.worker.as_ref().is_some_and(|w|w.tx.try_send(Request::Input(InputFrame {revision,event})).is_ok()) {
+            app.input.clear(); app.busy=true; true
+        } else {false}
+    }
+    pub(crate) fn hover_control(&mut self, hit: Option<(Hit,&GlobalTransform)>,
+        camera: (&Camera,&GlobalTransform), cursor: Option<Vec2>, modifiers: u8) {
+        for id in COG_SHELLS {
+            let Some(app)=self.get_mut(id) else {continue;};
+            if app.busy || app.failed || app.drag.is_some() || app.retained.motion.is_some() || !app.input.is_empty() {continue;}
+            let Some(scene)=app.scene.as_ref() else {continue;};
+            if !wyndlet_surface::spatial_clip::mouse_advertised(scene) || app.displayed!=Some((app.epoch,scene.revision,false)) {continue;}
+            let next=hit.filter(|(h,_)|h.app==id).zip(cursor).and_then(|((h,solid),p)|Self::mouse_event(app,h,solid,camera,p,modifiers,false));
+            let next=next.or_else(|| {
+                let (_,RootInput::Mouse {node,client,canvas,..})=app.hover_sent? else {return None;};
+                (node!=0).then_some((scene.revision,RootInput::Mouse {node:0,click:false,client,canvas,modifiers}))
+            });
+            let Some((revision,event))=next else {continue;};
+            if app.hover_sent==Some((revision,event)) {continue;}
+            if app.worker.as_ref().is_some_and(|w|w.tx.try_send(Request::Input(InputFrame {revision,event})).is_ok()) {
+                app.hover_sent=Some((revision,event));
+            }
+        }
+    }
     pub(crate) fn begin_pointer(&mut self, hit: Hit, solid: &GlobalTransform,
         camera: (&Camera, &GlobalTransform), cursor: Vec2, modifiers: u8) -> bool {
         let Part::Spatial { epoch, revision, .. } = hit.part else { return false; };
@@ -327,7 +376,18 @@ impl SpatialApp {
         app.queue_input(RootInput::Key { key, down, repeat, modifiers });
     }
     pub(crate) fn clear_input(&mut self) {
-        for app in self.instances.iter_mut().flatten() { app.input.clear(); }
+        for app in self.instances.iter_mut().flatten() {
+            app.input.clear();
+            if app.busy || app.drag.is_some() {continue;}
+            let Some(scene)=app.scene.as_ref() else {continue;};
+            let Some((_,RootInput::Mouse {node,client,canvas,modifiers,..}))=app.hover_sent else {continue;};
+            if node==0 || !wyndlet_surface::spatial_clip::mouse_advertised(scene) {continue;}
+            let revision=scene.revision;
+            let event=RootInput::Mouse {node:0,click:false,client,canvas,modifiers};
+            if app.worker.as_ref().is_some_and(|w|w.tx.try_send(Request::Input(InputFrame {revision,event})).is_ok()) {
+                app.hover_sent=Some((revision,event));
+            }
+        }
     }
     // Keep the original Files trace for single-Cog acceptance tools.
     pub(crate) fn trace(&self) -> (Option<u32>,u64,u64,usize,bool,bool) { self.get(AppId::Files).map_or((None,0,0,0,false,false), Instance::trace) }

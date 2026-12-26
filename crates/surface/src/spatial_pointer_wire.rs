@@ -213,14 +213,20 @@ impl NavigationKey {
 pub enum RootInput {
     Wheel { region: ScrollRegion, mode: DeltaMode, delta: [f32; 2], client: [f32; 2], modifiers: u8 },
     Key { key: NavigationKey, down: bool, repeat: bool, modifiers: u8 },
+    /// MOUSE1: zero node is a hover exit; click always names a live leaf.
+    Mouse { node: u16, click: bool, client: [f32; 2], canvas: [f32; 2], modifiers: u8 },
 }
 impl RootInput {
+    pub fn observation(self) -> bool { matches!(self, Self::Mouse { click: false, .. }) }
+    pub fn mouse(self) -> bool { matches!(self, Self::Mouse { .. }) }
     pub fn valid(self) -> bool {
         match self {
             Self::Wheel { delta, client, modifiers, .. } =>
                 finite(client) && delta.into_iter().all(|v| v.is_finite() && v.abs() <= 16_384.)
                     && modifiers & !15 == 0,
             Self::Key { down, repeat, modifiers, .. } => (!repeat || down) && modifiers & !15 == 0,
+            Self::Mouse { node, click, client, canvas, modifiers } =>
+                (!click || node != 0) && finite(client) && finite(canvas) && modifiers & !15 == 0,
         }
     }
 }
@@ -240,6 +246,10 @@ pub fn write_root_input(mut w: impl Write, frame: InputFrame) -> io::Result<()> 
             ([0, region as u8, mode as u8, modifiers], [delta[0], delta[1], client[0], client[1]]),
         RootInput::Key { key, down, repeat, modifiers } =>
             ([1, key as u8, u8::from(down) | (u8::from(repeat) << 1), modifiers], [0.; 4]),
+        RootInput::Mouse { node, click, client, canvas, modifiers } => {
+            let [a,b]=node.to_le_bytes();
+            ([if click {3} else {2}, a,b,modifiers], [client[0],client[1],canvas[0],canvas[1]])
+        }
     };
     let mut bytes = [0u8; 32];
     bytes[..4].copy_from_slice(b"WYE1");
@@ -265,6 +275,8 @@ fn read_root_body(mut r: impl Read) -> io::Result<InputFrame> {
             key: NavigationKey::from_code(a).ok_or_else(invalid)?, down: b & 1 != 0,
             repeat: b & 2 != 0, modifiers,
         },
+        2 | 3 => RootInput::Mouse { node:u16::from_le_bytes([a,b]), click:kind==3,
+            client:[values[0],values[1]], canvas:[values[2],values[3]], modifiers },
         _ => return Err(invalid()),
     };
     let frame = InputFrame { revision, event };
@@ -288,7 +300,10 @@ impl Request {
                 && live.contains(&p.event.target.0)
                 && p.event.related_target.is_none_or(|t| is_drag_control(t.0) && live.contains(&t.0)),
             // The worker admits the badge only if it is non-actionable.
-            Self::Input(i) => i.valid() && live.contains(&ROOT_INPUT_NODE),
+            Self::Input(i) => i.valid() && live.contains(&ROOT_INPUT_NODE) && match i.event {
+                RootInput::Mouse { node, .. } => node==0 || live.contains(&u32::from(node)),
+                _ => true,
+            },
         }
     }
 }

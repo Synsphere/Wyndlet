@@ -10,9 +10,13 @@ const MASK: u32 = 0xe000_0000;
 const MAX_OWNER: u32 = 0x0fff_ffff;
 /// The exact CLIP2 badge negotiates signed virtual coordinates. CLIP1 and
 /// older viewers receive the existing conservative, unsigned fallback.
-pub const CAPABILITY_LABEL: &str = "WHEEL / KEYS + CLIP2";
+pub const CAPABILITY_LABEL: &str = "WHEEL / KEYS + CLIP2 + MOUSE1";
 const NEGOTIATE: &[u8; 4] = b"WYX2";
 pub fn advertised(scene: &Scene) -> bool {
+    scene.nodes.iter().any(|n| n.id == pointer::ROOT_INPUT_NODE && !n.actionable
+        && (n.label == CAPABILITY_LABEL || n.label == "WHEEL / KEYS + CLIP2"))
+}
+pub fn mouse_advertised(scene: &Scene) -> bool {
     scene.nodes.iter().any(|n| n.id == pointer::ROOT_INPUT_NODE && !n.actionable && n.label == CAPABILITY_LABEL)
 }
 pub fn write_request(mut w: impl Write, request: Request, clipped: bool) -> io::Result<()> {
