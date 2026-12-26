@@ -1211,11 +1211,26 @@ class DesktopSmoke:
             raise RuntimeError('slide scene lacks turned cards or PNG stage')
         filmstrip = self.screenshot('02-directory-3d-filmstrip', original, min_change=.005)
         tilted = activate(12)
+        before_render, after_render = slide['spatialRender'], tilted['spatialRender']
+        if any(after_render[k] != before_render[k] for k in ('created','removed','solids','preview_uploads')):
+            raise RuntimeError('tilt rebuilt retained solids or reuploaded unchanged previews')
+        if (after_render['label_uploads'] != before_render['label_uploads']+1 or
+                after_render['completed_motions'] != before_render['completed_motions']+1 or
+                after_render['motion_frames'] < before_render['motion_frames']+2 or
+                after_render['bounds_fallbacks'] != before_render['bounds_fallbacks'] or after_render['animating']):
+            raise RuntimeError('tilt did not complete a bounded multi-frame retained transition')
         groups = {g[0]:g for g in tilted['spatialGroups']}
         if groups[1000][3] != [0,12,0] or groups[1101][1] != 1000 or groups[1101][2][2] != 24:
             raise RuntimeError('missing composed filmstrip and selected-card transforms')
         self.screenshot('02a-directory-tilted-hierarchy', filmstrip, min_change=.001)
         nested = activate(102)
+        before_render, after_render = tilted['spatialRender'], nested['spatialRender']
+        if (any(after_render[k] != before_render[k] for k in ('created','removed','solids')) or
+                after_render['preview_uploads'] > before_render['preview_uploads']+1 or
+                after_render['completed_motions'] != before_render['completed_motions']+1 or
+                after_render['motion_frames'] < before_render['motion_frames']+2 or
+                after_render['bounds_fallbacks'] != before_render['bounds_fallbacks']):
+            raise RuntimeError('selection did not retain existing geometry and animate nested card poses')
         groups = {g[0]:g for g in nested['spatialGroups']}
         if groups[1102][2][2] != 24 or groups[1101][2][2] != 0:
             raise RuntimeError('transformed child selection failed')

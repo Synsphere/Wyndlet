@@ -77,10 +77,10 @@ navigation controls are siblings at the content root, so the filmstrip does
 not drag them along. All four view modes, directory navigation and shared
 selection continue to work. The process retains the tilt preference on detach.
 
-This is instantaneous pose replacement, not a keyframe-animation system yet.
-Scene updates still rebuild the scene's ECS objects; retained resources,
-partial node updates, independent app-driven animation and richer interactive
-components should build on this contract next. Generic Syn object invocation
+The original M3.11 renderer used instantaneous pose replacement and rebuilt
+scene entities. [M3.12 retained scenes](m3-spatial-retention.md) supersedes that
+implementation with retained resources and bounded local pose transitions.
+Independent app-driven animation and richer interactive components remain open. Generic Syn object invocation
 and instance discovery are also outstanding.
 
 ## Qualification

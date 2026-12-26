@@ -8,7 +8,7 @@ Wyndlet is a standalone native Rust windowing environment for the [Synsphere](ht
 
 The long-term goal is an extensible spatial desktop for local and remote Potbot applications via Xpra. The current priority is **native spatial UI interface Cogs for Syn Types**, with independent process-backed applications. The optional Xpra backend is deferred by owner direction.
 
-> **Status:** M3.11 source candidate, not a production release. The initial commit compiled on Linux and Windows in provisional CI. The lockfile repair from the exact M3.2 CI run adds two missing Bevy dependency edges without changing pinned versions; the new locked build still needs qualification. Exact-head locked builds, software-rendered smoke, physical-GPU graphical acceptance and performance measurements remain separate qualification gates. No Potbot, Xpra or Syn service is needed to run the desktop or the local native apps. Building requires a Rust toolchain and dependencies.
+> **Status:** M3.12 source candidate, not a production release. The initial commit compiled on Linux and Windows in provisional CI. The lockfile repair from the exact M3.2 CI run adds two missing Bevy dependency edges without changing pinned versions; the new locked build still needs qualification. Exact-head locked builds, software-rendered smoke, physical-GPU graphical acceptance and performance measurements remain separate qualification gates. No Potbot, Xpra or Syn service is needed to run the desktop or the local native apps. Building requires a Rust toolchain and dependencies.
 
 ## Features in the current source
 
@@ -27,6 +27,8 @@ The long-term goal is an extensible spatial desktop for local and remote Potbot 
 MediaSlide is being ported to Rust as a directory browser composed of real 3D nodes, rather than a React page on a flat texture. Run ` .\Run-Wyndlet.cmd --directory "C:\path\to\pictures" ` (Windows) or `./scripts/run.sh --directory "$HOME/Pictures"` (Linux). The approved sibling `wyndlet-mediaslide` process owns the directory view, selection, paging and PNG previews; Wyndlet owns physical geometry, camera and ray picking. The proposed [Cog descriptor](interfaces/mediaslide-directory.json) is available through `--list-interface-cogs`. Live Syn association and invocation are not implemented. See [M3.10 spatial Cogs](docs/m3-spatial-cogs.md) for the protocol, trust boundary, remaining limitations and visual acceptance lane.
 
 The [hierarchical spatial scene contract](docs/m3-spatial-hierarchy.md) adds nested rigid transforms, validated composed bounds and a genuinely tilted slide filmstrip with independently lifted selected cards. In Slide mode click **TILT** / **FLAT**. The updated viewer can still display a reattached flat-scene MediaSlide process; close and reopen that application explicitly to use the new scene features.
+
+The [retained spatial renderer](docs/m3-spatial-retention.md) keeps existing meshes and unchanged previews across scene revisions. TILT/FLAT and selection interpolate local poses with the theme transition duration while retaining the child hierarchy; each intermediate pose must stay inside the content volume. No IPC or executable protocol change is needed.
 
 ### Native applications (M3.1–M3.9)
 

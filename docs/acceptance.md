@@ -165,3 +165,7 @@ See [M3.10 spatial Cogs](m3-spatial-cogs.md) for the independent wire/process te
 ## M3.11 spatial scene hierarchy
 
 The same directory-preview lane now clicks TILT, selects a different card in the transformed group, and returns to FLAT. Retain the before/after screenshots and recording; the trace records the app-reported group poses, while actual pointer activation and changed rendered pixels exercise their composition. See [hierarchy contract](m3-spatial-hierarchy.md). Native process and graphics evidence remain separate.
+
+## M3.12 retained scenes and motion
+
+- [ ] Run the [retained spatial scene checks](m3-spatial-retention.md) on the exact commit. Inspect the actual directory-preview screenshots and recording of TILT/FLAT and selected-card motion. Trace counters must show retained geometry and previews, completed multi-frame transitions, and no bounds fallback in the fixture. Test a zero-motion theme and physical GPU interaction separately.

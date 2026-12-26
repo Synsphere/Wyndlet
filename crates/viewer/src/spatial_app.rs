@@ -2,9 +2,9 @@
 //! scene protocol is not a webview, shader upload or executable plugin API.
 use crate::{Hit, Model, Part, WindowRoot, presentation::Presentation, app_connection::{Link, Profile}};
 use bevy::{asset::RenderAssetUsages, light::{NotShadowCaster, NotShadowReceiver}, prelude::*, render::render_resource::{Extent3d, TextureDimension, TextureFormat}};
-use std::{path::PathBuf, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}, mpsc::{self, Receiver, SyncSender, TryRecvError}}, thread::{self, JoinHandle}, time::{Duration, Instant}};
-use wyndlet_core::{AppId, Mode, WindowLayout};
-use wyndlet_surface::{spatial_graph::Rigid, spatial_ui::{self as wire, Command, Node, Scene}};
+use std::{collections::{BTreeMap, BTreeSet}, path::PathBuf, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}, mpsc::{self, Receiver, SyncSender, TryRecvError}}, thread::{self, JoinHandle}, time::{Duration, Instant}};
+use wyndlet_core::{AppId, Mode, WindowLayout, motion::{Progress, smoothstep}};
+use wyndlet_surface::{spatial_graph::Rigid, spatial_motion::{Pose, SceneMotion}, spatial_ui::{self as wire, Command, Node, Preview, Scene}};
 
 pub(crate) const COG_DESCRIPTOR: &str = include_str!("../../../interfaces/mediaslide-directory.json");
 
@@ -104,12 +104,12 @@ fn run_child(exe: PathBuf, root: PathBuf, stop: &AtomicBool, terminate: &AtomicB
 
 #[derive(Resource)]
 pub(crate) struct SpatialApp {
-    root: Option<PathBuf>, profile: Option<Arc<Profile>>, worker: Option<Worker>, scene: Option<Scene>, epoch: u64,
-    pid: Option<u32>, busy: bool, failed: bool, displayed: Option<(u64, u64, bool)>, entities: Vec<Entity>,
+    root: Option<PathBuf>, profile: Option<Arc<Profile>>, worker: Option<Worker>, scene: Option<Arc<Scene>>, epoch: u64,
+    pid: Option<u32>, busy: bool, failed: bool, displayed: Option<(u64, u64, bool)>, retained: RetainedScene,
 }
 impl SpatialApp {
     pub(crate) fn new(root: Option<PathBuf>, profile: Option<Arc<Profile>>) -> Self {
-        Self { root, profile, worker: None, scene: None, epoch: 0, pid: None, busy: false, failed: false, displayed: None, entities: vec![] }
+        Self { root, profile, worker: None, scene: None, epoch: 0, pid: None, busy: false, failed: false, displayed: None, retained: RetainedScene::default() }
     }
     pub(crate) fn enabled(&self) -> bool { self.root.is_some() }
     pub(crate) fn reset(&mut self) { self.clear(true); }
@@ -117,13 +117,15 @@ impl SpatialApp {
         if let Some(worker) = &self.worker { worker.stopping(terminate); }
         // Do not join a possibly blocked IO worker in the render loop.
         self.scene = None; self.pid = None; self.busy = false; self.failed = false;
+        self.retained.motion = None;
     }
     pub(crate) fn retry(&mut self) -> bool {
         if self.failed && self.enabled() { self.failed = false; true } else { false }
     }
     pub(crate) fn activate(&mut self, epoch: u64, revision: u64, node: u32) -> bool {
         let command = Command { revision, node };
-        if self.busy || self.failed || self.epoch != epoch || !self.scene.as_ref().is_some_and(|scene| scene.actionable(command)) { return false; }
+        if self.busy || self.retained.motion.is_some() || self.failed || self.epoch != epoch
+            || self.displayed != Some((epoch, revision, false)) || !self.scene.as_ref().is_some_and(|scene| scene.actionable(command)) { return false; }
         if self.worker.as_ref().is_some_and(|worker| worker.tx.try_send(command).is_ok()) { self.busy = true; true } else { false }
     }
     pub(crate) fn node_trace(&self) -> Vec<(u32,u16,u16,i8,bool,bool)> {
@@ -132,9 +134,22 @@ impl SpatialApp {
     pub(crate) fn group_trace(&self) -> Vec<(u32,u32,[i16;3],[i8;3])> {
         self.scene.as_ref().map_or_else(Vec::new, |scene| scene.groups.iter().map(|g| (g.id,g.parent,g.translation,g.angles)).collect())
     }
+    pub(crate) fn render_trace(&self) -> RenderTrace {
+        RenderTrace {
+            solids: self.retained.objects.len(),
+            created: self.retained.created,
+            removed: self.retained.removed,
+            label_uploads: self.retained.label_uploads,
+            preview_uploads: self.retained.preview_uploads,
+            motion_frames: self.retained.motion_frames,
+            completed_motions: self.retained.completed_motions,
+            bounds_fallbacks: self.retained.bounds_fallbacks,
+            animating: self.retained.motion.is_some(),
+        }
+    }
     pub(crate) fn trace(&self) -> (Option<u32>, u64, u64, usize, bool, bool) {
         // No paths or filenames in the acceptance trace.
-        (self.pid, self.epoch, self.scene.as_ref().map_or(0, |s| s.revision), self.scene.as_ref().map_or(0, |s| s.nodes.len()), self.busy, self.failed)
+        (self.pid, self.epoch, self.scene.as_ref().map_or(0, |s| s.revision), self.scene.as_ref().map_or(0, |s| s.nodes.len()), self.busy || self.retained.motion.is_some(), self.failed)
     }
 }
 pub(crate) fn update(mut app: ResMut<SpatialApp>, model: Res<Model>) {
@@ -160,7 +175,7 @@ pub(crate) fn update(mut app: ResMut<SpatialApp>, model: Res<Model>) {
         };
         match reply {
             Ok(Reply::Started(pid)) => app.pid = Some(pid),
-            Ok(Reply::Scene(scene)) => { app.scene = Some(scene); app.busy = false; }
+            Ok(Reply::Scene(scene)) => { app.scene = Some(Arc::new(scene)); app.busy = false; }
             Ok(Reply::Failed) | Err(TryRecvError::Disconnected) => {
                 app.clear(false); app.failed = true; break;
             }
@@ -169,15 +184,18 @@ pub(crate) fn update(mut app: ResMut<SpatialApp>, model: Res<Model>) {
     }
 }
 
-#[derive(Component, Clone, Copy)]
-pub(crate) struct Visual { center: Vec3, size: Vec3, rotation: Quat, kind: VisualKind }
+#[derive(Clone, Copy)]
+struct Visual { center: Vec3, size: Vec3, rotation: Quat, kind: VisualKind }
 #[derive(Clone, Copy)]
 enum VisualKind { Solid, Label { count: usize, preview: bool }, Image { aspect: f32 } }
 impl Visual {
+    #[cfg(test)]
     fn from_node(node: &Node, parent: Rigid, kind: VisualKind) -> Self {
-        let (center, orientation, extent) = node.placed(parent);
-        let [x,y,z] = orientation.axes.map(Vec3::from_array);
-        Self { center: Vec3::from_array(center), size: Vec3::from_array(extent)*2.,
+        Self::from_pose(Pose::from_node(node, parent), kind)
+    }
+    fn from_pose(pose: Pose, kind: VisualKind) -> Self {
+        let [x,y,z] = pose.orientation.axes.map(Vec3::from_array);
+        Self { center: Vec3::from_array(pose.center), size: Vec3::from_array(pose.extent)*2.,
             rotation: Quat::from_mat3(&Mat3::from_cols(x,y,z)).normalize(), kind }
     }
     fn transform(self, layout: WindowLayout) -> Transform {
@@ -201,56 +219,229 @@ impl Visual {
     }
 }
 
-pub(crate) fn sync(mut commands: Commands, mut app: ResMut<SpatialApp>, presentation: Res<Presentation>, roots: Query<(Entity, &WindowRoot)>, mut visuals: Query<(&Visual, &mut Transform)>, mut meshes: ResMut<Assets<Mesh>>, mut materials: ResMut<Assets<StandardMaterial>>, mut images: ResMut<Assets<Image>>) {
+// Retention is scoped to one connection epoch. This marker also keeps the
+// system's mutable Transform query disjoint from every other visual subsystem.
+#[derive(Component)]
+pub(crate) struct SpatialVisual;
+
+struct SharedAssets {
+    cube: Handle<Mesh>,
+    quad: Handle<Mesh>,
+    white: Handle<StandardMaterial>,
+}
+struct RetainedNode {
+    solid: Entity,
+    material: Handle<StandardMaterial>,
+    label: Option<Entity>,
+    preview: Option<Entity>,
+    label_style: VisualKind,
+    preview_style: Option<VisualKind>,
+}
+impl RetainedNode {
+    fn despawn(self, commands: &mut Commands) {
+        commands.entity(self.solid).despawn();
+        if let Some(entity) = self.label { commands.entity(entity).despawn(); }
+        if let Some(entity) = self.preview { commands.entity(entity).despawn(); }
+    }
+}
+struct ActiveMotion {
+    plan: SceneMotion,
+    progress: Progress,
+}
+#[derive(Default)]
+struct RetainedScene {
+    assets: Option<SharedAssets>,
+    objects: BTreeMap<u32, RetainedNode>,
+    // Shared ownership of validated snapshots avoids duplicating preview buffers.
+    previous: Option<Arc<Scene>>,
+    target_poses: BTreeMap<u32, Pose>,
+    last_layout: Option<WindowLayout>,
+    motion: Option<ActiveMotion>,
+    created: u64,
+    removed: u64,
+    label_uploads: u64,
+    preview_uploads: u64,
+    motion_frames: u64,
+    completed_motions: u64,
+    bounds_fallbacks: u64,
+}
+#[derive(serde::Serialize)]
+pub(crate) struct RenderTrace {
+    solids: usize,
+    created: u64,
+    removed: u64,
+    label_uploads: u64,
+    preview_uploads: u64,
+    motion_frames: u64,
+    completed_motions: u64,
+    bounds_fallbacks: u64,
+    animating: bool,
+}
+fn solid_colour(node: &Node) -> Color {
+    let [r,g,b] = node.colour.map(|n| f32::from(n)/255.);
+    let shade = if node.actionable { 1. } else { 0.72 };
+    Color::srgb(r*shade,g*shade,b*shade)
+}
+fn preview_material(preview: &Preview, materials: &mut Assets<StandardMaterial>, images: &mut Assets<Image>) -> Handle<StandardMaterial> {
+    let image = images.add(Image::new(Extent3d { width: u32::from(preview.width), height: u32::from(preview.height), depth_or_array_layers: 1 }, TextureDimension::D2, preview.rgba.clone(), TextureFormat::Rgba8UnormSrgb, RenderAssetUsages::default()));
+    materials.add(StandardMaterial { base_color_texture: Some(image), unlit: true, ..default() })
+}
+fn visual_transform(pose: Pose, kind: VisualKind, layout: WindowLayout) -> Transform {
+    Visual::from_pose(pose, kind).transform(layout)
+}
+fn label_kind(node: &Node) -> VisualKind {
+    VisualKind::Label { count: node.label.len(), preview: node.preview.is_some() }
+}
+fn image_kind(preview: &Preview) -> VisualKind {
+    VisualKind::Image { aspect: f32::from(preview.width)/f32::from(preview.height) }
+}
+
+impl RetainedScene {
+    fn reset(&mut self, commands: &mut Commands) {
+        self.removed += self.objects.len() as u64;
+        for (_, node) in std::mem::take(&mut self.objects) { node.despawn(commands); }
+        self.previous = None;
+        self.target_poses.clear();
+        self.last_layout = None;
+        self.motion = None;
+    }
+    fn install(&mut self, commands: &mut Commands, root: Entity, target: (u64,u64,bool), scene: Option<Arc<Scene>>, layout: WindowLayout, seconds: f32, meshes: &mut Assets<Mesh>, materials: &mut Assets<StandardMaterial>, images: &mut Assets<Image>) {
+        let assets = self.assets.get_or_insert_with(|| SharedAssets {
+            cube: meshes.add(Cuboid::new(1., 1., 1.)),
+            quad: meshes.add(Rectangle::new(1., 1.)),
+            white: materials.add(StandardMaterial { base_color: Color::srgb(0.94,0.97,1.), unlit: true, ..default() }),
+        });
+        let previous = self.previous.take();
+        let fallback = Node { id: 1, parent: 0, actionable: false, rect: [40,180,920,140], depth: 20, elevation: 3, yaw: 0, colour: [45,63,80], label: if target.2 {"FAILED - CLOSE AND REOPEN".into()} else {"LOADING DIRECTORY".into()}, preview: None };
+        let nodes = scene.as_ref().map_or(std::slice::from_ref(&fallback), |s| s.nodes.as_slice());
+        let previous_nodes = previous.as_ref().map(|s| s.nodes.iter().map(|n| (n.id,n)).collect::<BTreeMap<_,_>>()).unwrap_or_default();
+        self.motion = if seconds > 0.0 {
+            previous.as_ref().zip(scene.as_ref()).and_then(|(from,to)| SceneMotion::between(from,to))
+                .map(|plan| ActiveMotion { plan, progress: Progress::new(seconds) })
+        } else { None };
+        let transforms = scene.as_ref().map(|s| s.transforms().expect("validated scene graph"));
+        self.target_poses = nodes.iter().map(|node| {
+            let parent = if node.parent == 0 { Rigid::IDENTITY } else { transforms.as_ref().expect("scene graph")[&node.parent] };
+            (node.id, Pose::from_node(node,parent))
+        }).collect();
+        // Start newly created faces at the exact same sampled pose as the
+        // retained solid. No one-frame jumps caused by deferred ECS commands.
+        let initial_poses = self.motion.as_ref().and_then(|motion| motion.plan.sample(0.));
+        let poses = initial_poses.as_ref().unwrap_or(&self.target_poses);
+        let ids = nodes.iter().map(|n| n.id).collect::<BTreeSet<_>>();
+        let mut removed = 0;
+        self.objects.retain(|id, node| {
+            if ids.contains(id) { true } else {
+                commands.entity(node.solid).despawn();
+                if let Some(entity) = node.label { commands.entity(entity).despawn(); }
+                if let Some(entity) = node.preview { commands.entity(entity).despawn(); }
+                removed += 1;
+                false
+            }
+        });
+        self.removed += removed;
+        for node in nodes {
+            let pose = poses[&node.id];
+            let old = previous_nodes.get(&node.id).copied();
+            let hit = Hit { app: AppId::Files, part: Part::Spatial { epoch: target.0, revision: target.1, node: node.id } };
+            let retained = match self.objects.entry(node.id) {
+                std::collections::btree_map::Entry::Occupied(entry) => {
+                let retained = entry.into_mut();
+                // Keep the actual ECS entity even when its pose, colour or
+                // action revision changes. The current Hit still occludes
+                // other controls even if this particular node is disabled.
+                commands.entity(retained.solid).insert(hit);
+                if old.is_none_or(|n| n.colour != node.colour || n.actionable != node.actionable) {
+                    if let Some(mut material) = materials.get_mut(&retained.material) { material.base_color = solid_colour(node); }
+                }
+                retained
+                }
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                let material = materials.add(StandardMaterial { base_color: solid_colour(node), perceptual_roughness: 0.72, ..default() });
+                let solid = commands.spawn((Name::new("Spatial app solid"), Mesh3d(assets.cube.clone()), MeshMaterial3d(material.clone()), visual_transform(pose,VisualKind::Solid,layout), SpatialVisual, ChildOf(root), hit)).id();
+                self.created += 1;
+                entry.insert(RetainedNode { solid, material, label: None, preview: None, label_style: label_kind(node), preview_style: None })
+                }
+            };
+            retained.label_style = label_kind(node);
+            retained.preview_style = node.preview.as_ref().map(image_kind);
+            if node.label.is_empty() {
+                if let Some(entity) = retained.label.take() { commands.entity(entity).despawn(); }
+            } else if retained.label.is_none() || old.is_none_or(|n| n.label != node.label) {
+                let mesh = meshes.add(crate::geometry::lettering(&node.label, 0.01, 0.004));
+                self.label_uploads += 1;
+                if let Some(entity) = retained.label {
+                    commands.entity(entity).insert(Mesh3d(mesh));
+                } else {
+                    retained.label = Some(commands.spawn((Name::new("Spatial app extruded label"), Mesh3d(mesh), MeshMaterial3d(assets.white.clone()), visual_transform(pose,label_kind(node),layout), SpatialVisual, ChildOf(root), NotShadowCaster, NotShadowReceiver)).id());
+                }
+            }
+            if let Some(preview) = &node.preview {
+                if retained.preview.is_none() || old.is_none_or(|n| n.preview.as_ref() != Some(preview)) {
+                    let material = preview_material(preview, materials, images);
+                    self.preview_uploads += 1;
+                    if let Some(entity) = retained.preview {
+                        commands.entity(entity).insert(MeshMaterial3d(material));
+                    } else {
+                        retained.preview = Some(commands.spawn((Name::new("Spatial app preview face"), Mesh3d(assets.quad.clone()), MeshMaterial3d(material), visual_transform(pose,image_kind(preview),layout), SpatialVisual, ChildOf(root), NotShadowCaster, NotShadowReceiver)).id());
+                    }
+                }
+            } else if let Some(entity) = retained.preview.take() { commands.entity(entity).despawn(); }
+        }
+        self.previous = scene;
+    }
+    fn animate(&mut self, delta: f32, installed: bool, layout: WindowLayout, visuals: &mut Query<&mut Transform, With<SpatialVisual>>) {
+        if !installed && self.motion.is_none() && self.last_layout == Some(layout) { return; }
+        self.last_layout = Some(layout);
+        let mut sample = None;
+        if let Some(motion) = &mut self.motion {
+            // Installation uses fraction zero; the next update advances it.
+            // This aligns deferred new faces with existing entities.
+            if !installed { motion.progress.advance(delta); }
+            if motion.progress.finished() {
+                self.completed_motions += 1;
+                self.motion = None;
+            } else {
+                sample = motion.plan.sample(smoothstep(motion.progress.fraction()));
+                if sample.is_some() { self.motion_frames += 1; }
+                else { self.bounds_fallbacks += 1; self.motion = None; }
+            }
+        }
+        let poses = sample.as_ref().unwrap_or(&self.target_poses);
+        let mut apply = |entity, next: Transform| {
+            if let Ok(mut current) = visuals.get_mut(entity) {
+                if *current != next { *current = next; }
+            }
+        };
+        for (id, node) in &self.objects {
+            let Some(&pose) = poses.get(id) else { continue; };
+            apply(node.solid,visual_transform(pose,VisualKind::Solid,layout));
+            if let Some(entity) = node.label { apply(entity,visual_transform(pose,node.label_style,layout)); }
+            if let Some((entity, kind)) = node.preview.zip(node.preview_style) {
+                apply(entity,visual_transform(pose,kind,layout));
+            }
+        }
+    }
+}
+
+pub(crate) fn sync(mut commands: Commands, mut app: ResMut<SpatialApp>, presentation: Res<Presentation>, settings: Res<crate::theme::ThemeConfig>, time: Res<Time>, roots: Query<(Entity, &WindowRoot)>, mut visuals: Query<&mut Transform, With<SpatialVisual>>, mut meshes: ResMut<Assets<Mesh>>, mut materials: ResMut<Assets<StandardMaterial>>, mut images: ResMut<Assets<Image>>) {
     if !app.enabled() { return; }
+    let app = &mut *app;
     let layout = presentation.window(AppId::Files).current.layout;
     let revision = app.scene.as_ref().map_or(0, |s| s.revision);
     let target = (app.epoch, revision, app.failed);
-    if app.displayed == Some(target) {
-        for (visual, mut transform) in &mut visuals {
-            let next = visual.transform(layout);
-            if *transform != next { *transform = next; }
+    let installed = app.displayed != Some(target);
+    if installed {
+        let Some(root) = roots.iter().find_map(|(entity, root)| (root.0 == AppId::Files).then_some(entity)) else { return; };
+        // No ECS identity may carry across a disconnected epoch or a loading
+        // placeholder. Only consecutive live snapshots reuse scene objects.
+        if !app.displayed.is_some_and(|(epoch, old_revision, failed)| epoch == target.0 && old_revision != 0 && revision != 0 && !failed && !target.2 && old_revision.checked_add(1) == Some(revision)) {
+            app.retained.reset(&mut commands);
         }
-        return;
+        app.retained.install(&mut commands,root,target,app.scene.clone(),layout,settings.motion.transition_seconds,&mut meshes,&mut materials,&mut images);
+        app.displayed = Some(target);
     }
-    let Some(root) = roots.iter().find_map(|(entity, root)| (root.0 == AppId::Files).then_some(entity)) else { return; };
-    for entity in app.entities.drain(..) { commands.entity(entity).despawn(); }
-    app.displayed = Some(target);
-    let epoch = app.epoch;
-    let transforms = app.scene.as_ref().and_then(|scene| scene.transforms().ok());
-    let nodes = if let Some(scene) = &app.scene { scene.nodes.clone() } else {
-        vec![Node { id: 1, parent: 0, actionable: false, rect: [40,180,920,140], depth: 20, elevation: 3, yaw: 0, colour: [45,63,80], label: if app.failed {"FAILED - CLOSE AND REOPEN".into()} else {"LOADING DIRECTORY".into()}, preview: None }]
-    };
-    let cube = meshes.add(Cuboid::new(1., 1., 1.));
-    let quad = meshes.add(Rectangle::new(1., 1.));
-    let white = materials.add(StandardMaterial { base_color: Color::srgb(0.94,0.97,1.), unlit: true, ..default() });
-    for node in &nodes {
-        // The decoder already checked the entire graph. Never place a node
-        // with an unresolved parent at the root as a fallback.
-        let parent = if node.parent == 0 { Rigid::IDENTITY } else {
-            let Some(parent) = transforms.as_ref().and_then(|groups| groups.get(&node.parent)).copied() else { continue; };
-            parent
-        };
-        let [r,g,b] = node.colour.map(|n| f32::from(n)/255.);
-        let color = if node.actionable { Color::srgb(r,g,b) } else { Color::srgb(r*0.72,g*0.72,b*0.72) };
-        let mat = materials.add(StandardMaterial { base_color: color, perceptual_roughness: 0.72, ..default() });
-        let visual = Visual::from_node(node, parent, VisualKind::Solid);
-        let entity = commands.spawn((Name::new("Spatial app solid"), Mesh3d(cube.clone()), MeshMaterial3d(mat), visual.transform(layout), visual, ChildOf(root), Hit { app: AppId::Files, part: Part::Spatial { epoch, revision, node: node.id } })).id();
-        app.entities.push(entity);
-        if !node.label.is_empty() {
-            let mesh = meshes.add(crate::geometry::lettering(&node.label, 0.01, 0.004));
-            let visual = Visual::from_node(node, parent, VisualKind::Label { count: node.label.len(), preview: node.preview.is_some() });
-            let entity = commands.spawn((Name::new("Spatial app extruded label"), Mesh3d(mesh), MeshMaterial3d(white.clone()), visual.transform(layout), visual, ChildOf(root), NotShadowCaster, NotShadowReceiver)).id();
-            app.entities.push(entity);
-        }
-        if let Some(preview) = &node.preview {
-            let image = images.add(Image::new(Extent3d { width: u32::from(preview.width), height: u32::from(preview.height), depth_or_array_layers: 1 }, TextureDimension::D2, preview.rgba.clone(), TextureFormat::Rgba8UnormSrgb, RenderAssetUsages::default()));
-            let material = materials.add(StandardMaterial { base_color_texture: Some(image), unlit: true, ..default() });
-            let visual = Visual::from_node(node, parent, VisualKind::Image { aspect: f32::from(preview.width)/f32::from(preview.height) });
-            let entity = commands.spawn((Name::new("Spatial app preview face"), Mesh3d(quad.clone()), MeshMaterial3d(material), visual.transform(layout), visual, ChildOf(root), NotShadowCaster, NotShadowReceiver)).id();
-            app.entities.push(entity);
-        }
-    }
+    app.retained.animate(time.delta_secs(),installed,layout,&mut visuals);
 }
 
 #[cfg(test)]
@@ -283,6 +474,71 @@ mod tests {
         assert!((text.translation - solid.translation).dot(normal) > solid.scale.z/2.);
         assert!((image.translation - solid.translation).dot(normal) > solid.scale.z/2.);
         assert!(solid.translation.z > Visual::from_node(&node,Rigid::IDENTITY,VisualKind::Solid).transform(layout).translation.z);
+    }
+
+    #[test]
+    fn retained_scene_reuses_entities_and_uploads_only_changed_faces() {
+        use bevy::ecs::world::CommandQueue;
+        let mut world = World::new();
+        let root = world.spawn((Transform::default(), Visibility::default())).id();
+        let mut meshes = Assets::<Mesh>::default();
+        let mut materials = Assets::<StandardMaterial>::default();
+        let mut images = Assets::<Image>::default();
+        let mut renderer = RetainedScene::default();
+        let layout = wyndlet_core::Desktop::default().layout(AppId::Files);
+        let mut scene = Scene { revision: 1, groups: vec![], nodes: vec![Node {
+            id: 1, parent: 0, actionable: true, rect: [200,100,150,100], depth: 20, elevation: 25, yaw: 0,
+            colour: [90,130,160], label: "FILE".into(), preview: Some(Preview { width: 1, height: 1, rgba: vec![1,2,3,255] })
+        }] };
+        let mut install = |renderer: &mut RetainedScene, world: &mut World, scene: &Scene| {
+            scene.validate().unwrap();
+            let mut queue = CommandQueue::default();
+            renderer.install(&mut Commands::new(&mut queue,world),root,(1,scene.revision,false),Some(Arc::new(scene.clone())),layout,0.28,&mut meshes,&mut materials,&mut images);
+            queue.apply(world);
+        };
+        install(&mut renderer,&mut world,&scene);
+        let original = &renderer.objects[&1];
+        let (solid,label,preview) = (original.solid,original.label.unwrap(),original.preview.unwrap());
+        let label_mesh = world.get::<Mesh3d>(label).unwrap().0.clone();
+        let preview_material = world.get::<MeshMaterial3d<StandardMaterial>>(preview).unwrap().0.clone();
+        let solid_material = original.material.clone();
+        scene.revision = 2;
+        scene.nodes[0].elevation = 35;
+        scene.nodes[0].colour = [50,60,70];
+        install(&mut renderer,&mut world,&scene);
+        let current = &renderer.objects[&1];
+        assert_eq!((current.solid,current.label,current.preview),(solid,Some(label),Some(preview)));
+        assert_eq!(current.material,solid_material);
+        assert_eq!(world.get::<Mesh3d>(label).unwrap().0,label_mesh);
+        assert_eq!(world.get::<MeshMaterial3d<StandardMaterial>>(preview).unwrap().0,preview_material);
+        assert_eq!(world.get::<Hit>(solid).unwrap().part,Part::Spatial { epoch: 1, revision: 2, node: 1 });
+        assert_eq!((renderer.created,renderer.removed,renderer.label_uploads,renderer.preview_uploads),(1,0,1,1));
+        assert!(renderer.motion.is_some());
+        // Changing only the preview leaves the solid and label untouched.
+        scene.revision = 3;
+        scene.nodes[0].preview.as_mut().unwrap().rgba[0] = 9;
+        install(&mut renderer,&mut world,&scene);
+        assert_eq!(renderer.objects[&1].preview,Some(preview));
+        assert_ne!(world.get::<MeshMaterial3d<StandardMaterial>>(preview).unwrap().0,preview_material);
+        assert_eq!(world.get::<Mesh3d>(label).unwrap().0,label_mesh);
+        assert_eq!((renderer.created,renderer.removed,renderer.label_uploads,renderer.preview_uploads),(1,0,1,2));
+        assert!(renderer.motion.is_none());
+        scene.revision = 4;
+        scene.nodes[0].id = 2;
+        scene.nodes[0].preview = None;
+        install(&mut renderer,&mut world,&scene);
+        assert!(!renderer.objects.contains_key(&1));
+        assert!(world.get::<Hit>(solid).is_none());
+        assert!(world.get::<Mesh3d>(label).is_none());
+        assert!(world.get::<Mesh3d>(preview).is_none());
+        assert_eq!((renderer.created,renderer.removed),(2,1));
+        // Reset on detach cannot resurrect old entity or hit identities.
+        let mut queue = CommandQueue::default();
+        let last = renderer.objects[&2].solid;
+        renderer.reset(&mut Commands::new(&mut queue,&world));
+        queue.apply(&mut world);
+        assert!(renderer.objects.is_empty());
+        assert!(world.get::<Hit>(last).is_none());
     }
 
 }

@@ -47,3 +47,4 @@ Historical plans reconstruct the initial design discussion and its assumptions, 
   launch generations and the authenticated local application reattachment contract.
 
 - [M3.11 hierarchical spatial content](m3-spatial-hierarchy.md) — reusable parented 3D transforms, scene version compatibility, nested filmstrip and graphical qualification.
+- [M3.12 retained spatial scenes and motion](m3-spatial-retention.md)

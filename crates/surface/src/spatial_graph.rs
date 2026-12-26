@@ -50,7 +50,11 @@ impl Rigid {
         Self { axes: child.axes.map(|axis| self.direction(axis)), offset: self.point(child.offset) }
     }
     pub fn rotation(angles: [i8; 3]) -> Self {
-        let [yaw, pitch, roll] = angles.map(|a| f32::from(a).to_radians());
+        Self::rotation_degrees(angles.map(f32::from))
+    }
+    /// Fractional local angles for validated animation samples.
+    pub(crate) fn rotation_degrees(angles: [f32; 3]) -> Self {
+        let [yaw, pitch, roll] = angles.map(f32::to_radians);
         let (sy, cy) = yaw.sin_cos();
         let (sp, cp) = pitch.sin_cos();
         let (sr, cr) = roll.sin_cos();

@@ -80,6 +80,40 @@ class SpatialWireTests(unittest.TestCase):
                         corners=placed_corners(groups,1100+i,rect,depth,elevation,yaw)
                         self.assertTrue(all(-500.001<=x<=500.001 and -280.001<=y<=280.001 and -.001<=z<=180.001 for x,y,z in corners), (mode,selection,tilt,i,corners))
 
+    def test_mediaslide_fractional_local_poses_are_enclosed(self):
+        # Independently sample group-local interpolation, not just endpoints.
+        def geometry(mode, selection, tilt):
+            groups = {1000:(0,(500,418 if mode=='slide' else 295,35),(0,0,12 if tilt else 0),(0,12 if tilt else 0,0),1)}
+            leaves = {}
+            for i in range(6):
+                chosen = i == selection
+                if mode == 'slide':
+                    rect = (10+i*165,370,155,96)
+                    depth, elevation = (38,3) if chosen else (18,25)
+                    yaw = 0 if chosen else (15 if selection>i else -15)
+                else:
+                    rect = (10+i%3*330,130+i//3*170,320,160)
+                    depth, elevation, yaw = (45 if chosen else 25),3,0
+                x,y,w,h = rect
+                groups[1100+i] = (1000,(x+w//2,y+h//2,25),(0,0,24 if chosen else 0),(0,-6 if chosen else 0,0),2)
+                leaves[i] = rect,(depth,elevation,yaw)
+            return groups, leaves
+        for mode in ('slide','thumbnails'):
+            tilts = (False,True) if mode == 'slide' else (False,)
+            for first in range(6):
+                for second in range(6):
+                    for ta in tilts:
+                        for tb in tilts:
+                            ga,la = geometry(mode,first,ta)
+                            gb,lb = geometry(mode,second,tb)
+                            for frame in range(21):
+                                t = frame/20
+                                mix = lambda a,b: tuple(x+(y-x)*t for x,y in zip(a,b))
+                                groups = {k:(g[0],g[1],mix(g[2],gb[k][2]),mix(g[3],gb[k][3]),g[4]) for k,g in ga.items()}
+                                for i,(rect,local) in la.items():
+                                    corners = placed_corners(groups,1100+i,rect,*mix(local,lb[i][1]))
+                                    self.assertTrue(all(-500.001<=x<=500.001 and -280.001<=y<=280.001 and -.001<=z<=180.001 for x,y,z in corners), (mode,first,second,ta,tb,frame,i))
+
     def test_fixture_has_real_png(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp)/'root'
