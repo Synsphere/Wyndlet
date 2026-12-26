@@ -76,6 +76,24 @@ class SmokeEvidenceTests(unittest.TestCase):
             self.assertFalse(run.recording['available'])
             self.assertFalse(video.exists())
 
+    def test_rapid_drag_sends_one_burst_without_waiting_for_capture(self):
+        run = DesktopSmoke.__new__(DesktopSmoke)
+        run.window = '42'
+        run.pointer_bursts = []
+        before = {'windows': [{'pose': [0., 0., 0., 0., 1., 1.]}]}
+        after = {'windows': [{'pose': [.25, 0., 0., 0., 1., 1.]}],
+                 'grabbed': -1, 'pressed': None}
+        with patch.object(run, 'position', return_value=(100, 80)), \
+                patch.object(run, 'move'), \
+                patch.object(run, 'state', return_value=before), \
+                patch.object(run, 'command') as command, \
+                patch.object(run, 'wait', side_effect=lambda label, check, **kwargs: after if check(after) else None):
+            self.assertEqual(run.burst_drag(0, 'Title', 1, 30, 12), after)
+        command.assert_called_once_with('mousedown', 1, 'mousemove', '--window', '42',
+                                        130, 92, 'mouseup', 1)
+        self.assertEqual(run.pointer_bursts[0]['requestedDeltaPixels'], [30, 12])
+        self.assertFalse(run.pointer_bursts[0]['inputToPhotonMeasured'])
+
     def test_trace_waits_for_complete_lines_and_detects_exit(self):
         with tempfile.TemporaryDirectory() as folder:
             run = DesktopSmoke.__new__(DesktopSmoke)

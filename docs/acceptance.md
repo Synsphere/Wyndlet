@@ -23,7 +23,8 @@ Run source checks on Linux and Windows. Run the visual checklist on at least one
 - [ ] Maximise and restore; normal placement survives. Select another dock entry while maximised.
 - [ ] Overlap two rotated windows; click the nearest face and confirm the far window is not selected through it.
 - [ ] Close all four; dock remains usable. Restore using 1–4. R resets all transforms and visibility.
-- [ ] Alt-tab during a drag: grab is cleared. No mouse capture remains on focus loss.
+- [ ] Rapidly press, move and release a title or rotated surface without waiting for the next frame. Initial and final movement are retained; no delayed or stuck grab. Verify first press after restoring host focus with a stationary cursor.
+- [ ] Alt-tab or leave the host window during a drag: grab is cleared. No mouse capture remains on focus loss.
 - [ ] Resize native host window, test at 100% and 150% scaling; verify pointer hit location and document any clipping on small displays.
 - [ ] Confirm the terminal, file list and monitor are labelled demo data and do not access host resources.
 
@@ -68,3 +69,8 @@ Initial source CI passed Linux compilation/tests and Windows compilation. These 
 - [ ] Verify a visible shadow change and compare the centre of every unlit app texture: shadow settings must not recolour the app pixels.
 - [ ] Check specular/clearcoat highlights and the static environment probe on rotated shells; verify no shadow acne, severe aliasing, chrome obscuring content, or excessive contrast loss.
 - [ ] Retain screenshots and preferably video with actual build identity, GPU/driver and backend. Measure shadow on/off frame time and GPU memory on physical hardware before selecting a default quality level. See [M2.5 lighting](m2-lighting.md).
+
+## Pointer latency regression
+
+- [ ] Review `01b-rapid-drag.png`, `01c-rapid-rotation.png`, the optional recording and the `pointerBursts` entries in the software-rendered smoke result.
+- [ ] On a real GPU, compare the first visible movement and tracking lag before/after the change, with the same theme, camera, display refresh, graphics backend and driver. Report frame time and observed latency rather than treating the CPU-side trace timestamp as input-to-photon latency. See [pointer responsiveness](pointer-responsiveness.md).

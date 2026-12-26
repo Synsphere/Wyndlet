@@ -133,6 +133,8 @@ Studio adds warm/cool directional lighting, a shadow-receiving stage, adjustable
 
 Maximising temporarily hides other windows; selecting another restores the maximised one. Title-bar and dock buttons depress and activate on release over the same control; release elsewhere cancels. The dock remains usable when all demo windows are closed. See [M2 motion](docs/m2-motion.md) for the presentation/input contract.
 
+Direct drag, rotation and resizing consume ordered native pointer events. Press and release retain their own logical cursor coordinates even when a fast gesture arrives in a single update; ordinary motion is applied without waiting for an animation. The presentation queue requests a one-frame latency hint while retaining vsync. Leaving the host window or losing focus cancels capture. See [pointer responsiveness](docs/pointer-responsiveness.md) for the regression tests, evidence requirements and performance limitations.
+
 ## Repository layout
 
 ```text

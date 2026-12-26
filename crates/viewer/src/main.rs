@@ -2,6 +2,7 @@
 //! synthetic assets. There are no external processes, sockets or Potbot calls.
 mod acceptance;
 mod geometry;
+mod pointer;
 mod presentation;
 mod theme;
 
@@ -14,8 +15,9 @@ use bevy::{
         NotShadowReceiver,
     },
     prelude::*,
-    window::{PrimaryWindow, WindowResolution},
+    window::{PrimaryWindow, WindowEvent, WindowResolution},
 };
+use pointer::{PointerAction, PointerTimeline};
 use presentation::{Feedback, Presentation};
 use theme::{GeometrySettings, MaterialSettings, PreparedChrome, ThemeConfig};
 use wyndlet_core::motion::ClickCapture;
@@ -123,6 +125,7 @@ struct Interaction {
     grab: Option<Grab>,
     hovered: Option<Hit>,
     press: ClickCapture<Hit>,
+    pointer: PointerTimeline,
 }
 impl Interaction {
     fn cancel(&mut self) {
@@ -200,6 +203,8 @@ fn main() {
                     settings.name
                 ),
                 resolution: WindowResolution::new(1440, 900),
+                // Reduce queued presentation latency without disabling vsync.
+                desired_maximum_frame_latency: std::num::NonZeroU32::new(1),
                 ..default()
             }),
             ..default()
@@ -1004,32 +1009,160 @@ fn resize_plane_point(origin: Vec3, dir: Vec3, plane: Vec3, normal: Vec3) -> Opt
     (t >= 0. && t.is_finite()).then_some(origin + dir * t)
 }
 
+/// Select against the geometry that was actually presented. Animated shells
+/// still occlude other windows, but their controls are gated until settled.
+fn hit_at(
+    cursor: Vec2,
+    model: &Desktop,
+    presentation: &Presentation,
+    camera: (&Camera, &GlobalTransform),
+    hits: &Query<(&Hit, &GlobalTransform)>,
+) -> Option<Hit> {
+    let ray = camera.0.viewport_to_world(camera.1, cursor).ok()?;
+    let mut nearest: Option<(f32, Hit)> = None;
+    for (hit, global) in hits {
+        if hit.part != Part::Dock && !presentation.window(hit.app).drawn() {
+            continue;
+        }
+        let inverse = global.affine().inverse();
+        let o = inverse.transform_point3(ray.origin);
+        let d = inverse.transform_vector3(*ray.direction);
+        if let Some(distance) = ray_box(o.to_array(), d.to_array(), [0.5; 3]) {
+            if nearest.is_none_or(|(best, _)| distance < best) {
+                nearest = Some((distance, *hit));
+            }
+        }
+    }
+    nearest.map(|(_, hit)| hit).filter(|hit| {
+        hit.part == Part::Dock
+            || (model.presented(hit.app) && presentation.window(hit.app).interactive())
+    })
+}
+
+fn begin_grab(
+    model: &mut Desktop,
+    hit: Hit,
+    cursor: Vec2,
+    button: MouseButton,
+    camera: (&Camera, &GlobalTransform),
+    lock_aspect: bool,
+) -> Option<Grab> {
+    if hit.part == Part::Dock {
+        return None;
+    }
+    let ray = camera.0.viewport_to_world(camera.1, cursor).ok()?;
+    let (origin, dir) = (ray.origin, *ray.direction);
+    model.dispatch(hit.app, Action::Focus);
+    if model.window(hit.app).mode != Mode::Normal {
+        return None;
+    }
+    let initial = model.window(hit.app).pose;
+    let kind = if button == MouseButton::Right {
+        Some(GrabKind::Rotate)
+    } else if hit.part == Part::Resize {
+        let rotation = Quat::from_euler(EulerRot::YXZ, initial.yaw, initial.pitch, 0.);
+        let plane_origin = Vec3::new(initial.x, initial.y, model.displayed_depth(hit.app))
+            + rotation * Vec3::new(0., 0., 0.24);
+        resize_plane_point(origin, dir, plane_origin, rotation * Vec3::Z).map(|anchor| {
+            GrabKind::Resize {
+                anchor,
+                plane_origin,
+                rotation,
+                lock_aspect,
+            }
+        })
+    } else if hit.part == Part::Title {
+        let plane_z = model.displayed_depth(hit.app);
+        plane_point(origin, dir, plane_z).map(|anchor| GrabKind::Move { anchor, plane_z })
+    } else {
+        None
+    }?;
+    Some(Grab {
+        app: hit.app,
+        kind,
+        initial,
+        cursor,
+        button,
+    })
+}
+
+fn drag_pose(grab: Grab, cursor: Vec2, origin: Vec3, dir: Vec3) -> Pose {
+    let delta = cursor - grab.cursor;
+    let mut pose = grab.initial;
+    match grab.kind {
+        GrabKind::Move { anchor, plane_z } => {
+            if let Some(point) = plane_point(origin, dir, plane_z) {
+                pose.x += point.x - anchor.x;
+                pose.y += point.y - anchor.y;
+            }
+        }
+        GrabKind::Rotate => {
+            pose.yaw -= delta.x * 0.007;
+            pose.pitch -= delta.y * 0.007;
+        }
+        GrabKind::Resize {
+            anchor,
+            plane_origin,
+            rotation,
+            lock_aspect,
+        } => {
+            if let Some(point) = resize_plane_point(origin, dir, plane_origin, rotation * Vec3::Z) {
+                let local_delta = rotation.inverse() * (point - anchor);
+                pose = pose.resized(local_delta.x, -local_delta.y, lock_aspect);
+            }
+        }
+    }
+    pose
+}
+
+fn update_grab(
+    model: &mut Desktop,
+    grab: Grab,
+    cursor: Vec2,
+    camera: (&Camera, &GlobalTransform),
+) {
+    if model.presented(grab.app) && model.window(grab.app).mode == Mode::Normal {
+        if let Ok(ray) = camera.0.viewport_to_world(camera.1, cursor) {
+            model.set_pose(grab.app, drag_pose(grab, cursor, ray.origin, *ray.direction));
+        }
+    }
+}
+
 fn interact(
     mut model: ResMut<Model>,
     mut interaction: ResMut<Interaction>,
     mut presentation: ResMut<Presentation>,
     buttons: Res<ButtonInput<MouseButton>>,
     keys: Res<ButtonInput<KeyCode>>,
-    windows: Query<&Window, With<PrimaryWindow>>,
+    mut native_events: MessageReader<WindowEvent>,
+    windows: Query<(Entity, &Window), With<PrimaryWindow>>,
     camera: Query<(&Camera, &GlobalTransform), With<DesktopCamera>>,
     hits: Query<(&Hit, &GlobalTransform)>,
 ) {
-    let Ok(window) = windows.single() else {
+    // Consume the native batch even on a shortcut or focus-loss frame; never
+    // replay stale presses or derive a press from the final cursor snapshot.
+    let events: Vec<_> = native_events.read().collect();
+    let Ok((primary, window)) = windows.single() else {
+        interaction.cancel();
+        interaction.pointer.reset(false, None);
         return;
     };
     if !window.focused {
         interaction.cancel();
+        interaction.pointer.reset(false, window.cursor_position());
         return;
     }
     if keys.just_pressed(KeyCode::KeyR) {
         model.0 = Desktop::default();
         *presentation = Presentation::new(&model.0);
         interaction.cancel();
+        interaction.pointer.reset(true, window.cursor_position());
         return;
     }
     if keys.just_pressed(KeyCode::Tab) {
         model.0.cycle_focus();
         interaction.cancel();
+        interaction.pointer.reset(true, window.cursor_position());
         return;
     }
     for (id, key) in AppId::ALL.into_iter().zip([
@@ -1041,6 +1174,7 @@ fn interact(
         if keys.just_pressed(key) {
             model.0.dispatch(id, Action::Restore);
             interaction.cancel();
+            interaction.pointer.reset(true, window.cursor_position());
             return;
         }
     }
@@ -1053,158 +1187,89 @@ fn interact(
             if keys.just_pressed(key) {
                 model.0.dispatch(id, action);
                 interaction.cancel();
+                interaction.pointer.reset(true, window.cursor_position());
                 return;
             }
         }
     }
-    if let Some(grab) = interaction.grab {
-        if !buttons.pressed(grab.button)
-            || !model.0.presented(grab.app)
-            || model.0.window(grab.app).mode != Mode::Normal
-        {
-            interaction.grab = None;
-        }
-    }
-    let Some(cursor) = window.cursor_position() else {
-        interaction.hovered = None;
-        if !buttons.pressed(MouseButton::Left) {
-            interaction.press.cancel();
-        }
-        return;
-    };
-    let Ok((cam, cam_transform)) = camera.single() else {
+    if interaction.grab.is_some_and(|grab| {
+        !model.0.presented(grab.app) || model.0.window(grab.app).mode != Mode::Normal
+    }) {
         interaction.cancel();
-        return;
-    };
-    let Ok(ray) = cam.viewport_to_world(cam_transform, cursor) else {
-        interaction.cancel();
-        return;
-    };
-    let origin = ray.origin;
-    let dir = *ray.direction;
-    if let Some(grab) = interaction.grab {
-        let delta = cursor - grab.cursor;
-        let mut pose = grab.initial;
-        match grab.kind {
-            GrabKind::Move { anchor, plane_z } => {
-                if let Some(point) = plane_point(origin, dir, plane_z) {
-                    pose.x += point.x - anchor.x;
-                    pose.y += point.y - anchor.y;
-                }
-            }
-            GrabKind::Rotate => {
-                pose.yaw -= delta.x * 0.007;
-                pose.pitch -= delta.y * 0.007;
-            }
-            GrabKind::Resize {
-                anchor,
-                plane_origin,
-                rotation,
-                lock_aspect,
-            } => {
-                if let Some(point) =
-                    resize_plane_point(origin, dir, plane_origin, rotation * Vec3::Z)
-                {
-                    let local_delta = rotation.inverse() * (point - anchor);
-                    pose = pose.resized(local_delta.x, -local_delta.y, lock_aspect);
-                }
-            }
-        }
-        model.0.set_pose(grab.app, pose);
-        interaction.hovered = None;
-        return;
     }
-    // Hit in each solid mesh's own coordinates; compare the unchanged ray
-    // parameter so overlapping or rotated windows select the nearest object.
-    let mut nearest: Option<(f32, Hit)> = None;
-    for (hit, global) in &hits {
-        if hit.part != Part::Dock && !presentation.window(hit.app).drawn() {
+    let Ok(camera) = camera.single() else {
+        interaction.cancel();
+        interaction.pointer.reset(true, window.cursor_position());
+        return;
+    };
+    if !events.iter().any(|event| match event {
+        WindowEvent::CursorMoved(event) => event.window == primary,
+        WindowEvent::CursorLeft(event) => event.window == primary,
+        _ => false,
+    }) {
+        interaction.pointer.seed_cursor(window.cursor_position());
+    }
+    for event in events {
+        let Some(action) = interaction.pointer.observe(primary, event) else {
             continue;
-        }
-        let inverse = global.affine().inverse();
-        let o = inverse.transform_point3(origin);
-        let d = inverse.transform_vector3(dir);
-        if let Some(distance) = ray_box(o.to_array(), d.to_array(), [0.5; 3]) {
-            if nearest.is_none_or(|(best, _)| distance < best) {
-                nearest = Some((distance, *hit));
+        };
+        match action {
+            PointerAction::Cancel => interaction.cancel(),
+            PointerAction::Press(button, Some(cursor))
+                if matches!(button, MouseButton::Left | MouseButton::Right)
+                    && interaction.grab.is_none()
+                    && interaction.press.held().is_none() =>
+            {
+                if let Some(hit) = hit_at(cursor, &model.0, &presentation, camera, &hits) {
+                    if button == MouseButton::Left && hit.part.click_action().is_some() {
+                        interaction.press.arm(hit);
+                    } else {
+                        let lock_aspect =
+                            keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+                        interaction.grab =
+                            begin_grab(&mut model.0, hit, cursor, button, camera, lock_aspect);
+                    }
+                }
             }
+            PointerAction::Release(button, cursor) => {
+                if let Some(grab) = interaction.grab.filter(|grab| grab.button == button) {
+                    // Apply the final sample before relinquishing capture, even
+                    // if down, motion and up all arrived in this update.
+                    if let Some(cursor) = cursor {
+                        update_grab(&mut model.0, grab, cursor, camera);
+                    }
+                    interaction.grab = None;
+                } else if button == MouseButton::Left && interaction.press.held().is_some() {
+                    let over = cursor.and_then(|cursor| {
+                        hit_at(cursor, &model.0, &presentation, camera, &hits)
+                    });
+                    if let Some(hit) = interaction.press.release(over) {
+                        activate_control(&mut model.0, hit);
+                    }
+                }
+            }
+            _ => {}
         }
     }
-    // A moving shell still occludes windows behind it, but its controls
-    // cannot be activated until the visual and logical states agree.
-    let over = nearest
-        .map(|(_, hit)| hit)
-        .filter(|hit| hit.part == Part::Dock || presentation.window(hit.app).interactive());
-    interaction.hovered = over;
-    let left = buttons.just_pressed(MouseButton::Left);
-    let released = buttons.just_released(MouseButton::Left);
-    let right = buttons.just_pressed(MouseButton::Right);
-    if interaction.press.held().is_some() {
-        if released {
-            if let Some(hit) = interaction.press.release(over) {
-                activate_control(&mut model.0, hit);
+    // Apply the newest motion *in the same update as the press*. Intermediate
+    // samples can be coalesced safely because a grab is anchored absolutely.
+    // The final ButtonInput state is only a lost-release safety net.
+    if let Some(grab) = interaction.grab {
+        if buttons.pressed(grab.button) {
+            if let Some(cursor) = interaction.pointer.cursor() {
+                update_grab(&mut model.0, grab, cursor, camera);
             }
-        } else if !buttons.pressed(MouseButton::Left) {
-            interaction.press.cancel();
+            interaction.hovered = None;
+            return;
         }
-        return;
+        interaction.grab = None;
     }
-    let Some(hit) = over else { return };
-    if !left && !right {
-        return;
+    if !buttons.pressed(MouseButton::Left) {
+        interaction.press.cancel();
     }
-    if left && hit.part.click_action().is_some() {
-        interaction.press.arm(hit);
-        // A fast click can deliver press and release in the same frame.
-        if released {
-            if let Some(hit) = interaction.press.release(over) {
-                activate_control(&mut model.0, hit);
-            }
-        }
-        return;
-    }
-    if hit.part == Part::Dock {
-        return;
-    }
-    model.0.dispatch(hit.app, Action::Focus);
-    if model.0.window(hit.app).mode != Mode::Normal {
-        return;
-    }
-    let initial = model.0.window(hit.app).pose;
-    let kind = if right {
-        Some(GrabKind::Rotate)
-    } else if hit.part == Part::Resize {
-        let rotation = Quat::from_euler(EulerRot::YXZ, initial.yaw, initial.pitch, 0.);
-        let plane_origin = Vec3::new(initial.x, initial.y, model.0.displayed_depth(hit.app))
-            + rotation * Vec3::new(0., 0., 0.24);
-        let lock_aspect = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
-        resize_plane_point(origin, dir, plane_origin, rotation * Vec3::Z).map(|anchor| {
-            GrabKind::Resize {
-                anchor,
-                plane_origin,
-                rotation,
-                lock_aspect,
-            }
-        })
-    } else if hit.part == Part::Title {
-        let plane_z = model.0.displayed_depth(hit.app);
-        plane_point(origin, dir, plane_z).map(|anchor| GrabKind::Move { anchor, plane_z })
-    } else {
-        None
-    };
-    if let Some(kind) = kind {
-        interaction.grab = Some(Grab {
-            app: hit.app,
-            kind,
-            initial,
-            cursor,
-            button: if right {
-                MouseButton::Right
-            } else {
-                MouseButton::Left
-            },
-        });
-    }
+    interaction.hovered = interaction.pointer.cursor().and_then(|cursor| {
+        hit_at(cursor, &model.0, &presentation, camera, &hits)
+    });
 }
 
 fn camera_controls(
@@ -1239,7 +1304,10 @@ fn camera_controls(
     let pos =
         Quat::from_euler(EulerRot::YXZ, view.yaw, view.pitch, 0.) * Vec3::new(0., 0., view.radius);
     if let Ok(mut transform) = camera.single_mut() {
-        *transform = Transform::from_translation(pos).looking_at(Vec3::ZERO, Vec3::Y);
+        let target = Transform::from_translation(pos).looking_at(Vec3::ZERO, Vec3::Y);
+        if *transform != target {
+            *transform = target;
+        }
     }
 }
 
@@ -1260,5 +1328,38 @@ fn toggle_shadows(
     }
     if let Ok(mut light) = light.single_mut() {
         light.shadow_maps_enabled = !light.shadow_maps_enabled;
+    }
+}
+
+#[cfg(test)]
+mod drag_tests {
+    use super::*;
+
+    #[test]
+    fn first_motion_sample_moves_window_without_an_animation_step() {
+        let grab = Grab {
+            app: AppId::Terminal,
+            kind: GrabKind::Move {
+                anchor: Vec3::ZERO,
+                plane_z: 0.0,
+            },
+            initial: Pose::default(),
+            cursor: Vec2::new(100.0, 100.0),
+            button: MouseButton::Left,
+        };
+        let first = drag_pose(
+            grab,
+            Vec2::new(120.0, 110.0),
+            Vec3::new(0.25, -0.125, 5.0),
+            Vec3::NEG_Z,
+        );
+        assert_eq!((first.x, first.y), (0.25, -0.125));
+        let release = drag_pose(
+            grab,
+            Vec2::new(140.0, 120.0),
+            Vec3::new(0.5, -0.25, 5.0),
+            Vec3::NEG_Z,
+        );
+        assert_eq!((release.x, release.y), (0.5, -0.25));
     }
 }

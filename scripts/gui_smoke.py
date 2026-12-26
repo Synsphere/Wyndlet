@@ -89,6 +89,7 @@ class DesktopSmoke:
         self.offset = 0
         self.results = []
         self.motion_seen = set()
+        self.pointer_bursts = []
         self.record = record
         self.recorder = None
         self.record_log = None
@@ -163,13 +164,13 @@ class DesktopSmoke:
                             self.motion_seen.add((state['id'], state['mode']))
         return self.last
 
-    def wait(self, label, predicate, timeout=45):
+    def wait(self, label, predicate, timeout=45, poll_interval=.1):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             trace = self.state()
             if trace and predicate(trace):
                 return trace
-            time.sleep(.1)
+            time.sleep(poll_interval)
         raise RuntimeError(f'Timed out: {label}; last trace={self.last}')
 
     def command(self, *args):
@@ -248,6 +249,33 @@ class DesktopSmoke:
         self.wait('release grab', lambda t: t['grabbed'] == -1)
         return trace
 
+    def burst_drag(self, app, part, button, dx, dy):
+        """No wait for a grab or intermediate frame between down/move/up.
+
+        Record command-to-model observation time for diagnosis, not a hardware
+        input-to-photon benchmark. X11 delivery and polling add their own delay.
+        """
+        x, y = self.position(app, part)
+        self.move((x, y))
+        before = state_of(self.state(), app)['pose']
+        index = 0 if button == 1 else 2
+        started = time.monotonic()
+        # One native command burst, not a series of frame-synchronised actions.
+        self.command('mousedown', button, 'mousemove', '--window', self.window,
+                     x + dx, y + dy, 'mouseup', button)
+        trace = self.wait(f'rapid {part} drag retained final movement',
+                          lambda t: t['grabbed'] == -1 and t['pressed'] is None and
+                          abs(state_of(t, app)['pose'][index] - before[index]) > .08,
+                          poll_interval=.01)
+        self.pointer_bursts.append({
+            'part': part, 'button': button, 'app': app,
+            'requestedDeltaPixels': [dx, dy],
+            'before': before, 'after': state_of(trace, app)['pose'],
+            'commandToModelObservationMs': round((time.monotonic() - started) * 1000, 1),
+            'inputToPhotonMeasured': False,
+        })
+        return trace
+
     def screenshot(self, name, previous=None, *, regions=(), compare_region=None, min_change=.005):
         self.wait('settled before screenshot', lambda t: t['settled'])
         output = self.out / f'{name}.png'
@@ -293,6 +321,14 @@ class DesktopSmoke:
     def run(self):
         initial, regions = self.initial_desktop()
         initial_screen = self.screenshot('01-initial', regions=regions)
+        # This catches the regression hidden by drag(), which waits for an
+        # already established grab before moving the cursor. Use the initially
+        # focused window to avoid a depth-order change confusing pixel evidence.
+        self.burst_drag(3, 'Title', 1, -46, 18)
+        burst_screen = self.screenshot('01b-rapid-drag', initial_screen)
+        self.burst_drag(3, 'Surface', 3, 44, 20)
+        self.screenshot('01c-rapid-rotation', burst_screen)
+        initial = self.reset()
         self.cancel_close()
         pose = state_of(initial, 0)['pose']
         moved = self.drag(0, 'Title', 1, 48, -22,
@@ -443,6 +479,7 @@ def main():
         (args.out / 'result.json').write_text(json.dumps({
             'profile': 'wyndlet.x11-software-smoke/2', 'passed': passed,
             'captures': run.results, 'themePreview': theme.name if theme else None,
+            'pointerBursts': run.pointer_bursts,
             'recording': run.recording,
             'lightingPreview': args.lighting_preview,
             'ciSourceCommit': os.environ.get('GITHUB_SHA'),
