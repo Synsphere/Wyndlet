@@ -1,5 +1,6 @@
 //! Shared spatial TimelineSequence projection with local scratch cues. Input is an explicitly
 //! selected local evidence document, never an executable project or media URL.
+mod timeline_session;
 use serde_json::Value as J;
 use std::{collections::{BTreeMap, BTreeSet}, fs, io::{self, Read}, path::{Path, PathBuf}};
 use wyndlet_native_apps::timeline_transport::{Pcm, Transport};
@@ -74,7 +75,7 @@ fn artifact(root: &Path, relative: &str) -> io::Result<Option<J>> {
     load(&path).map(Some)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 enum Kind { Block, Point, Note(u8), Value(f64), Wave(f64), Gain(f64), Balance(f64), Zoom(f64) }
 impl Kind {
     // Value is an observed/derived display value (e.g. BPM), not a parameter.
@@ -113,13 +114,13 @@ impl Kind {
         }
     }
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize)]
 struct Event { start: f64, end: f64, title: String, detail: String, kind: Kind, transferable: bool }
-#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+#[derive(Clone,Copy,Debug,PartialEq,Eq,serde::Serialize)]
 enum TrackRole { Fixed, Midi, Audio, Video }
-#[derive(Debug)]
+#[derive(Debug,serde::Serialize)]
 struct Lane { title: String, events: Vec<Event>, role: TrackRole }
-#[derive(Debug)]
+#[derive(Debug,serde::Serialize)]
 struct Timeline { title: String, clock: String, duration: f64, lanes: Vec<Lane>, edit_step: f64 }
 impl Timeline {
     fn new(title: String, clock: String, duration: f64) -> io::Result<Self> {
@@ -359,6 +360,7 @@ struct Browser { timeline: Timeline, first: f64, span: f64, cursor:f64, page:usi
     fragment_preview:Vec<(ItemKey,TimeRange)>,
     group:BTreeSet<ItemKey>, group_before:BTreeMap<ItemKey,TimeRange>, group_delta:f64, group_overflow:bool,
     range:Option<(f64,f64)>, loop_enabled:bool, snap_enabled:bool, snap_points:Vec<f64>,
+    session:Option<timeline_session::Session>, edit_generation:u64,
 }
 fn solid(id:u32,rect:[u16;4],title:&str,colour:[u8;3],actionable:bool,depth:u16,elevation:u16)->Node { Node {id,parent:0,rect,actionable,depth,elevation,yaw:0,colour,label:label(title),preview:None} }
 // The ruler uses the same bounded preview texture as other native controls.
@@ -395,7 +397,13 @@ impl Browser {
         snap_points.sort_by(f64::total_cmp);snap_points.dedup();
         Self {timeline,first:0.,span,cursor:0.,page:0,selected:None,actions:BTreeMap::new(),transport:Transport::new(span),cues:None,undo:vec![],scrub:None,track_offset:0.,header_width:200,track_height:132,layout_drag:None,
             range:None,loop_enabled:false,snap_enabled:true,snap_points,local_times:BTreeMap::new(),local_values:BTreeMap::new(),item_drag:None,redo:vec![],local_lanes:BTreeMap::new(),fragment_sources:BTreeMap::new(),group_lanes:BTreeMap::new(),reject_overlap:false,ripple:false,overwrite:false,ripple_preview:BTreeMap::new(),fragment_preview:vec![],
-            group:BTreeSet::new(),group_before:BTreeMap::new(),group_delta:0.,group_overflow:false}
+            group:BTreeSet::new(),group_before:BTreeMap::new(),group_delta:0.,group_overflow:false,session:None,edit_generation:0}
+    }
+    fn persist(&mut self)->io::Result<()> {
+        let Some(mut session)=self.session.take() else {return Ok(());};
+        let result=session.save(self);
+        self.session=Some(session);
+        result
     }
     fn clamp(&mut self) { self.span=self.span.clamp(self.timeline.duration.min(0.05),self.timeline.duration); self.first=self.first.clamp(0.,(self.timeline.duration-self.span).max(0.)); }
     fn track_pitch(&self)->u16 {self.track_height+TRACK_GAP}
@@ -485,6 +493,7 @@ impl Browser {
         stack.push(change);
     }
     fn push_undo(&mut self, change:Undo) {
+        self.edit_generation=self.edit_generation.wrapping_add(1);
         self.redo.clear();
         Self::push_history(&mut self.undo,change);
     }
@@ -519,12 +528,14 @@ impl Browser {
         let Some(change)=self.undo.pop() else {return;};
         let inverse=self.swap_history(change);
         Self::push_history(&mut self.redo,inverse);
+        self.edit_generation=self.edit_generation.wrapping_add(1);
         self.selected=None;self.clear_group();
     }
     fn redo_edit(&mut self) {
         let Some(change)=self.redo.pop() else {return;};
         let inverse=self.swap_history(change);
         Self::push_history(&mut self.undo,inverse);
+        self.edit_generation=self.edit_generation.wrapping_add(1);
         self.selected=None;self.clear_group();
     }
     fn selected_item(&self)->Option<ItemKey> {
@@ -1272,7 +1283,7 @@ impl Browser {
         self.cursor=self.tick_transport();self.clamp();
     }
     fn scene(&mut self,revision:u64)->Scene {
-        self.cursor=self.tick_transport();self.actions.clear(); let mut nodes=vec![];
+        self.cursor=self.tick_transport();let mut actions=BTreeMap::new(); let mut nodes=vec![];
         self.scroll_tracks(self.track_offset);
         let x=self.header_width;let w=TIMELINE_RIGHT-x;
         let last=(self.first+self.span).min(self.timeline.duration);
@@ -1295,13 +1306,13 @@ impl Browser {
         // continuous ruler and input badge use the two freed node slots.
         for k in 0..4u16 {
             let a=self.first+self.span*f64::from(k)/4.; let b=self.first+self.span*f64::from(k+1)/4.;
-            let id=30+u32::from(k); self.actions.insert(id,Select::Seek(a));
+            let id=30+u32::from(k); actions.insert(id,Select::Seek(a));
             nodes.push(solid(id,[x+k*(w/4),112,w/4-4,18],&format!("{a:.2}s"),if self.cursor>=a && self.cursor<b {GOLD}else{CONTROL},true,14,0));
         }
         let mut ruler=solid(SCRUB,[x,132,w,24],"",CONTROL,true,14,0);
         let fraction=(self.cursor-self.first)/self.span;
         ruler.preview=Some(ruler_preview((0. ..=1.).contains(&fraction).then_some(fraction),self.range_fraction(),self.loop_enabled));
-        self.actions.insert(SCRUB,Select::Seek(self.first+self.span/2.));
+        actions.insert(SCRUB,Select::Seek(self.first+self.span/2.));
         nodes.push(ruler);
         nodes.push(solid(21,[10,112,x-20,35],&format!("{:.3}s",self.cursor),GOLD,false,20,0));
         let rows=self.visible_tracks();
@@ -1342,7 +1353,7 @@ impl Browser {
                     let right=x+((usize::from(w)*(bin+1))/bins) as u16;
                     let title=if let Some(v)=amp{format!("{v:.2}")}else{format!("{count} items")};
                     if let Some(rect)=Self::clip_track(left,y+i32::from(h-height),right-left-4,height) {
-                        self.actions.insert(id,Select::Bin(li,a,b,count));
+                        actions.insert(id,Select::Bin(li,a,b,count));
                         let grouped=selected.iter().any(|(i,_,_,_)|self.group.contains(i));
                         nodes.push(solid(id,rect,&title,if grouped{[109,166,213]}else{color},true,20+(count.min(12) as u16)*2,0));
                     }
@@ -1366,7 +1377,7 @@ impl Browser {
                     let height=((u32::from(height)*u32::from(h)/132) as u16).clamp(10,h);
                     let offset=((u32::from(offset)*u32::from(h)/132) as u16).min(h-height);
                     if let Some(rect)=Self::clip_track(x+x1,y+i32::from(offset),width,height) {
-                        if provisional.is_none() {self.actions.insert(id,Select::Event(key.0,key.1));}
+                        if provisional.is_none() {actions.insert(id,Select::Event(key.0,key.1));}
                         body_emitted|=direct;
                         let moved=provisional.is_some() || self.ripple_preview.contains_key(&key) || li!=key.0 || self.local_times.contains_key(&key) || kind!=e.kind || self.item_drag.is_some_and(|d|d.key==key&&d.before!=d.preview);
                         let title=if kind!=e.kind {kind.value_label().unwrap_or_else(||e.title.clone())}else{e.title.clone()};
@@ -1413,7 +1424,7 @@ impl Browser {
             // Keep the same target alive even when dragging beyond the
             // visible time window or into a dense aggregate bin.
             let (l,i)=selected_item.expect("selected item");
-            self.actions.insert(MOVE_ITEM,Select::Event(l,i));
+            actions.insert(MOVE_ITEM,Select::Event(l,i));
             let title=if self.group_active(){"DRAG GROUP"}else if self.event_kind((l,i)).editable_value(){"DRAG TIME / VALUE"}else{"DRAG LOCAL MOVE"};
             nodes.push(solid(MOVE_ITEM,[control_x,458,210,42],title,CONTROL,true,18,0));
             control_x+=220;
@@ -1441,6 +1452,7 @@ impl Browser {
         let capture=pointer::capture_marker(self.scrub.as_ref().map(|_|Target(SCRUB))
             .or_else(||self.layout_drag.map(|d|Target(d.target)))
             .or_else(||self.item_drag.map(|d|Target(d.target)))).expect("stable timeline control");
+        self.actions=actions;
         Scene {revision,groups:vec![capture],nodes}
     }
 }
@@ -1468,6 +1480,8 @@ fn serve(browser:&mut Browser,mut input:impl Read,mut output:impl io::Write)->io
                 }
                 scene.revision.checked_add(1).ok_or_else(||bad("Revision exhausted"))?
             } else {if request!=Request::Activation(Command::INITIAL){return Err(bad("Initial command required"));}1};
+            // Persist only committed generations, before acknowledging an edit.
+            browser.persist()?;
             let scene=browser.scene(revision);wire::write_scene(&mut output,&scene)?;current=Some(scene);
         } Ok(())
     })();
@@ -1478,8 +1492,12 @@ fn main()->io::Result<()> {
     let mut args=std::env::args_os().skip(1);
     let adapter=args.next().ok_or_else(||bad("Explicit adapter required"))?;
     let path=PathBuf::from(args.next().ok_or_else(||bad("Explicit local evidence path required"))?);
-    let audio=match args.next(){None=>None,Some(flag) if flag=="--audio"=>Some(PathBuf::from(args.next().ok_or_else(||bad("Expected explicit WAV"))?)),_=>return Err(bad("Unexpected timeline argument"))};
-    if args.next().is_some(){return Err(bad("Unexpected timeline argument"));}
+    let (mut audio,mut session)=(None,None);
+    while let Some(flag)=args.next() {
+        if flag=="--audio" && audio.is_none() {audio=Some(PathBuf::from(args.next().ok_or_else(||bad("Expected explicit WAV"))?));}
+        else if flag=="--session" && session.is_none() {session=Some(PathBuf::from(args.next().ok_or_else(||bad("Expected explicit session directory"))?));}
+        else {return Err(bad("Unexpected or duplicate timeline argument"));}
+    }
     let meta=fs::symlink_metadata(&path)?; if meta.file_type().is_symlink(){return Err(bad("Linked source refused"));}
     #[cfg(windows)] { use std::os::windows::fs::MetadataExt; if meta.file_attributes() & 0x400 != 0 { return Err(bad("Reparse source refused")); } }
     let timeline=match adapter.to_str() {
@@ -1491,6 +1509,11 @@ fn main()->io::Result<()> {
     };
     let mut browser=Browser::new(timeline);
     if let Some(path)=audio {browser.transport.set_audio(Pcm::read(&path)?)?;}
+    if let Some(path)=session {
+        let recovery=timeline_session::Session::open(&path,adapter.to_str().expect("validated adapter"),&mut browser)?;
+        browser.session=Some(recovery);
+        browser.persist()?;
+    }
     if let Some(host)=wyndlet_surface::attachment::Host::from_env()? {host.serve(|stream|{let result=serve(&mut browser,stream.try_clone()?,&stream);browser.transport.pause();result})}
     else {serve(&mut browser,io::stdin().lock(),io::stdout().lock())}
 }

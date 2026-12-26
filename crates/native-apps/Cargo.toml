@@ -12,3 +12,5 @@ wyndlet-surface.workspace = true
 image = { version = "=0.25.10", default-features = false, features = ["png"] }
 serde_json = "=1.0.157"
 rodio = { version = "=0.22.2", default-features = false, features = ["playback"] }
+blake3 = "=1.8.9"
+serde = { version = "=1.0.230", features = ["derive"] }
