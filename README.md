@@ -132,7 +132,12 @@ Studio adds warm/cool directional lighting, a shadow-receiving stage, adjustable
 | Square button or F | Maximise / restore |
 | X button or Delete | Close local view |
 | Dock entry or 1–4 | Reopen / restore / focus |
-| Tab | Cycle visible windows |
+| Tab / Shift + Tab | Cycle visible windows forward / backward |
+| Alt + arrow | Move focused window (or linked selection) in bounded steps |
+| Alt + Shift + arrow | Resize focused window, independently on each axis |
+| Alt + Ctrl + arrow | Rotate focused window |
+| Alt + Home | Face focused window forward |
+| F1 | Open the high-contrast keyboard desk |
 | Arrow keys | Orbit camera |
 | Scroll or +/- | Zoom |
 | F7 | Switch between perspective and orthographic views |
@@ -146,6 +151,10 @@ F7 changes only the camera, preserving normal poses, dimensions, focus and dock 
 Spatial snapping is opt-in: hold Shift while dragging a title bar to align desk-plane shell edges and centres with nearby visible windows or the desktop bounds. Release Shift while holding the mouse to resume the raw drag. Ctrl+arrow places the focused window in a bounded desk-plane half; repeating that slot or Ctrl+Home restores its floating pose. Other windows remain where they were. See [M2.7 spatial alignment and docking](docs/m2-spatial.md).
 
 Ctrl-click selects individual windows; amber physical outlines identify the current selection and matching title badges identify linked groups. Ctrl+G links two or more selected windows. Drag a selected title to translate the set rigidly in desk XY; Ctrl+T tiles and Ctrl+Shift+T cascades the selected windows. A normal click on an unselected group member recalls its visible group. Escape clears selection without unlinking. Hidden members retain links but are not moved, and close/minimise/maximise and rotation/resize remain individual. Shift snapping remains available for single-window moves; group drags are unsnapped. See [M2.8 groups and arrangements](docs/m2-groups.md).
+
+### Keyboard desk and accessibility (M2.10 source candidate)
+
+F1 opens a non-spatial, high-contrast command desk with application targets, Window / Geometry / Groups pages, visible focus, state-labelled buttons and disabled-command feedback. Tab or the arrow keys navigate, Shift+Tab reverses, Enter/Space activates, and Escape/F1 returns to the scene. It also accepts mouse clicks and exposes AccessKit button names, focus and actions through the native window integration. The modal desk blocks underlying scene input. Direct keyboard manipulation remains available with Alt-modified arrows when the desk is closed. See [M2.10 keyboard desk](docs/m2-accessibility.md) for qualification and current limitations.
 
 ### Persistent layouts (M2.9 source candidate)
 

@@ -11,7 +11,7 @@ publish = false
 repository = "https://github.com/Synsphere/Wyndlet"
 
 [workspace.dependencies]
-bevy = { version = "=0.20.1", default-features = false, features = ["3d", "png"] }
+bevy = { version = "=0.20.1", default-features = false, features = ["3d", "png", "bevy_ui", "bevy_ui_render", "bevy_input_focus"] }
 wyndlet-core = { path = "crates/core" }
 
 [profile.dev]

@@ -278,6 +278,7 @@ pub(crate) fn controls(
     scroll: Res<AccumulatedMouseScroll>,
     time: Res<Time>,
     interaction: Res<Interaction>,
+    desk: Res<crate::keyboard_desk::KeyboardDesk>,
     settings: Res<ThemeConfig>,
     mut view: ResMut<View>,
     mut camera: Query<(&mut Transform, &mut Projection), With<DesktopCamera>>,
@@ -288,7 +289,7 @@ pub(crate) fn controls(
     let Ok(mut window) = windows.single_mut() else {
         return;
     };
-    if !window.focused {
+    if !window.focused || desk.blocks_scene() {
         return;
     }
     if keys.just_pressed(KeyCode::KeyR) {
@@ -308,7 +309,8 @@ pub(crate) fn controls(
     let axis =
         |positive, negative| (keys.pressed(positive) as i32 - keys.pressed(negative) as i32) as f32;
     // Ctrl+arrow belongs to spatial docking, not camera orbit.
-    if !keys.pressed(KeyCode::ControlLeft) && !keys.pressed(KeyCode::ControlRight) {
+    if !keys.pressed(KeyCode::ControlLeft) && !keys.pressed(KeyCode::ControlRight)
+        && !keys.pressed(KeyCode::AltLeft) && !keys.pressed(KeyCode::AltRight) {
         view.rotate(
             Vec2::new(
                 axis(KeyCode::ArrowRight, KeyCode::ArrowLeft),
@@ -334,7 +336,7 @@ pub(crate) fn controls(
         *title_state = Some(title);
         let suffix = if title.1 { " (switching)" } else { "" };
         window.title = format!(
-            "Wyndlet | {} | {:?}{} | Drag title • Right-drag rotate • 1–4 restore • R reset • F7 camera • F8 shadows • Shift align • Ctrl+arrows dock • Ctrl+click select • Ctrl+G group • Ctrl+T tile",
+            "Wyndlet | {} | {:?}{} | Drag title • Right-drag rotate • 1–4 restore • R reset • F7 camera • F8 shadows • Shift align • Ctrl+arrows dock • Ctrl+click select • Ctrl+G group • Ctrl+T tile • F1 keyboard desk",
             settings.name, title.0, suffix
         );
     }

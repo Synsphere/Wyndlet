@@ -8,6 +8,7 @@ repository.workspace = true
 description = "Synsphere’s native three-dimensional desktop environment"
 
 [dependencies]
+accesskit = "=0.24.1"
 bevy.workspace = true
 wyndlet-core.workspace = true
 serde = { version = "=1.0.230", features = ["derive"] }

@@ -34,6 +34,7 @@ pub(crate) fn trace_scene(
     windows: Query<&Window, With<PrimaryWindow>>,
     camera: Query<(&Camera, &GlobalTransform, &Projection), With<DesktopCamera>>,
     view: Res<View>,
+    desk: Res<crate::keyboard_desk::KeyboardDesk>,
     hits: Query<(&Hit, &GlobalTransform)>,
     light: Query<&DirectionalLight, With<KeyLight>>,
 ) {
@@ -136,8 +137,12 @@ pub(crate) fn trace_scene(
     }).collect::<Vec<_>>().join(",");
     let order = model.0.snapshot().order.map(AppId::index);
     let orbits = view.saved_orbits();
+    let desk_open = desk.open();
+    let desk_app = desk.target().index();
+    let desk_page = desk.page_name();
+    let desk_focus = serde_json::to_string(&desk.focused_label(&model.0)).expect("JSON string");
     let line = format!(
-        "{{\"focused\":{focused},\"order\":{order:?},\"cameraOrbits\":{orbits:?},\"grabbed\":{grabbed},\"selection\":[{selection}],\"groups\":[{groups}],\"snapGuides\":[{guide_x},{guide_y}],\"pressed\":{pressed},\"hovered\":{hovered},\"depression\":{depression:.5},\"settled\":{settled},\"keyShadows\":{shadows},\"cameraMode\":\"{mode}\",\"cameraTarget\":\"{:?}\",\"cameraTransition\":{},\"cameraFlatten\":{:.5},\"cameraOrbit\":[{:.5},{:.5}],\"cameraZoom\":{:.5},\"windowFocused\":{},\"windows\":[{}],\"points\":{{{}}}}}",
+        "{{\"deskOpen\":{desk_open},\"deskApp\":{desk_app},\"deskPage\":\"{desk_page}\",\"deskFocus\":{desk_focus},\"focused\":{focused},\"order\":{order:?},\"cameraOrbits\":{orbits:?},\"grabbed\":{grabbed},\"selection\":[{selection}],\"groups\":[{groups}],\"snapGuides\":[{guide_x},{guide_y}],\"pressed\":{pressed},\"hovered\":{hovered},\"depression\":{depression:.5},\"settled\":{settled},\"keyShadows\":{shadows},\"cameraMode\":\"{mode}\",\"cameraTarget\":\"{:?}\",\"cameraTransition\":{},\"cameraFlatten\":{:.5},\"cameraOrbit\":[{:.5},{:.5}],\"cameraZoom\":{:.5},\"windowFocused\":{},\"windows\":[{}],\"points\":{{{}}}}}",
         view.target(),
         view.transitioning(),
         view.flatten(),

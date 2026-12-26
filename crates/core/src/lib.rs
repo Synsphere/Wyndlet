@@ -389,9 +389,15 @@ impl Desktop {
         self.prune_selection();
     }
     pub fn cycle_focus(&mut self) {
-        let start = self.focused.map_or(3, AppId::index);
+        self.cycle_focus_direction(false);
+    }
+
+    /// Cycle the stable app order, skipping hidden/closed windows in either direction.
+    pub fn cycle_focus_direction(&mut self, backward: bool) {
+        let start = self.focused.map_or(if backward { 0 } else { 3 }, AppId::index);
         for step in 1..=4 {
-            let id = AppId::ALL[(start + step) % 4];
+            let index = if backward { (start + 4 - step) % 4 } else { (start + step) % 4 };
+            let id = AppId::ALL[index];
             if self.window(id).mode.visible() {
                 self.focus(id);
                 break;
@@ -446,6 +452,20 @@ pub fn surface_pixel(local_x: f32, local_y: f32, width: u32, height: u32) -> Opt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reverse_focus_skips_hidden_windows_and_wraps() {
+        let mut d = Desktop::default();
+        d.dispatch(AppId::Monitor, Action::Minimise);
+        d.cycle_focus_direction(true);
+        assert_eq!(d.focused(), Some(AppId::Files));
+        d.cycle_focus_direction(true);
+        assert_eq!(d.focused(), Some(AppId::Terminal));
+        d.cycle_focus_direction(true);
+        assert_eq!(d.focused(), Some(AppId::Notes));
+        d.cycle_focus();
+        assert_eq!(d.focused(), Some(AppId::Terminal));
+    }
 
     #[test]
     fn docking_restores_original_and_survives_visibility_changes() {

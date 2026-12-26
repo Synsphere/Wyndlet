@@ -860,6 +860,73 @@ class DesktopSmoke:
             self.restored_results = [dict(capture, capture='restored/' + capture['capture']) for capture in restored.results]
             self.restored_recording = restored.recording
 
+    def keyboard_preview(self):
+        initial, regions = self.initial_desktop()
+        initial_screen = self.screenshot('01-keyboard-desktop', regions=regions)
+        self.key('F1')
+        self.wait('keyboard desk opened', lambda t: t['deskOpen'] and t['deskApp'] == 3)
+        panel = self.screenshot('02-keyboard-desk', initial_screen, min_change=.02)
+
+        def focus(label):
+            # The real native focus traversal skips disabled commands. The
+            # trace observes the currently focused accessible label, not a
+            # synthetic command injection into the desktop model.
+            for _ in range(40):
+                before = self.state()['deskFocus']
+                if before.startswith(label):
+                    return
+                self.key('Tab')
+                self.wait('keyboard focus changed', lambda t: t['deskFocus'] != before)
+            raise RuntimeError(f'Could not navigate to {label}')
+
+        def activate(label, predicate):
+            focus(label)
+            self.key('Return')
+            return self.wait(label, predicate)
+
+        before = self.state()
+        # Modal shortcuts must not move the camera or reset the layout.
+        self.key('F7')
+        self.key('r')
+        self.wait('modal retained', lambda t: t['deskOpen'])
+        after = self.state()
+        if before['windows'] != after['windows'] or before['cameraMode'] != after['cameraMode']:
+            raise RuntimeError('Keyboard desk leaked input into the scene')
+        activate('Choose Terminal', lambda t: t['deskApp'] == 0)
+        activate('Geometry commands', lambda t: t['deskPage'] == 'Geometry')
+        geometry = self.screenshot('03-keyboard-geometry', panel, min_change=.005)
+        original = state_of(self.state(), 0)['pose']
+        moved = activate('Move right', lambda t: state_of(t, 0)['pose'][0] > original[0] + .10)
+        self.screenshot('04-keyboard-moved', geometry, min_change=.001)
+        activate('Wider', lambda t: state_of(t, 0)['pose'][4] > moved['windows'][0]['pose'][4] + .02)
+        activate('Pitch up', lambda t: state_of(t, 0)['pose'][3] > original[3] + .04)
+        self.screenshot('05-keyboard-resized-rotated', geometry, min_change=.002)
+        activate('Window commands', lambda t: t['deskPage'] == 'Window')
+        activate('Minimise', lambda t: state_of(t, 0)['mode'] == 'Minimised' and t['settled'])
+        self.screenshot('06-keyboard-minimised')
+        activate('Show / focus', lambda t: state_of(t, 0)['mode'] == 'Normal' and t['settled'] and t['focused'] == 0)
+        activate('Dock left', lambda t: state_of(t, 0)['dockSlot'] == 'Left')
+        activate('Undock', lambda t: state_of(t, 0)['dockSlot'] is None)
+        self.key('Escape')
+        closed = self.wait('keyboard desk closed', lambda t: not t['deskOpen'])
+        self.screenshot('07-keyboard-return')
+        pose = state_of(closed, 0)['pose']
+        self.command('keydown', 'Alt_L')
+        try:
+            self.key('Left')
+        finally:
+            self.command('keyup', 'Alt_L')
+        self.wait('direct keyboard movement', lambda t: state_of(t, 0)['pose'][0] < pose[0] - .10)
+        self.screenshot('08-keyboard-direct-move')
+        # Reverse focus from Terminal wraps to Notes, without reopening hidden windows.
+        self.command('keydown', 'Shift_L')
+        try:
+            self.key('Tab')
+        finally:
+            self.command('keyup', 'Shift_L')
+        self.wait('reverse focus', lambda t: t['focused'] == 3)
+        self.screenshot('09-keyboard-reverse-focus')
+
     def lighting_preview(self):
         initial, regions = self.initial_desktop()
         if not initial['keyShadows']:
@@ -916,13 +983,14 @@ def main():
     previews.add_argument('--spatial-preview', action='store_true', help='Exercise alignment guides and docking on an isolated desktop')
     previews.add_argument('--group-preview', action='store_true', help='Exercise native multi-selection, grouping and arrangements')
     previews.add_argument('--layout-preview', action='store_true', help='Save and restore a private desktop across two real processes')
+    previews.add_argument('--keyboard-preview', action='store_true', help='Exercise the real keyboard desk and direct keyboard controls')
     args = parser.parse_args()
     if args.lighting_preview:
         if not args.theme or args.preview_baseline:
             parser.error('--lighting-preview requires --theme and forbids --preview-baseline')
-    elif args.camera_preview or args.spatial_preview or args.group_preview or args.layout_preview:
+    elif args.camera_preview or args.spatial_preview or args.group_preview or args.layout_preview or args.keyboard_preview:
         if args.preview_baseline:
-            parser.error('Camera/spatial/group/layout previews forbid --preview-baseline')
+            parser.error('Camera/spatial/group/layout/keyboard previews forbid --preview-baseline')
     elif bool(args.theme) != bool(args.preview_baseline):
         parser.error('--theme and --preview-baseline must be used together')
     if os.name != 'posix' or not os.environ.get('DISPLAY'):
@@ -946,6 +1014,8 @@ def main():
             run.group_preview()
         elif args.layout_preview:
             run.layout_preview()
+        elif args.keyboard_preview:
+            run.keyboard_preview()
         elif theme is not None:
             run.theme_preview(theme, baseline)
         else:
@@ -963,6 +1033,7 @@ def main():
             'spatialPreview': args.spatial_preview,
             'groupPreview': args.group_preview,
             'layoutPreview': args.layout_preview,
+            'keyboardPreview': args.keyboard_preview,
             'restoredRecording': run.restored_recording,
             'cameraTransitionsObserved': sorted(run.camera_motion_seen),
             'ciSourceCommit': os.environ.get('GITHUB_SHA'),

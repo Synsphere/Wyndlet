@@ -4,6 +4,7 @@ mod acceptance;
 mod camera_view;
 mod geometry;
 mod group_markers;
+mod keyboard_desk;
 mod pointer;
 mod presentation;
 mod session_layout;
@@ -195,7 +196,7 @@ fn main() {
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {
                 title: format!(
-                    "Wyndlet | {} | {:?} | Drag title • Right-drag rotate • 1–4 restore • R reset • F7 camera • F8 shadows • Shift align • Ctrl+arrows dock • Ctrl+click select • Ctrl+G group • Ctrl+T tile",
+                    "Wyndlet | {} | {:?} | Drag title • Right-drag rotate • 1–4 restore • R reset • F7 camera • F8 shadows • Shift align • Ctrl+arrows dock • Ctrl+click select • Ctrl+G group • Ctrl+T tile • F1 keyboard desk",
                     settings.name, view.target()
                 ),
                 resolution: WindowResolution::new(1440, 900),
@@ -217,15 +218,17 @@ fn main() {
         .insert_resource(loaded.chrome)
         .insert_resource(Model(desktop))
         .init_resource::<Interaction>()
+        .init_resource::<keyboard_desk::KeyboardDesk>()
         .insert_resource(view)
         .insert_resource(presentation)
         .insert_resource(layout_store)
         .init_resource::<Feedback>()
         .insert_resource(acceptance::Trace::from_args())
-        .add_systems(Startup, (setup, spatial_guides::setup))
+        .add_systems(Startup, (setup, spatial_guides::setup, keyboard_desk::setup))
         .add_systems(
             Update,
             (
+                keyboard_desk::controls,
                 interact,
                 camera_view::controls,
                 toggle_shadows,
@@ -238,6 +241,7 @@ fn main() {
                 style_scene,
                 spatial_guides::sync,
                 group_markers::sync,
+                keyboard_desk::sync,
             )
                 .chain(),
         )
@@ -1181,6 +1185,7 @@ fn interact(
     buttons: Res<ButtonInput<MouseButton>>,
     keys: Res<ButtonInput<KeyCode>>,
     mut native_events: MessageReader<WindowEvent>,
+    desk: Res<keyboard_desk::KeyboardDesk>,
     windows: Query<(Entity, &Window), With<PrimaryWindow>>,
     camera: Query<(&Camera, &GlobalTransform), With<DesktopCamera>>,
     hits: Query<(&Hit, &GlobalTransform)>,
@@ -1198,6 +1203,11 @@ fn interact(
         interaction.pointer.reset(false, window.cursor_position());
         return;
     }
+    if desk.blocks_scene() {
+        interaction.cancel();
+        interaction.pointer.reset(true, window.cursor_position());
+        return;
+    }
     if keys.just_pressed(KeyCode::KeyR) {
         model.0 = Desktop::default();
         *presentation = Presentation::new(&model.0);
@@ -1206,7 +1216,7 @@ fn interact(
         return;
     }
     if keys.just_pressed(KeyCode::Tab) {
-        model.0.cycle_focus();
+        model.0.cycle_focus_direction(keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight));
         model.0.clear_selection();
         interaction.cancel();
         interaction.pointer.reset(true, window.cursor_position());
@@ -1403,9 +1413,10 @@ fn toggle_shadows(
     keys: Res<ButtonInput<KeyCode>>,
     windows: Query<&Window, With<PrimaryWindow>>,
     interaction: Res<Interaction>,
+    desk: Res<keyboard_desk::KeyboardDesk>,
     mut light: Query<&mut DirectionalLight, With<KeyLight>>,
 ) {
-    if !keys.just_pressed(KeyCode::F8)
+    if desk.blocks_scene() || !keys.just_pressed(KeyCode::F8)
         || !windows.single().is_ok_and(|window| window.focused)
         || interaction.grab.is_some()
         || interaction.press.held().is_some()
