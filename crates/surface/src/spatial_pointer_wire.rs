@@ -10,6 +10,13 @@ const MAGIC: &[u8; 4] = b"WYP1";
 const MAX_COORD: f32 = 1_000_000.;
 const MAX_PACKET: usize = 104;
 
+/// Reserved actionable node IDs opt a Cog into primary-mouse drag delivery.
+/// Old Cogs never publish this range, so they continue receiving WYC1 only.
+/// A control must retain its identity until the gesture ends; no row-slot IDs.
+pub const DRAG_CONTROL_BASE: u32 = 0x4000_0000;
+pub const DRAG_CONTROL_END: u32 = DRAG_CONTROL_BASE + 0xffff;
+pub fn is_drag_control(id: u32) -> bool { (DRAG_CONTROL_BASE..=DRAG_CONTROL_END).contains(&id) }
+
 /// Geometry in the Cog's right-handed rest coordinate space (not screen
 /// pixels). Local offset is measured from the front face's top-left corner in
 /// logical UI units, and is deliberately unclamped during pointer capture.
@@ -161,6 +168,20 @@ fn read_body(mut r: impl Read) -> io::Result<PointerFrame> {
 /// keep using spatial_ui::read_command; never send WYP1 to those clients.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Request { Activation(Command), Pointer(PointerFrame) }
+impl Request {
+    pub fn revision(self) -> u64 { match self { Self::Activation(c) => c.revision, Self::Pointer(p) => p.revision } }
+    /// Validate against the last published scene's live activation IDs. The
+    /// worker uses these compact IDs rather than cloning preview pixel buffers.
+    pub fn admitted(self, revision: u64, live: &[u32]) -> bool {
+        if self.revision() != revision { return false; }
+        match self {
+            Self::Activation(c) => live.contains(&c.node),
+            Self::Pointer(p) => p.valid() && is_drag_control(p.event.target.0)
+                && live.contains(&p.event.target.0)
+                && p.event.related_target.is_none_or(|t| is_drag_control(t.0) && live.contains(&t.0)),
+        }
+    }
+}
 pub fn read_request(mut r: impl Read) -> io::Result<Option<Request>> {
     let mut magic=[0;4];
     if r.read(&mut magic[..1])?==0 { return Ok(None); }
@@ -210,6 +231,19 @@ mod tests {
         let axes=Rigid::rotation([20,10,5]); let n=axes.axes[2];
         let g=project_front([0.;3],axes,[50.,20.,5.],n.map(|x|x*50.),n.map(|x|-x)).unwrap();
         assert!((g.offset[0]-50.).abs()<0.001 && (g.offset[1]-20.).abs()<0.001);
+    }
+    #[test] fn live_requests_require_opt_in_for_pointer_frames() {
+        let mut p=frame();
+        assert!(!Request::Pointer(p).admitted(2,&[4]));
+        assert!(Request::Activation(Command {revision:2,node:4}).admitted(2,&[4]));
+        p.event.target=Target(DRAG_CONTROL_BASE);
+        assert!(Request::Pointer(p).admitted(2,&[DRAG_CONTROL_BASE]));
+        assert!(!Request::Pointer(p).admitted(3,&[DRAG_CONTROL_BASE]));
+        assert!(!Request::Pointer(p).admitted(2,&[]));
+        p.event.related_target=Some(Target(4));
+        assert!(!Request::Pointer(p).admitted(2,&[DRAG_CONTROL_BASE,4]));
+        p.event.related_target=Some(Target(DRAG_CONTROL_BASE+1));
+        assert!(Request::Pointer(p).admitted(2,&[DRAG_CONTROL_BASE,DRAG_CONTROL_BASE+1]));
     }
     #[test] fn frame_admission_checks_revision_and_node() {
         let p=frame(); let mut scene=Scene { revision:2,groups:vec![],nodes:vec![Node {id:4,parent:0,actionable:true,rect:[10,10,20,20],depth:10,elevation:3,yaw:0,colour:[0;3],label:String::new(),preview:None}] };

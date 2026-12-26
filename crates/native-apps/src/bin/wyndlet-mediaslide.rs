@@ -2,7 +2,11 @@
 //! pagination and preview decoding in this independent process. Wyndlet gets
 //! declarative solid nodes, not paths, file handles or application code.
 use std::{collections::BTreeMap, ffi::OsString, fs, io::{self, Cursor, Read}, path::{Path, PathBuf}, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
-use wyndlet_surface::spatial_ui::{self as wire, Command, Group, Node, Preview, Scene};
+use wyndlet_surface::{
+    spatial_ui::{self as wire, Command, Group, Node, Preview, Scene},
+    spatial_pointer::{Kind, PointerType},
+    spatial_pointer_wire::{self as pointer, PointerFrame, Request},
+};
 
 const MAX_ENTRIES: usize = 4096;
 const MAX_SCAN: usize = 16384;
@@ -18,6 +22,40 @@ const CARD: [u8; 3] = [41, 68, 89];
 const ACTIVE: [u8; 3] = [35, 113, 121];
 const FOLDER: [u8; 3] = [134, 93, 44];
 const DARK: [u8; 3] = [23, 36, 52];
+const SIZE_SLIDER: u32 = pointer::DRAG_CONTROL_BASE;
+const GAP_SLIDER: u32 = pointer::DRAG_CONTROL_BASE + 1;
+
+fn slider_max(id: u32) -> Option<u8> {
+    match id { SIZE_SLIDER => Some(2), GAP_SLIDER => Some(4), _ => None }
+}
+// The existing preview renderer centres an image in 90% of the solid width.
+// The track starts 12/200 of the way in and ends at 188/200. These same
+// fractions define the clamped value so the handle follows the pointer.
+const TRACK_START: f32 = 0.05 + 0.9 * (12. / 200.);
+const TRACK_END: f32 = 0.05 + 0.9 * (188. / 200.);
+fn slider_value(offset: f32, width: u16, max: u8) -> u8 {
+    let t = ((offset / f32::from(width) - TRACK_START) / (TRACK_END-TRACK_START)).clamp(0.,1.);
+    (t * f32::from(max)).round() as u8
+}
+fn slider_preview(value: u8, max: u8) -> Preview {
+    const W: usize = 200;
+    const H: usize = 40;
+    let mut rgba = vec![0; W*H*4];
+    let knob = 12 + 176 * usize::from(value.min(max)) / usize::from(max.max(1));
+    for y in 0..H {
+        for x in 0..W {
+            let dx = x as i32 - knob as i32;
+            let dy = y as i32 - 20;
+            let rgb = if dx*dx+dy*dy <= 10*10 { [205,248,242] }
+                else if (12..=188).contains(&x) && (16..=24).contains(&y) {
+                    if x <= knob {[62,194,178]} else {[99,119,136]}
+                } else { DARK };
+            let i=(y*W+x)*4;
+            rgba[i..i+4].copy_from_slice(&[rgb[0],rgb[1],rgb[2],255]);
+        }
+    }
+    Preview {width: W as u16,height: H as u16,rgba}
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode { List, Details, Thumbnails, Slide }
@@ -355,10 +393,42 @@ impl Browser {
             self.slideshow=Some(now);
         } else { self.slideshow=None; }
     }
+    fn set_slider(&mut self, id: u32, value: u8) {
+        match id {
+            SIZE_SLIDER => { self.view.size=value.min(2); self.repage(); }
+            GAP_SLIDER => self.view.spacing=value.min(4),
+            _ => {}
+        }
+    }
+    fn pointer_event(&mut self, frame: PointerFrame, scene: &Scene, held: &mut Option<(u32,u32)>) {
+        let e=frame.event;
+        let s=e.sample;
+        let id=e.target.0;
+        let key=(s.pointer_id,id);
+        let Some(max)=slider_max(id) else { return; };
+        let Some(node)=scene.nodes.iter().find(|n|n.id==id && n.actionable) else { return; };
+        // Only an admitted primary mouse press starts this control's gesture.
+        // Capture is connection-local, not persistent across reattachments.
+        if s.pointer_type!=PointerType::Mouse || !s.is_primary { return; }
+        let apply=match e.kind {
+            Kind::Down if held.is_none() && s.button==0 && s.buttons&1!=0 && frame.geometry.is_some() => {
+                *held=Some(key); true
+            }
+            Kind::Move if *held==Some(key) && s.buttons&1!=0 => true,
+            Kind::Up if *held==Some(key) && s.button==0 && s.buttons==0 => {
+                *held=None; true
+            }
+            Kind::Cancel | Kind::LostCapture if *held==Some(key) => { *held=None; false }
+            _ => false,
+        };
+        if apply {
+            if let Some(g)=frame.geometry { self.set_slider(id,slider_value(g.offset[0],node.rect[2],max)); }
+        }
+    }
     fn activate(&mut self, id: u32) {
         // Manual navigation, sorting and mode changes stop auto-advance. Pure
         // presentation changes may be made while the slideshow is running.
-        if !matches!(id,12..=14 | 16 | 19 | 24..=28 | 31 | 220..=226 | 240..=241 | wire::POLL_NODE) {
+        if !matches!(id,12..=14 | 16 | 19 | 24..=28 | 31 | SIZE_SLIDER | GAP_SLIDER | 220..=226 | 240..=241 | wire::POLL_NODE) {
             self.slideshow=None;
         }
         match id {
@@ -393,6 +463,10 @@ impl Browser {
             25 => { self.view.size = (self.view.size + 1).min(2); self.repage(); }
             26 => self.view.spacing = self.view.spacing.saturating_sub(1),
             27 => self.view.spacing = (self.view.spacing + 1).min(4),
+            // An old WYC1-only viewer can still adjust the new controls by
+            // activating repeatedly. New viewers use WYP1 drag coordinates.
+            SIZE_SLIDER => self.set_slider(id,(self.view.size+1)%3),
+            GAP_SLIDER => self.set_slider(id,(self.view.spacing+1)%5),
             28 => self.view.nav_hidden = !self.view.nav_hidden,
             29 => self.select(0),
             30 if !self.entries.is_empty() => self.select(self.entries.len()-1),
@@ -442,10 +516,8 @@ impl Browser {
         } else if self.view.options {
             vec![(14, "BROWSE".into(), true, false),
                 (23, self.view.sort.label().into(), true, false),
-                (24, format!("SIZE - ({})",self.view.size+1), self.view.size>0, false),
-                (25, format!("SIZE + ({})",self.view.size+1), self.view.size<2, false),
-                (26, format!("GAP - ({})",self.view.spacing), self.view.spacing>0, false),
-                (27, format!("GAP + ({})",self.view.spacing), self.view.spacing<4, false),
+                (SIZE_SLIDER, format!("SIZE {}/3",self.view.size+1), true, false),
+                (GAP_SLIDER, format!("GAP {}/4",self.view.spacing), true, false),
                 (16, "INFO".into(), !full, info_visible),
                 (15, if self.view.stage_hidden {"SHOW STAGE"} else {"HIDE STAGE"}.into(), self.mode==Mode::Slide, self.view.stage_hidden),
                 (19, if full {"EXIT FULL"} else {"EXPAND"}.into(), stage, full),
@@ -461,7 +533,12 @@ impl Browser {
         };
         let step = 980 / toolbar.len() as u16;
         for (i,(id,title,enabled,active)) in toolbar.into_iter().enumerate() {
-            nodes.push(node(id,[10+i as u16*step,8,step-4,nav_height], &title,if active {ACTIVE} else {CARD},enabled,16));
+            let mut control=node(id,[10+i as u16*step,8,step-4,nav_height], &title,if active {ACTIVE} else {CARD},enabled,16);
+            if let Some(max)=slider_max(id) {
+                let value=if id==SIZE_SLIDER {self.view.size} else {self.view.spacing};
+                control.preview=Some(slider_preview(value,max));
+            }
+            nodes.push(control);
         }
         let path_y = 14+nav_height;
         let rel = self.directory.strip_prefix(&self.root).unwrap_or(Path::new(""));
@@ -617,15 +694,27 @@ fn serve_connection(browser: &mut Browser, mut input: impl io::Read, mut output:
     // Scene revisions are scoped to the connection; directory, selection and
     // presentation mode remain owned by the persistent application process.
     let mut current: Option<Scene> = None;
-    while let Some(command) = wire::read_command(&mut input)? {
+    let mut held=None;
+    while let Some(request) = pointer::read_request(&mut input)? {
         let revision = if let Some(scene) = &current {
-            let poll=scene.revision==command.revision && command.node==wire::POLL_NODE &&
-                scene.nodes.iter().any(|n|n.id==wire::POLL_NODE && !n.actionable);
-            if !scene.actionable(command) && !poll { return Err(invalid("stale or disabled spatial action")); }
-            browser.activate(command.node);
+            match request {
+                Request::Activation(command) => {
+                    let poll=scene.revision==command.revision && command.node==wire::POLL_NODE &&
+                        scene.nodes.iter().any(|n|n.id==wire::POLL_NODE && !n.actionable);
+                    if !scene.actionable(command) && !poll { return Err(invalid("stale or disabled spatial action")); }
+                    held=None;
+                    browser.activate(command.node);
+                }
+                Request::Pointer(frame) => {
+                    if !frame.admitted(scene) || slider_max(frame.event.target.0).is_none() {
+                        return Err(invalid("stale or unsupported pointer target"));
+                    }
+                    browser.pointer_event(frame,scene,&mut held);
+                }
+            }
             scene.revision.checked_add(1).ok_or_else(|| invalid("scene revision exhausted"))?
         } else {
-            if command != Command::INITIAL { return Err(invalid("initial spatial command required")); }
+            if request != Request::Activation(Command::INITIAL) { return Err(invalid("initial spatial command required")); }
             1
         };
         let scene = browser.scene(revision);
@@ -746,6 +835,80 @@ mod tests {
         }
     }
 
+    fn pointer_frame(revision:u64,id:u32,kind:Kind,button:i8,buttons:u16,x:f32) -> PointerFrame {
+        use wyndlet_surface::{spatial_pointer::{Event,Sample,Target},spatial_pointer_wire::HitGeometry};
+        PointerFrame {revision,event:Event {kind,target:Target(id),related_target:None,sample:Sample {
+            pointer_id:1,pointer_type:PointerType::Mouse,is_primary:true,client:[x,0.],canvas:[x,0.],
+            button,buttons,pressure:if buttons==0 {0.} else {0.5},width:1.,height:1.,tilt_x:0,tilt_y:0,
+            twist:0,modifiers:0,timestamp_ms:revision as f64,
+        }},geometry:Some(HitGeometry {offset:[x,24.],position:[x,0.,0.],normal:[0.,0.,1.]})}
+    }
+    #[test]
+    fn mixed_activation_and_captured_slider_stream_preserves_selection() {
+        let fixture=Fixture::new();
+        for i in 0..15 { fs::write(fixture.0.join(format!("file-{i:02}.txt")),b"x").unwrap(); }
+        let mut browser=Browser::new(fixture.0.clone()).unwrap();
+        browser.select(11);
+        let selected=browser.selected_path();
+        let mut input=Vec::new();
+        let sequence=[
+            Request::Activation(Command::INITIAL),
+            Request::Activation(Command {revision:1,node:14}),
+            // A move without a press cannot change the slider.
+            Request::Pointer(pointer_frame(2,SIZE_SLIDER,Kind::Move,-1,1,1000.)),
+            Request::Pointer(pointer_frame(3,SIZE_SLIDER,Kind::Down,0,1,-100.)),
+            Request::Pointer(pointer_frame(4,SIZE_SLIDER,Kind::Move,-1,1,1000.)),
+            // Release outside the other end; no second click is required.
+            Request::Pointer(pointer_frame(5,SIZE_SLIDER,Kind::Up,0,0,-100.)),
+            Request::Pointer(pointer_frame(6,GAP_SLIDER,Kind::Down,0,1,1000.)),
+            Request::Pointer(pointer_frame(7,GAP_SLIDER,Kind::Cancel,-1,0,-100.)),
+            Request::Pointer(pointer_frame(8,GAP_SLIDER,Kind::Move,-1,1,-100.)),
+        ];
+        for request in sequence { pointer::write_request(&mut input,request).unwrap(); }
+        let mut output=Vec::new();
+        serve_connection(&mut browser,input.as_slice(),&mut output).unwrap();
+        let mut r=output.as_slice();
+        let sizes=[None,Some("SIZE 2/3"),Some("SIZE 2/3"),Some("SIZE 1/3"),Some("SIZE 3/3"),Some("SIZE 1/3"),Some("SIZE 1/3"),Some("SIZE 1/3"),Some("SIZE 1/3")];
+        for (i,size) in sizes.into_iter().enumerate() {
+            let scene=wire::read_scene(&mut r).unwrap();
+            assert_eq!(scene.revision,i as u64+1);
+            scene.validate().unwrap();
+            let found=scene.nodes.iter().find(|n|n.id==SIZE_SLIDER).map(|n|n.label.as_str());
+            assert_eq!(found,size);
+        }
+        assert!(r.is_empty());
+        assert_eq!(browser.selected_path(),selected);
+        assert_eq!(browser.view.size,0);
+        assert_eq!(browser.view.spacing,4);
+        assert_eq!(browser.page,11/8);
+    }
+    #[test]
+    fn slider_projection_clamps_and_rounds_to_steps() {
+        for max in [2,4] {
+            assert_eq!(slider_value(-100.,118,max),0);
+            assert_eq!(slider_value(1000.,118,max),max);
+            for value in 0..=max {
+                let x=118.*(TRACK_START+(TRACK_END-TRACK_START)*f32::from(value)/f32::from(max));
+                assert_eq!(slider_value(x,118,max),value);
+                let preview=slider_preview(value,max);
+                assert_eq!(preview.rgba.len(),usize::from(preview.width)*usize::from(preview.height)*4);
+            }
+        }
+    }
+    #[test]
+    fn stale_or_non_slider_pointer_fails_closed() {
+        let fixture=Fixture::new();
+        let mut browser=Browser::new(fixture.0.clone()).unwrap();
+        for (revision,id) in [(1,SIZE_SLIDER),(2,14)] {
+            let mut input=Vec::new();
+            for request in [Request::Activation(Command::INITIAL),Request::Activation(Command {revision:1,node:14}),
+                Request::Pointer(pointer_frame(revision,id,Kind::Down,0,1,100.))] {
+                pointer::write_request(&mut input,request).unwrap();
+            }
+            assert!(serve_connection(&mut browser,input.as_slice(),Vec::new()).is_err());
+            browser.view.options=false;
+        }
+    }
     #[test]
     fn slideshow_skips_directories_and_non_images_and_stops_at_end() {
         let fixture=Fixture::new();

@@ -4,7 +4,8 @@ use crate::{Hit, Model, Part, WindowRoot, presentation::Presentation, app_connec
 use bevy::{asset::RenderAssetUsages, light::{NotShadowCaster, NotShadowReceiver}, prelude::*, render::render_resource::{Extent3d, TextureDimension, TextureFormat}};
 use std::{collections::{BTreeMap, BTreeSet}, path::PathBuf, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}, mpsc::{self, Receiver, SyncSender, TryRecvError}}, thread::{self, JoinHandle}, time::{Duration, Instant}};
 use wyndlet_core::{AppId, Mode, WindowLayout, motion::{Progress, smoothstep}};
-use wyndlet_surface::{spatial_graph::Rigid, spatial_motion::{Pose, SceneMotion}, spatial_ui::{self as wire, Command, Node, Preview, Scene}};
+use wyndlet_surface::{spatial_graph::Rigid, spatial_motion::{Pose, SceneMotion}, spatial_ui::{self as wire, Command, Node, Preview, Scene}, spatial_pointer_wire::{self as pointer, Request}};
+use crate::spatial_drag::Drag;
 
 pub(crate) fn descriptors() -> serde_json::Value {
     serde_json::Value::Array([
@@ -67,7 +68,7 @@ impl Source {
 const TIMEOUT: Duration = Duration::from_secs(15);
 enum Reply { Started(u32), Scene(Scene), Failed }
 struct Worker {
-    tx: SyncSender<Command>,
+    tx: SyncSender<Request>,
     rx: Mutex<Receiver<Reply>>,
     stop: Arc<AtomicBool>,
     terminate: Arc<AtomicBool>,
@@ -105,7 +106,7 @@ impl Drop for Worker {
         if let Some(worker) = self.thread.take() { let _ = worker.join(); }
     }
 }
-fn run_child(exe: PathBuf, source: Source, endpoint: String, stop: &AtomicBool, terminate: &AtomicBool, commands: Receiver<Command>, replies: &SyncSender<Reply>, profile: Option<Arc<Profile>>) -> Result<(), String> {
+fn run_child(exe: PathBuf, source: Source, endpoint: String, stop: &AtomicBool, terminate: &AtomicBool, commands: Receiver<Request>, replies: &SyncSender<Reply>, profile: Option<Arc<Profile>>) -> Result<(), String> {
     let mut args = vec![source.cog.argument().into(), source.path.into_os_string()];
     if let Some(audio) = source.audio { args.extend(["--audio".into(), audio.into_os_string()]); }
     let (mut link, mut input, mut output) = Link::open(&exe, &args, profile, &endpoint, false)
@@ -120,11 +121,11 @@ fn run_child(exe: PathBuf, source: Source, endpoint: String, stop: &AtomicBool, 
         }
     }).map_err(|e| e.to_string())?;
     let result = (|| {
-        let mut next = Command::INITIAL;
+        let mut next = Request::Activation(Command::INITIAL);
         loop {
             if stop.load(Ordering::Acquire) { return Ok(()); }
-            wire::write_command(&mut input, next).map_err(|e| e.to_string())?;
-            let expected = next.revision.checked_add(1).ok_or("scene revision exhausted")?;
+            pointer::write_request(&mut input, next).map_err(|e| e.to_string())?;
+            let expected = next.revision().checked_add(1).ok_or("scene revision exhausted")?;
             let deadline = Instant::now() + TIMEOUT;
             let scene = loop {
                 if stop.load(Ordering::Acquire) { return Ok(()); }
@@ -144,7 +145,7 @@ fn run_child(exe: PathBuf, source: Source, endpoint: String, stop: &AtomicBool, 
                 if link.exited().map_err(|e| e.to_string())? { return Err("spatial process exited".into()); }
                 if !matches!(receive.try_recv(), Err(TryRecvError::Empty)) { return Err("unsolicited spatial scene".into()); }
                 match commands.recv_timeout(Duration::from_millis(15)) {
-                    Ok(command) if command.revision == revision && current.contains(&command.node) => break command,
+                    Ok(request) if request.admitted(revision, &current) => break request,
                     Ok(_) => return Err("stale spatial action".into()),
                     Err(mpsc::RecvTimeoutError::Timeout) => {},
                     Err(_) => return Ok(()),
@@ -163,10 +164,11 @@ fn run_child(exe: PathBuf, source: Source, endpoint: String, stop: &AtomicBool, 
 struct Instance {
     root: Source, endpoint: String, profile: Option<Arc<Profile>>, worker: Option<Worker>, scene: Option<Arc<Scene>>, epoch: u64,
     pid: Option<u32>, busy: bool, failed: bool, last_poll: Instant, displayed: Option<(u64, u64, bool)>, retained: RetainedScene,
+    drag: Option<Drag>,
 }
 impl Instance {
     fn new(root: Source, endpoint: String, profile: Option<Arc<Profile>>) -> Self {
-        Self { root, endpoint, profile, worker: None, scene: None, epoch: 0, pid: None, busy: false, failed: false, last_poll: Instant::now(), displayed: None, retained: RetainedScene::default() }
+        Self { root, endpoint, profile, worker: None, scene: None, epoch: 0, pid: None, busy: false, failed: false, last_poll: Instant::now(), displayed: None, retained: RetainedScene::default(), drag: None }
     }
     pub(crate) fn reset(&mut self) { self.clear(true); }
     fn clear(&mut self, terminate: bool) {
@@ -174,15 +176,16 @@ impl Instance {
         // Do not join a possibly blocked IO worker in the render loop.
         self.scene = None; self.pid = None; self.busy = false; self.failed = false;
         self.retained.motion = None;
+        self.drag = None;
     }
     pub(crate) fn retry(&mut self) -> bool {
         if self.failed { self.failed = false; true } else { false }
     }
     pub(crate) fn activate(&mut self, epoch: u64, revision: u64, node: u32) -> bool {
         let command = Command { revision, node };
-        if self.busy || self.retained.motion.is_some() || self.failed || self.epoch != epoch
+        if self.drag.is_some() || self.busy || self.retained.motion.is_some() || self.failed || self.epoch != epoch
             || self.displayed != Some((epoch, revision, false)) || !self.scene.as_ref().is_some_and(|scene| scene.actionable(command)) { return false; }
-        if self.worker.as_ref().is_some_and(|worker| worker.tx.try_send(command).is_ok()) { self.busy = true; true } else { false }
+        if self.worker.as_ref().is_some_and(|worker| worker.tx.try_send(Request::Activation(command)).is_ok()) { self.busy = true; true } else { false }
     }
     pub(crate) fn node_trace(&self) -> Vec<(u32,u16,u16,i8,bool,bool)> {
         self.scene.as_ref().map_or_else(Vec::new, |scene| scene.nodes.iter().map(|n| (n.id,n.depth,n.elevation,n.yaw,n.preview.is_some(),n.actionable)).collect())
@@ -229,6 +232,36 @@ impl SpatialApp {
     pub(crate) fn activate(&mut self, id: AppId, epoch: u64, revision: u64, node: u32) -> bool {
         self.get_mut(id).is_some_and(|app| app.activate(epoch, revision, node))
     }
+    pub(crate) fn begin_pointer(&mut self, hit: Hit, solid: &GlobalTransform,
+        camera: (&Camera, &GlobalTransform), cursor: Vec2, modifiers: u8) -> bool {
+        let Part::Spatial { epoch, revision, .. } = hit.part else { return false; };
+        let Some(app) = self.get_mut(hit.app) else { return false; };
+        if app.drag.is_some() || app.busy || app.failed || app.retained.motion.is_some()
+            || app.epoch != epoch || app.displayed != Some((epoch,revision,false)) { return false; }
+        let Some(scene) = &app.scene else { return false; };
+        app.drag = Drag::begin(hit, scene, solid, camera, cursor, modifiers);
+        app.drag.is_some()
+    }
+    fn captured(&mut self, hit: Hit) -> Option<&mut Drag> {
+        self.get_mut(hit.app)?.drag.as_mut().filter(|d| d.hit == hit && d.active())
+    }
+    pub(crate) fn move_pointer(&mut self, hit: Hit, camera: (&Camera, &GlobalTransform),
+        cursor: Vec2, modifiers: u8, over: Option<Hit>) {
+        if let Some(drag) = self.captured(hit) {
+            drag.sample(camera,cursor,modifiers,false,same_control(hit,over));
+        }
+    }
+    pub(crate) fn finish_pointer(&mut self, hit: Hit, camera: (&Camera, &GlobalTransform),
+        cursor: Option<Vec2>, modifiers: u8, over: Option<Hit>) -> bool {
+        let Some(drag) = self.captured(hit) else { return false; };
+        if let Some(cursor) = cursor {
+            drag.sample(camera,cursor,modifiers,true,same_control(hit,over));
+            true
+        } else { drag.cancel(); false }
+    }
+    pub(crate) fn cancel_pointer(&mut self, hit: Hit) {
+        if let Some(drag) = self.captured(hit) { drag.cancel(); }
+    }
     // Keep the original Files trace for single-Cog acceptance tools.
     pub(crate) fn trace(&self) -> (Option<u32>,u64,u64,usize,bool,bool) { self.get(AppId::Files).map_or((None,0,0,0,false,false), Instance::trace) }
     pub(crate) fn node_trace(&self) -> Vec<(u32,u16,u16,i8,bool,bool)> { self.get(AppId::Files).map_or_else(Vec::new, Instance::node_trace) }
@@ -238,10 +271,28 @@ impl SpatialApp {
         COG_SHELLS.into_iter().filter_map(|id| self.get(id).map(|app| (id.index(), app.root.cog.endpoint(), app.trace()))).collect()
     }
 }
+// Scene revisions advance during a drag; the epoch and node identity do not.
+fn same_control(hit: Hit, over: Option<Hit>) -> bool {
+    let Some(other) = over else { return false; };
+    if hit.app != other.app { return false; }
+    match (hit.part, other.part) {
+        (Part::Spatial { epoch:a,node:x,.. }, Part::Spatial { epoch:b,node:y,.. }) => a==b && x==y,
+        _ => false,
+    }
+}
+
 pub(crate) fn update(mut apps: ResMut<SpatialApp>, model: Res<Model>, interaction: Res<crate::Interaction>, desk: Res<crate::keyboard_desk::KeyboardDesk>) {
     let quiet = interaction.grab.is_none() && interaction.press.held().is_none() && interaction.surface_press.is_none() && !desk.blocks_scene();
     for id in COG_SHELLS {
-        if let Some(app) = apps.get_mut(id) { update_instance(app, model.0.window(id).mode == Mode::Closed, quiet); }
+        if let Some(app) = apps.get_mut(id) {
+            if let Some(drag) = app.drag.as_mut() {
+                // Early shortcut/focus-loss returns and lost releases clear
+                // desktop capture. Never leave the child in a held state.
+                if drag.active() && (interaction.press.held() != Some(drag.hit)
+                    || !model.0.presented(id) || desk.blocks_scene()) { drag.cancel(); }
+            }
+            update_instance(app, model.0.window(id).mode == Mode::Closed, quiet);
+        }
     }
 }
 fn update_instance(app: &mut Instance, closed: bool, quiet: bool) {
@@ -272,13 +323,31 @@ fn update_instance(app: &mut Instance, closed: bool, quiet: bool) {
             Err(TryRecvError::Empty) => break,
         }
     }
-    // Only a new timeline advertises the non-actionable polling sentinel.
+    // Keep one request in flight. Stamp unsent events with the last acknowledged
+    // revision, not the stale press revision. Retain the press-time geometry.
+    // Polling and legacy activation cannot interleave with a captured stream.
+    if let Some(drag) = app.drag.as_mut() {
+        let mut discard = false;
+        if !app.busy && !app.failed {
+            if let Some(scene) = &app.scene {
+                if let Some(frame) = drag.front(scene.revision) {
+                    if !frame.admitted(scene) { discard = true; }
+                    else if app.worker.as_ref().is_some_and(|w| w.tx.try_send(Request::Pointer(frame)).is_ok()) {
+                        drag.sent(); app.busy = true;
+                    }
+                } else if !drag.active() { discard = true; }
+            } else { discard = true; }
+        }
+        if discard { app.drag = None; }
+        return;
+    }
+    // Only an opt-in Cog advertises the non-actionable polling sentinel.
     // Suppress background polling during pointer capture and animations.
     if quiet && !app.busy && !app.failed && app.retained.motion.is_none() && app.last_poll.elapsed() >= Duration::from_millis(100) {
         if let Some(scene) = &app.scene {
             let revision = scene.revision;
             if scene.nodes.iter().any(|n| n.id == wire::POLL_NODE && !n.actionable) && app.displayed == Some((app.epoch, revision, false)) {
-                if app.worker.as_ref().is_some_and(|w| w.tx.try_send(Command { revision, node: wire::POLL_NODE }).is_ok()) {
+                if app.worker.as_ref().is_some_and(|w| w.tx.try_send(Request::Activation(Command { revision, node: wire::POLL_NODE })).is_ok()) {
                     app.last_poll = Instant::now(); app.busy = true;
                 }
             }
@@ -540,7 +609,10 @@ pub(crate) fn sync(mut commands: Commands, mut apps: ResMut<SpatialApp>, present
         if !app.displayed.is_some_and(|(epoch, old_revision, failed)| epoch == target.0 && old_revision != 0 && revision != 0 && !failed && !target.2 && old_revision.checked_add(1) == Some(revision)) {
             app.retained.reset(&mut commands);
         }
-        app.retained.install(&mut commands,root,id,target,app.scene.clone(),layout,settings.motion.transition_seconds,&mut meshes,&mut materials,&mut images);
+        // Track the slider directly while the pointer is captured; repeatedly
+        // restarting an easing animation would lag behind the physical hand.
+        let seconds = if app.drag.is_some() { 0. } else { settings.motion.transition_seconds };
+        app.retained.install(&mut commands,root,id,target,app.scene.clone(),layout,seconds,&mut meshes,&mut materials,&mut images);
         app.displayed = Some(target);
     }
     app.retained.animate(time.delta_secs(),installed,layout,&mut visuals);

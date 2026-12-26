@@ -6,6 +6,7 @@ use bevy::{input::ButtonState, prelude::*, window::WindowEvent};
 pub(crate) enum PointerAction {
     Press(MouseButton, Option<Vec2>),
     Release(MouseButton, Option<Vec2>),
+    Move(Vec2),
     Cancel,
 }
 
@@ -64,6 +65,7 @@ impl PointerTimeline {
             }
             WindowEvent::CursorMoved(event) if event.window == primary => {
                 self.cursor = Some(event.position).filter(|point| point.is_finite());
+                if self.focused { return self.cursor.map(PointerAction::Move); }
             }
             WindowEvent::MouseButtonInput(event) if event.window == primary && self.focused => {
                 return match event.state {
@@ -109,7 +111,8 @@ mod tests {
         let mut timeline = PointerTimeline::default();
         timeline.observe(window, &moved(window, 100., 80.));
         let down = timeline.observe(window, &button(window, ButtonState::Pressed));
-        timeline.observe(window, &moved(window, 130., 90.));
+        assert_eq!(timeline.observe(window, &moved(window, 130., 90.)),
+            Some(PointerAction::Move(Vec2::new(130.,90.))));
         timeline.observe(window, &moved(window, 155., 103.));
         let up = timeline.observe(window, &button(window, ButtonState::Released));
         timeline.observe(window, &moved(window, 200., 200.));

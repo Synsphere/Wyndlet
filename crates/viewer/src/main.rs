@@ -13,6 +13,7 @@ mod presentation;
 mod session_layout;
 mod spatial_guides;
 mod spatial_app;
+mod spatial_drag;
 mod surface_scene;
 mod theme;
 
@@ -1489,7 +1490,16 @@ fn interact(
             continue;
         };
         match action {
-            PointerAction::Cancel => interaction.cancel(),
+            PointerAction::Cancel => {
+                if let Some(hit) = interaction.press.held() { spatial.cancel_pointer(hit); }
+                interaction.cancel();
+            }
+            PointerAction::Move(cursor) => {
+                if let Some(hit) = interaction.press.held().filter(|&h| spatial_drag::is_control(h)) {
+                    let over = hit_at(cursor, &model.0, &presentation, camera, &hits);
+                    spatial.move_pointer(hit, camera, cursor, spatial_drag::modifiers(&keys), over);
+                }
+            }
             PointerAction::Press(button, Some(cursor))
                 if matches!(button, MouseButton::Left | MouseButton::Right)
                     && interaction.grab.is_none()
@@ -1498,7 +1508,11 @@ fn interact(
             {
                 if let Some(hit) = hit_at(cursor, &model.0, &presentation, camera, &hits) {
                     if button == MouseButton::Left && matches!(hit.part, Part::Spatial { .. }) {
-                        interaction.press.arm(hit);
+                        if spatial_drag::is_control(hit) {
+                            if hits.iter().find(|(candidate, _)| **candidate == hit).is_some_and(|(_, solid)| {
+                                spatial.begin_pointer(hit, solid, camera, cursor, spatial_drag::modifiers(&keys))
+                            }) { interaction.press.arm(hit); }
+                        } else { interaction.press.arm(hit); }
                     } else if button == MouseButton::Left && hit.part.click_action().is_some() {
                         interaction.press.arm(hit);
                     } else if button == MouseButton::Left
@@ -1594,7 +1608,13 @@ fn interact(
                 } else if button == MouseButton::Left && interaction.press.held().is_some() {
                     let over = cursor
                         .and_then(|cursor| hit_at(cursor, &model.0, &presentation, camera, &hits));
-                    if let Some(hit) = interaction.press.release(over) {
+                    if let Some(hit) = interaction.press.held().filter(|&h| spatial_drag::is_control(h)) {
+                        // Captured releases belong to the original control even
+                        // outside its bounds or after its scene revision changes.
+                        let finished = spatial.finish_pointer(hit, camera, cursor, spatial_drag::modifiers(&keys), over);
+                        interaction.press.cancel();
+                        if finished { model.0.dispatch(hit.app, Action::Focus); model.0.clear_selection(); }
+                    } else if let Some(hit) = interaction.press.release(over) {
                         if let Part::Spatial { epoch, revision, node } = hit.part {
                             if spatial.activate(hit.app, epoch, revision, node) { model.0.dispatch(hit.app, Action::Focus); model.0.clear_selection(); }
                         } else { activate_control(&mut model.0, hit); }
