@@ -394,6 +394,55 @@ mod tests {
     }
 
     #[test]
+    fn persists_track_undo_and_redo_across_restart() {
+        let root=std::env::temp_dir().join(format!("wyndlet-track-history-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let mut browser=fresh();
+        let mut session=Session::open(&root,"test",&mut browser).unwrap();
+        session.save(&browser).unwrap();
+        browser.local_lanes.insert((0,0),1);
+        browser.push_undo(Undo::Track((0,0),None));
+        session.save(&browser).unwrap();
+        drop(session);
+
+        let mut reopened=fresh();
+        let recovered=Session::open(&root,"test",&mut reopened).unwrap();
+        assert_eq!(reopened.event_lane((0,0)),1);
+        assert_eq!(reopened.undo.len(),1);
+        reopened.undo_edit();
+        assert_eq!(reopened.event_lane((0,0)),0);
+        reopened.redo_edit();
+        assert_eq!(reopened.event_lane((0,0)),1);
+        drop(recovered);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rejects_incompatible_track_history_destinations() {
+        let mut browser=fresh();
+        let mut snapshot=Snapshot::capture(&browser,"test".into(),1);
+        // The video clip cannot be moved to the MIDI lane.
+        snapshot.undo.push(Undo::Track((0,0),Some(2)));
+        assert!(snapshot.restore(&mut browser).is_err());
+    }
+
+    #[test]
+    fn rejects_oversized_and_deep_history_before_replay() {
+        let mut oversized=fresh();
+        let mut snapshot=Snapshot::capture(&oversized,"test".into(),1);
+        snapshot.undo=vec![Undo::Item((0,0),None,None);MAX_HISTORY+1];
+        assert!(snapshot.restore(&mut oversized).is_err());
+
+        let mut deeply_nested=fresh();
+        let mut snapshot=Snapshot::capture(&deeply_nested,"test".into(),1);
+        let mut change=Undo::Item((0,0),None,None);
+        for _ in 0..=MAX_HISTORY_DEPTH {
+            change=Undo::Group(vec![change]);
+        }
+        snapshot.undo.push(change);
+        assert!(snapshot.restore(&mut deeply_nested).is_err());
+    }
+
+    #[test]
     fn accepts_legacy_v1_snapshots_without_history_fields() {
         let value=serde_json::json!({
             "schema":SCHEMA,"source":"test","sequence":1,
