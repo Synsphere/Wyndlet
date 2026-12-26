@@ -107,7 +107,9 @@ synthetic upstream-format fixtures and a second independent wire decoder. It
 checks navigation, revisions, stale-action refusal, unchanged source bytes and
 scratch-cue Undo/Redo across a real process restart. Session unit tests also
 cover grouped edits, multi-fragment overwrite recovery, semantic corruption
-fallback and interrupted temporary writes.
+fallback, the 32-entry Undo/Redo window, repeated replay after restart, and
+redo invalidation after a new edit. A child process is forcibly terminated
+after syncing a temporary snapshot but before atomic publication.
 Three new graphical CI lanes retain actual Wyndlet screenshots and recordings
 of zoom, pan, lane navigation and rotation for the native scene. The fixtures
 are synthetic, not evidence of any specific song analysis or production render.

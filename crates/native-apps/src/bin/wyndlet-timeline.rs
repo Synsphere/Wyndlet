@@ -490,7 +490,7 @@ impl Browser {
         if e.kind==PointerKind::Up {self.finish_layout(false);}
     }
     fn push_history(stack:&mut Vec<Undo>,change:Undo) {
-        if stack.len()==32 {stack.remove(0);}
+        if stack.len()==timeline_session::MAX_HISTORY {stack.remove(0);}
         stack.push(change);
     }
     fn push_undo(&mut self, change:Undo) {

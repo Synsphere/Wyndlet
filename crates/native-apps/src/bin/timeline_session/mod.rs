@@ -6,7 +6,7 @@ use std::io::Write;
 
 const SCHEMA: &str = "wyndlet.timeline-session.v1";
 const SLOTS: [&str; 2] = ["snapshot-a.json", "snapshot-b.json"];
-const MAX_HISTORY: usize = 32;
+pub(super) const MAX_HISTORY: usize = 32;
 // Bound 32 worst-case grouped overwrites: item/track pairs, trims, fragments,
 // an optional cue-lane snapshot and each enclosing Group record.
 const MAX_HISTORY_RECORDS: usize = MAX_HISTORY * (3 * MAX_GROUP_ITEMS + MAX_FRAGMENTS + 2);
@@ -321,7 +321,17 @@ impl Session {
             }
         }
         let (path,mut file)=temporary.ok_or_else(||bad("No available session temporary file"))?;
-        let result=(|| {file.write_all(&bytes)?;file.sync_all()?;drop(file);fs::rename(&path,&slot)?;
+        let result=(|| {
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            // Test-only failpoint: terminate a real child process after the
+            // temporary snapshot is durable but before it replaces the slot.
+            #[cfg(test)]
+            if std::env::var_os("WYNDLET_TEST_CRASH_AFTER_TEMP_SYNC").is_some() {
+                std::process::exit(86);
+            }
+            drop(file);
+            fs::rename(&path,&slot)?;
             #[cfg(unix)] {fs::File::open(&self.directory)?.sync_all()?;}
             Ok::<(),io::Error>(())})();
         if let Err(error)=result {let _=fs::remove_file(&path);return Err(error);}
@@ -646,6 +656,159 @@ mod tests {
         let cues=final_browser.cues.unwrap();
         assert_eq!(final_browser.timeline.lanes[cues].events.len(),1);
         assert_eq!(final_browser.undo.len(),1);
+        drop(final_session);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn retains_latest_history_window_and_replays_repeated_cycles_after_restart() {
+        let root=std::env::temp_dir().join(format!("wyndlet-history-window-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let mut browser=fresh();
+        let mut writer=Session::open(&root,"test",&mut browser).unwrap();
+        writer.save(&browser).unwrap();
+
+        for _ in 0..40 { browser.activate(9); }
+        let lane=browser.cues.unwrap();
+        assert_eq!(browser.timeline.lanes[lane].events.len(),40);
+        assert_eq!(browser.undo.len(),MAX_HISTORY);
+        assert!(browser.redo.is_empty());
+        writer.save(&browser).unwrap();
+        drop(writer);
+
+        let mut undone= fresh();
+        let mut recovery=Session::open(&root,"test",&mut undone).unwrap();
+        assert_eq!(undone.undo.len(),MAX_HISTORY);
+        for _ in 0..MAX_HISTORY { undone.undo_edit(); }
+        let lane=undone.cues.unwrap();
+        assert_eq!(undone.timeline.lanes[lane].events.len(),8);
+        assert!(undone.undo.is_empty());
+        assert_eq!(undone.redo.len(),MAX_HISTORY);
+        recovery.save(&undone).unwrap();
+        drop(recovery);
+
+        let mut replayed=fresh();
+        let mut recovery=Session::open(&root,"test",&mut replayed).unwrap();
+        assert_eq!(replayed.redo.len(),MAX_HISTORY);
+        for _ in 0..MAX_HISTORY { replayed.redo_edit(); }
+        let lane=replayed.cues.unwrap();
+        assert_eq!(replayed.timeline.lanes[lane].events.len(),40);
+        assert_eq!(replayed.undo.len(),MAX_HISTORY);
+        assert!(replayed.redo.is_empty());
+
+        // Repeatedly swapping the same latest transaction must remain stable.
+        for _ in 0..8 {
+            replayed.undo_edit();
+            replayed.redo_edit();
+        }
+        assert_eq!(replayed.timeline.lanes[lane].events.len(),40);
+        recovery.save(&replayed).unwrap();
+        drop(recovery);
+
+        let mut final_browser=fresh();
+        let final_session=Session::open(&root,"test",&mut final_browser).unwrap();
+        let lane=final_browser.cues.unwrap();
+        assert_eq!(final_browser.timeline.lanes[lane].events.len(),40);
+        assert_eq!(final_browser.undo.len(),MAX_HISTORY);
+        assert!(final_browser.redo.is_empty());
+        drop(final_session);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn new_edit_after_restart_invalidates_persisted_redo() {
+        let root=std::env::temp_dir().join(format!("wyndlet-redo-invalidation-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let mut browser=fresh();
+        let mut writer=Session::open(&root,"test",&mut browser).unwrap();
+        writer.save(&browser).unwrap();
+        for _ in 0..3 { browser.activate(9); }
+        writer.save(&browser).unwrap();
+        browser.undo_edit();
+        writer.save(&browser).unwrap();
+        drop(writer);
+
+        let mut reopened=fresh();
+        let mut recovery=Session::open(&root,"test",&mut reopened).unwrap();
+        assert_eq!(reopened.redo.len(),1);
+        let lane=reopened.cues.unwrap();
+        assert_eq!(reopened.timeline.lanes[lane].events.len(),2);
+        reopened.cursor=2.;
+        reopened.transport.seek(2.);
+        reopened.activate(9);
+        assert_eq!(reopened.timeline.lanes[lane].events.len(),3);
+        assert_eq!(reopened.timeline.lanes[lane].events[2].start,2.);
+        assert!(reopened.redo.is_empty());
+        recovery.save(&reopened).unwrap();
+        drop(recovery);
+
+        let mut final_browser=fresh();
+        let final_session=Session::open(&root,"test",&mut final_browser).unwrap();
+        let lane=final_browser.cues.unwrap();
+        assert_eq!(final_browser.timeline.lanes[lane].events.len(),3);
+        assert_eq!(final_browser.timeline.lanes[lane].events[2].start,2.);
+        assert!(final_browser.redo.is_empty());
+        final_browser.undo_edit();
+        assert_eq!(final_browser.timeline.lanes[lane].events.len(),2);
+        final_browser.redo_edit();
+        assert_eq!(final_browser.timeline.lanes[lane].events.len(),3);
+        assert_eq!(final_browser.timeline.lanes[lane].events[2].start,2.);
+        drop(final_session);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    // This test is also launched alone in a child test process by the parent
+    // crash test. In the normal test run, the environment variable is absent.
+    #[test]
+    fn crash_child_after_temp_sync() {
+        let Some(root)=std::env::var_os("WYNDLET_CRASH_SESSION_DIR") else { return; };
+        let mut browser=fresh();
+        let mut session=Session::open(&PathBuf::from(root),"test",&mut browser).unwrap();
+        browser.activate(9);
+        session.save(&browser).unwrap();
+        panic!("snapshot crash failpoint did not terminate the child");
+    }
+
+    #[test]
+    fn process_termination_after_snapshot_sync_preserves_previous_checkpoint() {
+        let root=std::env::temp_dir().join(format!("wyndlet-process-crash-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let mut browser=fresh();
+        let mut initial=Session::open(&root,"test",&mut browser).unwrap();
+        initial.save(&browser).unwrap();
+        assert_eq!(initial.sequence,1);
+        browser.activate(9);
+        initial.save(&browser).unwrap();
+        assert_eq!(initial.sequence,2);
+        drop(initial);
+
+        let status=std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("timeline_session::tests::crash_child_after_temp_sync")
+            .arg("--nocapture")
+            .env("WYNDLET_CRASH_SESSION_DIR",&root)
+            .env("WYNDLET_TEST_CRASH_AFTER_TEMP_SYNC","1")
+            .status().unwrap();
+        assert_eq!(status.code(),Some(86));
+
+        // The child died while replacing the older alternate slot. Sequence 2
+        // must recover intact, without the child's uncommitted second cue.
+        let mut recovered_browser=fresh();
+        let mut recovered=Session::open(&root,"test",&mut recovered_browser).unwrap();
+        assert_eq!(recovered.sequence,2);
+        let lane=recovered_browser.cues.unwrap();
+        assert_eq!(recovered_browser.timeline.lanes[lane].events.len(),1);
+        recovered_browser.cursor=2.;
+        recovered_browser.transport.seek(2.);
+        recovered_browser.activate(9);
+        recovered.save(&recovered_browser).unwrap();
+        assert_eq!(recovered.sequence,3);
+        drop(recovered);
+
+        let mut final_browser=fresh();
+        let final_session=Session::open(&root,"test",&mut final_browser).unwrap();
+        assert_eq!(final_session.sequence,3);
+        let lane=final_browser.cues.unwrap();
+        assert_eq!(final_browser.timeline.lanes[lane].events.len(),2);
+        assert_eq!(final_browser.timeline.lanes[lane].events[1].start,2.);
+        assert_eq!(final_browser.undo.len(),2);
         drop(final_session);
         fs::remove_dir_all(root).unwrap();
     }
