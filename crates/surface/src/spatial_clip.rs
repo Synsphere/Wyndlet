@@ -8,10 +8,10 @@ use crate::{spatial_pointer_wire::{self as pointer, Request}, spatial_ui::Scene}
 const MARKER: u32 = 0x6000_0000;
 const MASK: u32 = 0xe000_0000;
 const MAX_OWNER: u32 = 0x0fff_ffff;
-/// The badge is non-actionable. A new viewer wraps subsequent requests only
-/// after seeing this exact capability; a new attachment starts unwrapped.
-pub const CAPABILITY_LABEL: &str = "WHEEL / KEYS + CLIP1";
-const NEGOTIATE: &[u8; 4] = b"WYX1";
+/// The exact CLIP2 badge negotiates signed virtual coordinates. CLIP1 and
+/// older viewers receive the existing conservative, unsigned fallback.
+pub const CAPABILITY_LABEL: &str = "WHEEL / KEYS + CLIP2";
+const NEGOTIATE: &[u8; 4] = b"WYX2";
 pub fn advertised(scene: &Scene) -> bool {
     scene.nodes.iter().any(|n| n.id == pointer::ROOT_INPUT_NODE && !n.actionable && n.label == CAPABILITY_LABEL)
 }
@@ -36,6 +36,26 @@ pub fn read_request(mut r: impl Read) -> io::Result<Option<(Request, bool)>> {
 }
 
 pub fn is_marker(id: u32) -> bool { id & MASK == MARKER }
+
+/// Signed two's-complement coordinates in the existing fixed-width WYS2
+/// fields. Only nodes and groups under a validated clip may use overscan.
+/// Allow one extra canvas extent on either side; do not admit arbitrary
+/// offscreen allocations, huge poses or signed dimensions.
+pub fn virtual_xy(x: u16, y: u16) -> [f32; 2] {
+    [f32::from(x as i16), f32::from(y as i16)]
+}
+pub fn virtual_point_valid(x: i32, y: i32) -> bool {
+    (-1000..=2000).contains(&x) && (-560..=1120).contains(&y)
+}
+pub fn encode_virtual_rect(rect: [i32; 4]) -> Option<[u16; 4]> {
+    let [x, y, w, h] = rect;
+    if !(10..=1000).contains(&w) || !(10..=560).contains(&h)
+        || !virtual_point_valid(x, y)
+        || !virtual_point_valid(x.checked_add(w)?, y.checked_add(h)?) {
+        return None;
+    }
+    Some([x as i16 as u16, y as i16 as u16, w as u16, h as u16])
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ClipRect {
@@ -184,6 +204,40 @@ pub fn clip_triangle(triangle: [Vertex; 3], planes: &[Plane; 4], out: &mut Vec<V
     triangulate(&poly, out);
 }
 
+/// The four canvas-space viewport planes in unit-cube coordinates. The
+/// renderer applies the same equations after its uniform layout transform.
+pub fn pose_planes(rect: ClipRect, center: V3, axes: crate::spatial_graph::Rigid,
+    extent: V3) -> Option<[Plane; 4]> {
+    if rect.empty() || center.into_iter().chain(extent).any(|v| !v.is_finite())
+        || extent.iter().any(|&v| v <= 0.) { return None; }
+    let make = |normal: V3, bias: f32| {
+        let local = std::array::from_fn(|i| dot(normal, axes.axes[i]) * extent[i] * 2.);
+        Plane::new(local, dot(normal, center) + bias)
+    };
+    Some([
+        make([1.,0.,0.], 500. - f32::from(rect.min[0]))?,
+        make([-1.,0.,0.], f32::from(rect.max[0]) - 500.)?,
+        make([0.,1.,0.], f32::from(rect.max[1]) - 280.)?,
+        make([0.,-1.,0.], 280. - f32::from(rect.min[1]))?,
+    ])
+}
+
+/// Validate the visible solid, not its untrimmed bounding box. X/Y are
+/// clipped against a validated canvas rectangle; Z remains strictly bounded.
+/// A fully excluded solid is harmless: the renderer hides it and its collider.
+pub fn clipped_encloses(rect: ClipRect, center: V3, axes: crate::spatial_graph::Rigid,
+    extent: V3) -> bool {
+    if rect.empty() { return true; }
+    if rect.max[0] > 1000 || rect.max[1] > 560 { return false; }
+    let Some(planes) = pose_planes(rect, center, axes, extent) else { return false; };
+    if crate::spatial_graph::encloses(center, axes, extent) { return true; }
+    clip_cube(&planes).iter().all(|v| {
+        let p = add(center, axes.direction(std::array::from_fn(|i| v.position[i]*extent[i]*2.)));
+        (-500.001..=500.001).contains(&p[0]) && (-280.001..=280.001).contains(&p[1])
+            && (-0.001..=crate::spatial_graph::MAX_DEPTH+0.001).contains(&p[2])
+    })
+}
+
 /// Clip the unit cuboid as a closed convex polyhedron. The cap polygons are
 /// necessary both for a solid-looking cut face and consistent ray admission.
 pub fn clip_cube(planes: &[Plane; 4]) -> Vec<Vertex> {
@@ -258,10 +312,14 @@ mod tests {
         assert_eq!(read_request(&mut stream).unwrap(),Some((initial,false)));
         assert_eq!(read_request(&mut stream).unwrap(),Some((request,true)));
         assert_eq!(read_request(&mut stream).unwrap(),None);
-        assert_eq!(&bytes[boundary..boundary+4],b"WYX1");
+        assert_eq!(&bytes[boundary..boundary+4],b"WYX2");
         for n in 1..bytes.len()-boundary { assert!(read_request(&bytes[boundary..boundary+n]).is_err()); }
         assert!(write_request(Vec::new(),initial,true).is_err());
-        assert!(read_request(b"WYX1WYX1".as_slice()).is_err());
+        assert!(read_request(b"WYX2WYX2".as_slice()).is_err());
+        // A complete CLIP1 wrapper cannot negotiate signed geometry.
+        let mut old = bytes[boundary..].to_vec();
+        old[..4].copy_from_slice(b"WYX1");
+        assert!(read_request(old.as_slice()).is_err());
         let mut legacy=Vec::new();
         write_request(&mut legacy,request,false).unwrap();
         assert_eq!(pointer::read_request(legacy.as_slice()).unwrap(),Some(request));
@@ -281,9 +339,32 @@ mod tests {
         assert_eq!(read_request(&mut input).unwrap(),Some((action,false)));
         assert_eq!(read_request(&mut input).unwrap(),None);
         assert!(write_request(Vec::new(),initial,true).is_err());
-        assert!(read_request(&b"WYX1"[..]).is_err());
+        assert!(read_request(&b"WYX2"[..]).is_err());
         let mut wrapped=Vec::new(); write_request(&mut wrapped,action,true).unwrap();
         for end in 1..wrapped.len() { assert!(read_request(&wrapped[..end]).is_err()); }
+    }
+    #[test]
+    fn signed_coordinates_are_bounded_and_keep_dimensions_unsigned() {
+        let r=encode_virtual_rect([-90,-40,200,100]).unwrap();
+        assert_eq!(virtual_xy(r[0],r[1]),[-90.,-40.]);
+        assert_eq!(r[2..],[200,100]);
+        for r in [[-1001,0,20,20],[0,-561,20,20],[1990,0,20,20],
+            [0,1110,20,20],[0,0,-20,20],[0,0,1001,20],[i32::MAX,0,20,20]] {
+            assert!(encode_virtual_rect(r).is_none(),"{r:?}");
+        }
+    }
+    #[test]
+    fn visible_volume_checks_depth_after_xy_clipping() {
+        use crate::spatial_graph::Rigid;
+        let rect=ClipRect::new([0,0,1000,560]).unwrap();
+        let axes=Rigid::IDENTITY;
+        assert!(clipped_encloses(rect,[-520.,0.,50.],axes,[50.,30.,10.]));
+        assert!(!clipped_encloses(rect,[-520.,0.,5.],axes,[50.,30.,10.]));
+        assert!(!clipped_encloses(rect,[520.,0.,175.],axes,[50.,30.,10.]));
+        assert!(clipped_encloses(rect,[-800.,0.,-20.],axes,[50.,30.,10.]));
+        let planes=pose_planes(rect,[-520.,0.,50.],axes,[50.,30.,10.]).unwrap();
+        assert!(ray_cube([-0.1,0.,2.],[0.,0.,-1.],&planes).is_none());
+        assert!(ray_cube([0.4,0.,2.],[0.,0.,-1.],&planes).is_some());
     }
     #[test] fn nested_markers_intersect_and_reject_orphans() {
         let a=ClipRect::new([10,20,500,300]).unwrap(); let b=ClipRect::new([200,10,500,100]).unwrap();

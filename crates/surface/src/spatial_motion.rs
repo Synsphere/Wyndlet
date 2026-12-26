@@ -64,6 +64,9 @@ pub struct SceneMotion {
 }
 impl SceneMotion {
     pub fn between(from: &Scene, to: &Scene) -> Option<Self> {
+        // Clipped scroll snapshots carry their own fractional motion. Never
+        // interpolate virtual poses with the legacy unsigned motion sampler.
+        if from.groups.iter().chain(&to.groups).any(|g|crate::spatial_clip::is_marker(g.id)) { return None; }
         if from.revision.checked_add(1) != Some(to.revision) || from.validate().is_err() || to.validate().is_err()
             || from.groups.len() != to.groups.len() || from.nodes.len() != to.nodes.len() {
             return None;

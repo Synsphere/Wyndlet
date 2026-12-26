@@ -76,6 +76,7 @@ pub fn canvas_point(x: f32, y: f32, z: f32) -> [f32; 3] {
 
 pub(crate) fn resolve(groups: &[Group]) -> io::Result<BTreeMap<u32, Rigid>> {
     if groups.len() > MAX_GROUPS { return Err(invalid("spatial group budget exceeded")); }
+    let clips = crate::spatial_clip::ClipSet::from_groups(groups)?;
     let mut transforms = BTreeMap::from([(0, Rigid::IDENTITY)]);
     let mut depths = BTreeMap::from([(0, 0usize)]);
     for group in groups {
@@ -83,9 +84,13 @@ pub(crate) fn resolve(groups: &[Group]) -> io::Result<BTreeMap<u32, Rigid>> {
             return Err(invalid("spatial parent missing or not ordered"));
         };
         let depth = depths[&group.parent] + 1;
-        let [x, y, z] = group.pivot.map(f32::from);
+        let [x, y] = crate::spatial_clip::virtual_xy(group.pivot[0],group.pivot[1]);
+        let z = f32::from(group.pivot[2]);
+        let clipped = !crate::spatial_clip::is_marker(group.id) && clips.for_parent(group.id).is_some();
+        let xy_valid = if clipped { crate::spatial_clip::virtual_point_valid(x as i32,y as i32) }
+            else { (0. ..=1000.).contains(&x) && (0. ..=560.).contains(&y) };
         if group.id == 0 || transforms.contains_key(&group.id) || depth > MAX_GROUP_DEPTH
-            || x > 1000. || y > 560. || z > MAX_DEPTH
+            || !xy_valid || z > MAX_DEPTH
             || group.translation.iter().any(|&v| !(-128..=128).contains(&v))
             || group.angles.iter().any(|&v| !(-30..=30).contains(&v))
         {

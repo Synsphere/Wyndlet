@@ -49,32 +49,41 @@ pub struct Node {
 }
 impl Node {
     /// The node solid and its attached faces share this resolved rigid pose.
-    /// Extents are half-sizes in logical units.
+    /// Extents are half-sizes in logical units. CLIP2 uses signed X/Y fields;
+    /// legacy valid coordinates retain exactly the same interpretation.
     pub fn placed(&self, parent: Rigid) -> ([f32; 3], Rigid, [f32; 3]) {
-        let [x,y,w,h] = self.rect.map(f32::from);
+        let [x,y] = crate::spatial_clip::virtual_xy(self.rect[0],self.rect[1]);
+        let [w,h] = [f32::from(self.rect[2]),f32::from(self.rect[3])];
         let depth = f32::from(self.depth);
         let center = graph::canvas_point(x+w/2., y+h/2., f32::from(self.elevation)+depth/2.);
         (parent.point(center), parent.compose(Rigid::rotation([self.yaw,0,0])), [w/2.,h/2.,depth/2.])
     }
-    fn validate(&self) -> io::Result<usize> {
+    #[cfg(test)]
+    fn validate(&self) -> io::Result<usize> { self.validate_fields(false) }
+    fn validate_fields(&self, clipped: bool) -> io::Result<usize> {
         let [x, y, w, h] = self.rect;
-        if self.id == 0 || w < 10 || h < 10 || u32::from(x) + u32::from(w) > u32::from(WIDTH)
-            || u32::from(y) + u32::from(h) > u32::from(HEIGHT) || self.depth == 0
+        let rect_valid = if clipped {
+            crate::spatial_clip::encode_virtual_rect([i32::from(x as i16),i32::from(y as i16),i32::from(w),i32::from(h)]).is_some()
+        } else { w >= 10 && h >= 10 && u32::from(x)+u32::from(w)<=u32::from(WIDTH)
+            && u32::from(y)+u32::from(h)<=u32::from(HEIGHT) };
+        if self.id == 0 || !rect_valid || self.depth == 0
             || self.depth > 72 || u32::from(self.depth) + u32::from(self.elevation) > 100
             || !(-25..=25).contains(&self.yaw) || self.label.len() > MAX_LABEL
             || !self.label.bytes().all(|b| (32..=126).contains(&b)) {
             return Err(invalid("invalid spatial UI node"));
         }
-        // Conservative enclosure: a turned cuboid must remain in the content
-        // rectangle, including the extra depth projected on its X axis.
-        let a = f32::from(self.yaw).to_radians();
-        let half = (f32::from(w) * a.cos().abs() + f32::from(self.depth) * a.sin().abs()) * 0.5;
-        let center = f32::from(x) + f32::from(w) * 0.5;
-        let z_half = (f32::from(w) * a.sin().abs() + f32::from(self.depth) * a.cos().abs()) * 0.5;
-        let z_center = f32::from(self.elevation) + f32::from(self.depth) * 0.5;
-        if center - half < -0.001 || center + half > f32::from(WIDTH) + 0.001
-            || z_center - z_half < -0.001 || z_center + z_half > 100.001 {
-            return Err(invalid("rotated node exceeds content volume"));
+        // Preserve all legacy local bounds. A clipped node is instead checked
+        // against its final, composed and clipped volume in Scene::validate.
+        if !clipped {
+            let a = f32::from(self.yaw).to_radians();
+            let half = (f32::from(w) * a.cos().abs() + f32::from(self.depth) * a.sin().abs()) * 0.5;
+            let center = f32::from(x) + f32::from(w) * 0.5;
+            let z_half = (f32::from(w) * a.sin().abs() + f32::from(self.depth) * a.cos().abs()) * 0.5;
+            let z_center = f32::from(self.elevation) + f32::from(self.depth) * 0.5;
+            if center - half < -0.001 || center + half > f32::from(WIDTH) + 0.001
+                || z_center - z_half < -0.001 || z_center + z_half > 100.001 {
+                return Err(invalid("rotated node exceeds content volume"));
+            }
         }
         if let Some(image) = &self.preview {
             let count = Preview::bytes(image.width, image.height)?;
@@ -95,18 +104,23 @@ impl Scene {
         if self.revision == 0 || self.nodes.is_empty() || self.nodes.len() > MAX_NODES {
             return Err(invalid("invalid spatial scene revision or node count"));
         }
-        crate::spatial_clip::ClipSet::from_groups(&self.groups)?;
+        let clips = crate::spatial_clip::ClipSet::from_groups(&self.groups)?;
         let transforms = graph::resolve(&self.groups)?;
         let mut ids = self.groups.iter().map(|group| group.id).collect::<BTreeSet<_>>();
         let mut bytes = 0;
         for node in &self.nodes {
             if crate::spatial_clip::is_marker(node.parent) { return Err(invalid("viewport metadata cannot own nodes")); }
             if !ids.insert(node.id) { return Err(invalid("duplicate spatial node ID")); }
-            bytes += node.validate()?;
+            let clip = clips.for_parent(node.parent);
+            bytes += node.validate_fields(clip.is_some())?;
             let parent = transforms.get(&node.parent).ok_or_else(|| invalid("missing spatial node parent"))?;
             let (center, orientation, extent) = node.placed(*parent);
-            if !graph::encloses(center, orientation, extent) {
-                return Err(invalid("transformed node exceeds content volume"));
+            let enclosed = match clip {
+                Some(rect) => crate::spatial_clip::clipped_encloses(rect,center,orientation,extent),
+                None => graph::encloses(center,orientation,extent),
+            };
+            if !enclosed {
+                return Err(invalid("transformed node exceeds visible content volume"));
             }
             if bytes > MAX_IMAGE_BYTES { return Err(invalid("preview budget exceeded")); }
         }
@@ -294,6 +308,30 @@ mod tests {
         scene.groups[1].translation = [-128,0,-128];
         assert!(scene.validate().is_err());
         scene.nodes[0].parent = 99;
+        assert!(scene.validate().is_err());
+    }
+    #[test]
+    fn signed_virtual_nodes_require_clip_ancestry_and_roundtrip() {
+        use crate::spatial_clip::{ClipRect, encode_virtual_rect};
+        let mut n=node(); n.parent=10; n.rect=encode_virtual_rect([-100,-20,160,100]).unwrap();
+        n.yaw=0;
+        let group=Group {id:10,parent:0,pivot:[(-20i16) as u16,30,25],translation:[0;3],angles:[0;3]};
+        let mut scene=Scene {revision:1,groups:vec![group],nodes:vec![n]};
+        assert!(scene.validate().is_err());
+        scene.groups.extend(ClipRect::new([0,0,1000,560]).unwrap().markers(10).unwrap());
+        scene.validate().unwrap();
+        let mut bytes=Vec::new(); write_scene(&mut bytes,&scene).unwrap();
+        assert_eq!(read_scene(bytes.as_slice()).unwrap(),scene);
+        let (center,_,_)=scene.nodes[0].placed(scene.transforms().unwrap()[&10]);
+        assert_eq!(center,[-520.,250.,39.]);
+        // Even with a clip, a visible solid behind the canvas is invalid.
+        scene.groups[0].translation[2]=-60;
+        assert!(scene.validate().is_err());
+        scene.groups[0].translation[2]=0;
+        scene.nodes[0].rect[0]=(-1001i16) as u16;
+        assert!(scene.validate().is_err());
+        scene.nodes[0].rect[0]=(-100i16) as u16;
+        scene.groups[0].pivot[0]=(-1001i16) as u16;
         assert!(scene.validate().is_err());
     }
     #[test]

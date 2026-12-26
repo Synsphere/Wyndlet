@@ -925,28 +925,26 @@ impl Browser {
                     let id = 1100+u32::from(i);
                     let group=Group {id,parent:1000,pivot:[rect[0]+rect[2]/2,rect[1]+rect[3]/2,25],
                         translation:[0,0,if selected {24} else {0}],angles:[0,if selected {-6} else {0},0]};
-                    // Keep the entire original card and texture when the
-                    // untrimmed geometry fits the admitted WYS2 outer volume.
-                    // The renderer clips the actual cuboid, image and lettering.
-                    // A card extending beyond that wire envelope still uses the
-                    // conservative flat fallback until signed virtual poses exist.
+                    // CLIP2 admits the original signed virtual rectangle and
+                    // pivot, including cards extending outside the global
+                    // canvas. The shared validator checks the actual clipped
+                    // volume, including depth, before any geometry is emitted.
                     let mut native=None;
-                    if renderer_clip && original[0]>=0 && original[1]>=0
-                        && original[0]+original[2]<=1000 && original[1]+original[3]<=560 {
-                        let original_rect=original.map(|v|v as u16);
-                        let mut candidate=card.clone();
-                        candidate.rect=original_rect;
-                        candidate.label=label(&title,wire::MAX_LABEL);
-                        candidate.preview=original_preview.clone();
-                        let original_group=Group {pivot:[original_rect[0]+original_rect[2]/2,original_rect[1]+original_rect[3]/2,25],..group};
-                        if pose_inside(&candidate,&groups[0],&original_group,[0,0,1000,560])
-                            && pose_inside(&candidate,&Group {id:0,parent:0,pivot:[0;3],translation:[0;3],angles:[0;3]},&Group {id:0,parent:0,pivot:[0;3],translation:[0;3],angles:[0;3]},[0,0,1000,560]) {
-                            // Node::validate also bounds the ungrouped rotated
-                            // box to Z <= 100, not just the composed volume.
-                            let a=f32::from(candidate.yaw).to_radians();
-                            let half=(f32::from(original_rect[2])*a.sin().abs()+f32::from(candidate.depth)*a.cos().abs())*0.5;
-                            let z=f32::from(candidate.elevation)+f32::from(candidate.depth)*0.5;
-                            if z-half>=0. && z+half<=100. {native=Some((candidate,original_group));}
+                    if renderer_clip {
+                        if let Some(original_rect)=viewport_clip::encode_virtual_rect(original) {
+                            let mut candidate=card.clone();
+                            candidate.rect=original_rect;
+                            candidate.parent=id;
+                            candidate.label=label(&title,wire::MAX_LABEL);
+                            candidate.preview=original_preview.clone();
+                            let original_group=Group {pivot:[(original[0]+original[2]/2) as i16 as u16,
+                                (original[1]+original[3]/2) as i16 as u16,25],..group};
+                            let mut probe=Scene {revision,groups:vec![groups[0],original_group],nodes:vec![candidate]};
+                            probe.groups.extend(ClipRect::new(viewport).expect("valid gallery viewport")
+                                .markers(1000).expect("gallery group ID"));
+                            if probe.validate().is_ok() {
+                                native=probe.nodes.pop().map(|candidate|(candidate,original_group));
+                            }
                         }
                     }
                     if let Some((candidate,original_group))=native {
@@ -1384,6 +1382,30 @@ mod tests {
         let reattached=wire::read_scene(replies.as_slice()).unwrap();
         assert!(!reattached.groups.iter().any(|g|viewport_clip::is_marker(g.id)));
         assert!(!browser.view.renderer_clip);
+    }
+    #[test]
+    fn signed_virtual_filmstrip_preserves_outer_edge_card() {
+        let fixture=Fixture::new();
+        for i in 0..40 { fs::create_dir(fixture.0.join(format!("folder-{i:02}"))).unwrap(); }
+        let mut browser=Browser::new(fixture.0.clone()).unwrap();
+        browser.set_mode(Mode::Slide);
+        browser.view.tree=false; browser.view.info=false; browser.view.size=2;
+        browser.tilted=true; browser.select(0);
+        let (total,visible,_)=browser.smooth_units();
+        let max=total.saturating_sub(visible) as f64;
+        browser.view.gallery_smooth=Some(SmoothScroll3D::new(0.5,max));
+        browser.view.renderer_clip=true;
+        let scene=browser.scene(1);
+        scene.validate().unwrap();
+        let clips=viewport_clip::ClipSet::from_groups(&scene.groups).unwrap();
+        assert!(scene.nodes.iter().any(|n| (100..=111).contains(&n.id)
+            && (n.rect[0] as i16)<0 && clips.for_parent(n.parent).is_some()),
+            "partially visible left card should keep its signed original pose");
+        browser.view.renderer_clip=false;
+        let legacy=browser.scene(2);
+        legacy.validate().unwrap();
+        assert!(legacy.nodes.iter().all(|n| n.rect[0]<=1000 && n.rect[1]<=560));
+        assert!(legacy.groups.iter().all(|g| g.pivot[0]<=1000 && g.pivot[1]<=560));
     }
     #[test]
     fn native_viewport_clipping_keeps_valid_untrimmed_card_geometry() {
