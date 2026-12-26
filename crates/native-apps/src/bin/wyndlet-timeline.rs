@@ -3,8 +3,11 @@
 use serde_json::Value as J;
 use std::{collections::{BTreeMap, BTreeSet}, fs, io::{self, Read}, path::{Path, PathBuf}};
 use wyndlet_native_apps::timeline_transport::{Pcm, Transport};
-use wyndlet_surface::spatial_ui::{self as wire, Command, Node, Scene};
+use wyndlet_surface::{spatial_ui::{self as wire, Command, Node, Preview, Scene},
+    spatial_pointer::{Kind as PointerKind, PointerType, Target},
+    spatial_pointer_wire::{self as pointer, DeltaMode, NavigationKey, PointerFrame, Request, RootInput, ScrollRegion}};
 
+const SCRUB: u32 = pointer::DRAG_CONTROL_BASE + 16;
 const MAX_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_EVENTS: usize = 100_000;
 const MAX_LANES: usize = 512;
@@ -254,13 +257,103 @@ fn tune(j:&J)->io::Result<Timeline> {
 
 #[derive(Clone,Debug)]
 enum Select { Seek(f64), Event(usize,usize), Bin(usize,f64,f64,usize) }
-struct Browser { timeline: Timeline, first: f64, span: f64, cursor:f64, page:usize, selected:Option<Select>, actions:BTreeMap<u32,Select>, transport:Transport, cues:Option<usize>, undo:Vec<Vec<Event>> }
+#[derive(Clone,Debug)]
+struct Scrub { pointer:u32, before:f64, resume:bool, selection:Option<Select> }
+struct Browser { timeline: Timeline, first: f64, span: f64, cursor:f64, page:usize, selected:Option<Select>, actions:BTreeMap<u32,Select>, transport:Transport, cues:Option<usize>, undo:Vec<Vec<Event>>, scrub:Option<Scrub> }
 fn solid(id:u32,rect:[u16;4],title:&str,colour:[u8;3],actionable:bool,depth:u16,elevation:u16)->Node { Node {id,parent:0,rect,actionable,depth,elevation,yaw:0,colour,label:label(title),preview:None} }
+// The ruler uses the same bounded preview texture as other native controls.
+// Its visible playhead does not own a separate collider or block dragging.
+fn ruler_preview(fraction:Option<f64>)->Preview {
+    const WIDTH:usize=256; const HEIGHT:usize=6;
+    let marker=fraction.map(|f|(f.clamp(0.,1.)*(WIDTH-1) as f64).round() as usize);
+    let mut rgba=Vec::with_capacity(WIDTH*HEIGHT*4);
+    for y in 0..HEIGHT {for x in 0..WIDTH {
+        let rgb=if marker.is_some_and(|m|m.abs_diff(x)<=1) {GOLD}
+            else if y>=HEIGHT/2 && (x%32==0 || x==WIDTH-1) {[155,180,195]}
+            else {[27,43,59]};
+        rgba.extend_from_slice(&[rgb[0],rgb[1],rgb[2],255]);
+    }}
+    Preview {width:WIDTH as u16,height:HEIGHT as u16,rgba}
+}
 impl Browser {
-    fn new(timeline:Timeline)->Self { let span=timeline.duration; Self {timeline,first:0.,span,cursor:0.,page:0,selected:None,actions:BTreeMap::new(),transport:Transport::new(span),cues:None,undo:vec![]} }
+    fn new(timeline:Timeline)->Self { let span=timeline.duration; Self {timeline,first:0.,span,cursor:0.,page:0,selected:None,actions:BTreeMap::new(),transport:Transport::new(span),cues:None,undo:vec![],scrub:None} }
     fn clamp(&mut self) { self.span=self.span.clamp(self.timeline.duration.min(0.05),self.timeline.duration); self.first=self.first.clamp(0.,(self.timeline.duration-self.span).max(0.)); }
     fn remember(&mut self, lane:usize) { if self.undo.len()==32 {self.undo.remove(0);} self.undo.push(self.timeline.lanes[lane].events.clone()); }
     fn quantize(&self, value:f64)->f64 {let step=self.timeline.edit_step; (value/step).round().max(0.).min((self.timeline.duration/step).floor())*step}
+    fn seek_cursor(&mut self, time:f64) {
+        let at=self.quantize(time); self.transport.seek(at); self.cursor=at;
+        self.selected=Some(Select::Seek(at));
+    }
+    fn seek_visible(&mut self, time:f64) {
+        self.seek_cursor(time);
+        if self.cursor<self.first {self.first=self.cursor;}
+        if self.cursor>self.first+self.span {self.first=self.cursor-self.span;}
+        self.clamp();
+    }
+    fn zoom(&mut self,factor:f64) {
+        let center=self.cursor.clamp(self.first,self.first+self.span);
+        let fraction=(center-self.first)/self.span;
+        self.span=(self.span*factor).clamp(self.timeline.duration.min(0.05),self.timeline.duration);
+        self.first=center-fraction*self.span;self.clamp();
+    }
+    fn finish_scrub(&mut self,cancel:bool,resume:bool) {
+        if let Some(held)=self.scrub.take() {
+            if cancel {self.transport.seek(held.before);self.cursor=held.before;self.selected=held.selection;}
+            if resume && held.resume && self.cursor<self.timeline.duration {self.transport.play();}
+        }
+    }
+    fn pointer(&mut self,frame:PointerFrame) {
+        let e=frame.event;let s=e.sample;
+        if e.target!=Target(SCRUB) || s.pointer_id!=1 || s.pointer_type!=PointerType::Mouse || !s.is_primary {return;}
+        let matching=self.scrub.as_ref().is_some_and(|h|h.pointer==s.pointer_id);
+        match e.kind {
+            PointerKind::Down if self.scrub.is_none() && s.button==0 && s.buttons==1 && frame.geometry.is_some()=>{
+                let resume=self.transport.playing();self.transport.pause();
+                self.scrub=Some(Scrub {pointer:s.pointer_id,before:self.transport.pos(),resume,selection:self.selected.clone()});
+            }
+            PointerKind::Move if matching && s.buttons==1=>{},
+            PointerKind::Up if matching && s.button==0 && s.buttons==0=>{},
+            PointerKind::Cancel | PointerKind::LostCapture if matching=>{self.finish_scrub(true,true);return;}
+            _=>return,
+        }
+        if let Some(g)=frame.geometry {
+            // The ruler face fills the same horizontal extent as its solid
+            // and the timeline lanes, so visual time and hit time agree.
+            let fraction=(f64::from(g.offset[0])/f64::from(W)).clamp(0.,1.);
+            self.seek_cursor(self.first+fraction*self.span);
+        }
+        if e.kind==PointerKind::Up {self.finish_scrub(false,true);}
+    }
+    fn root_input(&mut self,event:RootInput) {
+        self.cursor=self.transport.tick();
+        match event {
+            RootInput::Wheel {region,mode,delta,modifiers,..} if modifiers&14==0=>{
+                let scale=match mode {DeltaMode::Pixel=>1./120.,DeltaMode::Line=>1.,DeltaMode::Page=>6.};
+                let x=(f64::from(delta[0])*scale).clamp(-32.,32.);
+                let y=(f64::from(delta[1])*scale).clamp(-32.,32.);
+                if modifiers&1!=0 {self.zoom(2f64.powf((if y!=0. {y}else{x})/4.));}
+                else if region==ScrollRegion::Tree && y!=0. {
+                    let step=y.abs().ceil().min(32.) as usize;
+                    let max=self.timeline.lanes.len().div_ceil(SLOTS).saturating_sub(1);
+                    self.page=if y>0. {self.page.saturating_add(step).min(max)}else{self.page.saturating_sub(step)};
+                } else {self.first+=(if x!=0. {x}else{y})*self.span/12.;}
+            }
+            RootInput::Key {key,down:true,repeat,modifiers} if modifiers&14==0=>match key {
+                NavigationKey::ArrowLeft | NavigationKey::ArrowRight=>{
+                    let direction=if key==NavigationKey::ArrowLeft {-1.}else{1.};
+                    let step=if modifiers&1!=0 {self.timeline.edit_step}else{(self.span/100.).max(self.timeline.edit_step)};
+                    self.seek_visible(self.cursor+direction*step);
+                }
+                NavigationKey::ArrowUp=>self.activate(6),NavigationKey::ArrowDown=>self.activate(7),
+                NavigationKey::PageUp=>self.activate(4),NavigationKey::PageDown=>self.activate(5),
+                NavigationKey::Home=>self.seek_visible(0.),NavigationKey::End=>self.seek_visible(self.timeline.duration),
+                NavigationKey::Space if !repeat=>self.activate(8),
+                _=>{},
+            },
+            _=>{},
+        }
+        self.clamp();
+    }
     fn activate(&mut self,id:u32) {
         self.cursor=self.transport.tick();
         match id {
@@ -283,16 +376,24 @@ impl Browser {
     fn scene(&mut self,revision:u64)->Scene {
         self.cursor=self.transport.tick();self.actions.clear(); let mut nodes=vec![];
         let last=(self.first+self.span).min(self.timeline.duration);
-        nodes.push(solid(if self.transport.playing(){wire::POLL_NODE}else{20},[10,10,980,42],&format!("{} | SOURCE READ ONLY",self.timeline.title),DARK,false,12,0));
+        nodes.push(solid(if self.transport.playing(){wire::POLL_NODE}else{20},[10,10,780,42],&format!("{} | SOURCE READ ONLY",self.timeline.title),DARK,false,12,0));
+        nodes.push(solid(pointer::ROOT_INPUT_NODE,[800,10,190,42],"TIMELINE INPUT1",DARK,false,8,0));
         for (i,title) in ["FIT","ZOOM +","ZOOM -","PAN <","PAN >","LANES <","LANES >"].iter().enumerate() {
             let enabled=match i {5=>self.page>0,6=> (self.page+1)*SLOTS<self.timeline.lanes.len(),_=>true};
             nodes.push(solid(i as u32+1,[10+i as u16*140,60,130,42],title,if enabled {CONTROL}else{DARK},enabled,22,0));
         }
-        for k in 0..6u16 {
-            let a=self.first+self.span*f64::from(k)/6.; let b=self.first+self.span*f64::from(k+1)/6.;
+        // Four discrete seek ticks retain the legacy activation path; the
+        // continuous ruler and input badge use the two freed node slots.
+        for k in 0..4u16 {
+            let a=self.first+self.span*f64::from(k)/4.; let b=self.first+self.span*f64::from(k+1)/4.;
             let id=30+u32::from(k); self.actions.insert(id,Select::Seek(a));
-            nodes.push(solid(id,[X+k*130,112,126,35],&format!("{a:.2}s"),if self.cursor>=a && self.cursor<b {GOLD}else{CONTROL},true,14,0));
+            nodes.push(solid(id,[X+k*(W/4),112,W/4-4,18],&format!("{a:.2}s"),if self.cursor>=a && self.cursor<b {GOLD}else{CONTROL},true,14,0));
         }
+        let mut ruler=solid(SCRUB,[X,132,W,24],"",CONTROL,true,14,0);
+        let fraction=(self.cursor-self.first)/self.span;
+        ruler.preview=Some(ruler_preview((0. ..=1.).contains(&fraction).then_some(fraction)));
+        self.actions.insert(SCRUB,Select::Seek(self.first+self.span/2.));
+        nodes.push(ruler);
         nodes.push(solid(21,[10,112,180,35],&format!("{:.3}s",self.cursor),GOLD,false,20,0));
         for slot in 0..SLOTS {
             let li=self.page*SLOTS+slot; let Some(lane)=self.timeline.lanes.get(li) else {break};
@@ -344,15 +445,39 @@ impl Browser {
             let enabled=match i{2|3=>cue_selected,4=>!self.undo.is_empty(),_=>true};
             nodes.push(solid(8+i as u32,[350+i as u16*128,510,122,40],title,if enabled{CONTROL}else{DARK},enabled,18,0));
         }
-        Scene {revision,groups:vec![],nodes}
+        let capture=pointer::capture_marker(self.scrub.as_ref().map(|_|Target(SCRUB))).expect("stable scrub control");
+        Scene {revision,groups:vec![capture],nodes}
     }
 }
 fn serve(browser:&mut Browser,mut input:impl Read,mut output:impl io::Write)->io::Result<()> {
-    let mut current:Option<Scene>=None;
-    while let Some(command)=wire::read_command(&mut input)? {
-        let revision=if let Some(scene)=&current { if !scene.actionable(command) && !(scene.revision==command.revision && command.node==wire::POLL_NODE && scene.nodes.iter().any(|n|n.id==wire::POLL_NODE&&!n.actionable)){return Err(bad("Stale or disabled timeline action"));} browser.activate(command.node);scene.revision.checked_add(1).ok_or_else(||bad("Revision exhausted"))? } else { if command!=Command::INITIAL{return Err(bad("Initial command required"));}1 };
-        let scene=browser.scene(revision);wire::write_scene(&mut output,&scene)?;current=Some(scene);
-    } Ok(())
+    browser.finish_scrub(true,false);
+    let result=(|| {
+        let mut current:Option<Scene>=None;
+        while let Some(request)=pointer::read_request(&mut input)? {
+            let revision=if let Some(scene)=&current {
+                match request {
+                    Request::Activation(command)=>{
+                        let poll=scene.revision==command.revision && command.node==wire::POLL_NODE && scene.nodes.iter().any(|n|n.id==wire::POLL_NODE&&!n.actionable);
+                        if browser.scrub.is_some() || (!scene.actionable(command) && !poll) {return Err(bad("Stale or disabled timeline action"));}
+                        browser.activate(command.node);
+                    }
+                    Request::Pointer(frame)=>{
+                        if !frame.admitted(scene) || frame.event.target!=Target(SCRUB) {return Err(bad("Invalid timeline pointer"));}
+                        browser.pointer(frame);
+                    }
+                    Request::Input(frame)=>{
+                        if !frame.valid() || frame.revision!=scene.revision || browser.scrub.is_some()
+                            || !matches!(frame.event,RootInput::Wheel{..}|RootInput::Key{..}) {return Err(bad("Invalid timeline root input"));}
+                        browser.root_input(frame.event);
+                    }
+                }
+                scene.revision.checked_add(1).ok_or_else(||bad("Revision exhausted"))?
+            } else {if request!=Request::Activation(Command::INITIAL){return Err(bad("Initial command required"));}1};
+            let scene=browser.scene(revision);wire::write_scene(&mut output,&scene)?;current=Some(scene);
+        } Ok(())
+    })();
+    browser.finish_scrub(true,false);
+    result
 }
 fn main()->io::Result<()> {
     let mut args=std::env::args_os().skip(1);
@@ -379,6 +504,37 @@ fn main()->io::Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn continuous_timeline_inputs_are_bounded_and_revision_checked() {
+        let mut t=Timeline::new("Test".into(),"Seconds".into(),100.).unwrap();
+        t.edit_step=0.01;
+        for i in 0..8 {t.lane(format!("Lane {i}"),vec![]).unwrap();}
+        let mut b=Browser::new(t);
+        let key=|key|RootInput::Key{key,down:true,repeat:false,modifiers:0};
+        b.root_input(key(NavigationKey::End));assert_eq!(b.cursor,100.);
+        b.root_input(key(NavigationKey::Home));assert_eq!(b.cursor,0.);
+        b.root_input(RootInput::Wheel{region:ScrollRegion::Gallery,mode:DeltaMode::Line,delta:[0.,-4.],client:[0.;2],modifiers:1});
+        assert_eq!(b.span,50.);
+        b.root_input(RootInput::Wheel{region:ScrollRegion::Gallery,mode:DeltaMode::Line,delta:[12.,0.],client:[0.;2],modifiers:0});
+        assert_eq!(b.first,50.);
+        b.root_input(RootInput::Wheel{region:ScrollRegion::Tree,mode:DeltaMode::Line,delta:[0.,32.],client:[0.;2],modifiers:0});
+        assert_eq!(b.page,3);
+        let scene=b.scene(1);scene.validate().unwrap();
+        let frame=|kind,button,buttons,offset|PointerFrame {revision:1,event:wyndlet_surface::spatial_pointer::Event {
+            kind,target:Target(SCRUB),related_target:None,sample:wyndlet_surface::spatial_pointer::Sample {pointer_id:1,pointer_type:PointerType::Mouse,is_primary:true,
+            client:[0.;2],canvas:[0.;2],button,buttons,pressure:if buttons==0 {0.}else{0.5},width:1.,height:1.,tilt_x:0,tilt_y:0,twist:0,modifiers:0,timestamp_ms:0.}},
+            geometry:Some(pointer::HitGeometry {offset:[offset,0.],position:[0.;3],normal:[0.,0.,1.]})};
+        let down=frame(PointerKind::Down,0,1,390.);assert!(down.admitted(&scene));b.pointer(down);
+        assert_eq!(b.cursor,75.);assert_eq!(pointer::capture_intent(&b.scene(2)).unwrap(),pointer::CaptureIntent::Requested(Target(SCRUB)));
+        b.pointer(frame(PointerKind::Move,-1,1,2000.));assert_eq!(b.cursor,100.);
+        b.pointer(frame(PointerKind::Cancel,-1,0,0.));assert_eq!(b.cursor,0.);assert!(b.scrub.is_none());
+        b.pointer(down);b.pointer(frame(PointerKind::Up,0,0,0.));assert_eq!(b.cursor,50.);
+        assert_eq!(pointer::capture_intent(&b.scene(3)).unwrap(),pointer::CaptureIntent::Released);
+        let mut input=Vec::new();pointer::write_request(&mut input,Request::Activation(Command::INITIAL)).unwrap();
+        pointer::write_request(&mut input,Request::Input(pointer::InputFrame{revision:9,event:key(NavigationKey::Home)})).unwrap();
+        assert!(serve(&mut b,input.as_slice(),Vec::new()).is_err());
+    }
 
     #[test]
     fn corrected_frames_are_authoritative_and_beat_one_is_not_first_anchor() {

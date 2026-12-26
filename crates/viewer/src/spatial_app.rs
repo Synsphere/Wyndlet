@@ -109,7 +109,9 @@ impl Drop for Worker {
     }
 }
 fn run_child(exe: PathBuf, source: Source, endpoint: String, stop: &AtomicBool, terminate: &AtomicBool, commands: Receiver<Request>, replies: &SyncSender<Reply>, profile: Option<Arc<Profile>>) -> Result<(), String> {
-    let root_input = source.cog == Cog::MediaSlide;
+    // Root input is now admitted by the advertised badge for every Cog.
+    // MediaSlide-only extensions retain their separate capability checks.
+    let media = source.cog == Cog::MediaSlide;
     let mut args = vec![source.cog.argument().into(), source.path.into_os_string()];
     if let Some(audio) = source.audio { args.extend(["--audio".into(), audio.into_os_string()]); }
     let (mut link, mut input, mut output) = Link::open(&exe, &args, profile, &endpoint, false)
@@ -147,10 +149,12 @@ fn run_child(exe: PathBuf, source: Source, endpoint: String, stop: &AtomicBool, 
             if !clip_enabled && scene.groups.iter().any(|g| wyndlet_surface::spatial_clip::is_marker(g.id)) {
                 return Err("unnegotiated viewport metadata".into());
             }
-            clip_enabled = root_input && wyndlet_surface::spatial_clip::advertised(&scene);
-            let mouse_enabled = root_input && wyndlet_surface::spatial_clip::mouse_advertised(&scene);
-            let edges_enabled = root_input && wyndlet_surface::spatial_clip::mouse_edges_advertised(&scene);
-            let hover_enabled=root_input && hover::advertised(&scene);
+            clip_enabled = media && wyndlet_surface::spatial_clip::advertised(&scene);
+            let mouse_enabled = media && wyndlet_surface::spatial_clip::mouse_advertised(&scene);
+            let edges_enabled = media && wyndlet_surface::spatial_clip::mouse_edges_advertised(&scene);
+            let hover_enabled=media && hover::advertised(&scene);
+            let root_input=scene.nodes.iter().any(|n|n.id==pointer::ROOT_INPUT_NODE && !n.actionable
+                && (media || n.label=="TIMELINE INPUT1"));
             let current = scene.nodes.iter().filter(|node| {
                 if node.id == pointer::ROOT_INPUT_NODE { root_input && !node.actionable }
                 else { node.actionable || (node.id == wire::POLL_NODE && !node.actionable) }
@@ -264,8 +268,9 @@ impl Instance {
         if self.worker.as_ref().is_some_and(|worker| worker.tx.try_send(Request::Activation(command)).is_ok()) { self.busy = true; true } else { false }
     }
     fn accepts_root_input(&self) -> bool {
-        self.root.cog == Cog::MediaSlide && self.scene.as_ref().is_some_and(|scene| {
-            scene.nodes.iter().any(|n| n.id == pointer::ROOT_INPUT_NODE && !n.actionable)
+        self.scene.as_ref().is_some_and(|scene| {
+            scene.nodes.iter().any(|n| n.id == pointer::ROOT_INPUT_NODE && !n.actionable
+                && (self.root.cog==Cog::MediaSlide || n.label=="TIMELINE INPUT1"))
         })
     }
     fn queue_input(&mut self, event: RootInput) {
@@ -428,13 +433,18 @@ impl SpatialApp {
         let Some(app) = self.get_mut(hit.app) else { return false; };
         if !app.accepts_root_input() || app.epoch != epoch || app.failed || app.drag.is_some()
             || app.displayed != Some((epoch, revision, false)) { return false; }
-        let region = match node {
+        let region = if app.root.cog==Cog::MediaSlide {match node {
             200..=206 | 220..=226 | 240..=242 => ScrollRegion::Tree,
             21 | 100..=111 => ScrollRegion::Gallery,
             id if id == pointer::DRAG_CONTROL_BASE + 2 => ScrollRegion::Tree,
             id if id == pointer::DRAG_CONTROL_BASE + 3 => ScrollRegion::Gallery,
             _ => return false,
-        };
+        }} else {match node {
+            40..=41 => ScrollRegion::Tree,
+            21 | 30..=35 | 1000..=100_000_019 => ScrollRegion::Gallery,
+            id if id==pointer::DRAG_CONTROL_BASE+16 => ScrollRegion::Gallery,
+            _=>return false,
+        }};
         app.queue_input(RootInput::Wheel { region, mode, delta, client, modifiers });
         true
     }
@@ -453,7 +463,7 @@ impl SpatialApp {
     }
     pub(crate) fn key_input(&mut self, id: AppId, key: NavigationKey, down: bool, repeat: bool, modifiers: u8) {
         let Some(app) = self.get_mut(id) else { return; };
-        if app.root.cog != Cog::MediaSlide || app.failed || app.drag.is_some()
+        if !app.accepts_root_input() || app.failed || app.drag.is_some()
             || !app.displayed.is_some_and(|(epoch, revision, failed)| epoch == app.epoch && revision > 0 && !failed) { return; }
         app.queue_input(RootInput::Key { key, down, repeat, modifiers });
     }
@@ -623,7 +633,7 @@ fn update_instance(app: &mut Instance, closed: bool, quiet: bool) {
 #[derive(Clone, Copy)]
 struct Visual { center: Vec3, size: Vec3, rotation: Quat, kind: VisualKind }
 #[derive(Clone, Copy)]
-enum VisualKind { Solid, Label { count: usize, preview: bool }, Image { aspect: f32 } }
+enum VisualKind { Solid, Label { count: usize, preview: bool }, Image { aspect: f32 }, TimelineRuler }
 impl Visual {
     #[cfg(test)]
     fn from_node(node: &Node, parent: Rigid, kind: VisualKind) -> Self {
@@ -650,6 +660,9 @@ impl Visual {
                 let ih = (height*0.68).min(width*0.90 / aspect);
                 (Vec3::new(0., height*0.10, depth/2. + 0.003), Vec3::new(ih*aspect, ih, 1.))
             }
+            // Ruler coordinates must align with event positions across the
+            // entire timeline, not the aspect-fitted gallery image region.
+            VisualKind::TimelineRuler => (Vec3::new(0.,0.,depth/2.+0.003),Vec3::new(width,height*0.68,1.)),
         };
         Transform::from_translation(center + self.rotation * offset).with_rotation(self.rotation).with_scale(scale)
     }
@@ -744,6 +757,9 @@ fn label_kind(node: &Node) -> VisualKind {
 }
 fn image_kind(preview: &Preview) -> VisualKind {
     VisualKind::Image { aspect: f32::from(preview.width)/f32::from(preview.height) }
+}
+fn node_image_kind(node:&Node, preview:&Preview)->VisualKind {
+    if node.id==pointer::DRAG_CONTROL_BASE+16 {VisualKind::TimelineRuler} else {image_kind(preview)}
 }
 
 // Passive host-local decoration: no Hit, no revision or scene-node budget.
@@ -896,7 +912,7 @@ impl RetainedScene {
                 }
             };
             retained.label_style = label_kind(node);
-            retained.preview_style = node.preview.as_ref().map(image_kind);
+            retained.preview_style = node.preview.as_ref().map(|preview|node_image_kind(node,preview));
             if node.label.is_empty() {
                 retained.label_source=None;
                 if let Some(entity) = retained.label.take() { commands.entity(entity).despawn(); }
@@ -917,7 +933,7 @@ impl RetainedScene {
                     if let Some(entity) = retained.preview {
                         commands.entity(entity).insert(MeshMaterial3d(material));
                     } else {
-                        retained.preview = Some(commands.spawn((Name::new("Spatial app preview face"), Mesh3d(assets.quad.clone()), MeshMaterial3d(material), visual_transform(pose,image_kind(preview),layout), SpatialVisual, ChildOf(root), NotShadowCaster, NotShadowReceiver)).id());
+                        retained.preview = Some(commands.spawn((Name::new("Spatial app preview face"), Mesh3d(assets.quad.clone()), MeshMaterial3d(material), visual_transform(pose,node_image_kind(node,preview),layout), SpatialVisual, ChildOf(root), NotShadowCaster, NotShadowReceiver)).id());
                     }
                 }
             } else if let Some(entity) = retained.preview.take() { commands.entity(entity).despawn(); }
