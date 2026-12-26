@@ -8,10 +8,35 @@ from unittest.mock import patch
 
 from PIL import Image, ImageDraw
 
-from gui_smoke import DesktopSmoke, binary_sha256, changed_pixels, check_camera_switch, check_dock_slot, check_group_translation, check_tiling, projected_shell_bounds, check_unlit_content, content_present, content_region
+from gui_smoke import layout_signature, saved_layout_matches, DesktopSmoke, binary_sha256, changed_pixels, check_camera_switch, check_dock_slot, check_group_translation, check_tiling, projected_shell_bounds, check_unlit_content, content_present, content_region
 
 
 class SmokeEvidenceTests(unittest.TestCase):
+    def test_layout_evidence_checks_persistent_state_not_pointer_state(self):
+        keys = ('terminal', 'files', 'monitor', 'notes')
+        trace = {'focused': 3, 'order': [0, 1, 2, 3], 'groups': [[0, 1], [0, 1], [], []],
+                 'cameraMode': 'Orthographic', 'cameraOrbits': [[.1, .04], [-.12, .02]],
+                 'cameraZoom': 13.5, 'selection': [0], 'grabbed': -1,
+                 'windows': [{'id': i, 'mode': 'Normal', 'pose': [0., 0., 0., 0., 1., 1.],
+                              'dockSlot': None} for i in range(4)]}
+        wire = {'profile': 'wyndlet.layout/1', 'focused': 'notes', 'back_to_front': list(keys),
+                'groups': [['terminal', 'files']],
+                'camera': {'mode': 'Orthographic', 'perspective_orbit': [.1, .04],
+                           'orthographic_orbit': [-.12, .02], 'radius': 13.5},
+                'windows': [{'id': name, 'mode': 'Normal', 'pose': [0., 0., 0., 0., 1., 1.],
+                             'dock': None} for name in keys]}
+        self.assertTrue(saved_layout_matches(wire, trace))
+        changed = dict(trace, selection=[], grabbed=1)
+        self.assertEqual(layout_signature(trace), layout_signature(changed))
+        wire['camera']['radius'] = 14.0
+        self.assertFalse(saved_layout_matches(wire, trace))
+        wire['camera']['radius'] = 13.5
+        wire['groups'] = []
+        self.assertFalse(saved_layout_matches(wire, trace))
+        wire['groups'] = [['terminal', 'files']]
+        wire['windows'][0]['pose'][0] = .4
+        self.assertFalse(saved_layout_matches(wire, trace))
+
     def test_blank_region_is_not_application_content(self):
         image = Image.new('RGB', (200, 150), (22, 33, 40))
         trace = {'points': {'0:Surface': [100, 80], '0:Title': [100, 30], '0:Close': [145, 30]}}

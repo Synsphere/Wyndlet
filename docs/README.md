@@ -15,6 +15,7 @@ Start with the active development plan. Design documents are not evidence of imp
 | [M2.6 camera modes](m2-camera.md) | Native perspective/orthographic projections, capture-safe transitions; draft pending evidence |
 | [M2.7 spatial alignment and docking](m2-spatial.md) | Modifier-driven alignment guides, bounded slots and restore; draft pending evidence |
 | [M2.8 groups and arrangements](m2-groups.md) | Bounded multi-selection, runtime groups, rigid movement and tile/cascade; draft pending evidence |
+| [M2.9 persistent layouts](m2-layouts.md) | Versioned snapshots, background saves and restart acceptance (source candidate) |
 | [Pointer responsiveness](pointer-responsiveness.md) | Ordered native input, rapid drag regression and latency measurement boundaries |
 | [Milestone 1 acceptance](acceptance.md) | Source and real-device tests, evidence requirements |
 | [Repository practices](repository-practices.md) | Potbot-derived portable engineering fixes |

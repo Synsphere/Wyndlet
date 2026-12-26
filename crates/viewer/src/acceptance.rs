@@ -134,8 +134,10 @@ pub(crate) fn trace_scene(
     let groups = AppId::ALL.into_iter().map(|id| {
         format!("[{}]", ids(model.0.group_members(id)))
     }).collect::<Vec<_>>().join(",");
+    let order = model.0.snapshot().order.map(AppId::index);
+    let orbits = view.saved_orbits();
     let line = format!(
-        "{{\"focused\":{focused},\"grabbed\":{grabbed},\"selection\":[{selection}],\"groups\":[{groups}],\"snapGuides\":[{guide_x},{guide_y}],\"pressed\":{pressed},\"hovered\":{hovered},\"depression\":{depression:.5},\"settled\":{settled},\"keyShadows\":{shadows},\"cameraMode\":\"{mode}\",\"cameraTarget\":\"{:?}\",\"cameraTransition\":{},\"cameraFlatten\":{:.5},\"cameraOrbit\":[{:.5},{:.5}],\"cameraZoom\":{:.5},\"windowFocused\":{},\"windows\":[{}],\"points\":{{{}}}}}",
+        "{{\"focused\":{focused},\"order\":{order:?},\"cameraOrbits\":{orbits:?},\"grabbed\":{grabbed},\"selection\":[{selection}],\"groups\":[{groups}],\"snapGuides\":[{guide_x},{guide_y}],\"pressed\":{pressed},\"hovered\":{hovered},\"depression\":{depression:.5},\"settled\":{settled},\"keyShadows\":{shadows},\"cameraMode\":\"{mode}\",\"cameraTarget\":\"{:?}\",\"cameraTransition\":{},\"cameraFlatten\":{:.5},\"cameraOrbit\":[{:.5},{:.5}],\"cameraZoom\":{:.5},\"windowFocused\":{},\"windows\":[{}],\"points\":{{{}}}}}",
         view.target(),
         view.transitioning(),
         view.flatten(),

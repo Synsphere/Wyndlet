@@ -3,6 +3,7 @@
 pub mod groups;
 pub mod motion;
 pub mod nine_slice;
+pub mod snapshot;
 pub mod spatial;
 
 use groups::WindowSet;

@@ -93,6 +93,50 @@ def check_tiling(trace, members):
         bounds.append((left, right, bottom, top))
 
 
+
+APP_KEYS = ('terminal', 'files', 'monitor', 'notes')
+
+
+def layout_signature(trace):
+    """Exclude transient hover, selection, capture and screen-space projections."""
+    return {
+        'focused': trace['focused'],
+        'order': trace['order'],
+        'groups': trace['groups'],
+        'cameraMode': trace['cameraMode'],
+        'cameraOrbits': trace['cameraOrbits'],
+        'cameraZoom': trace['cameraZoom'],
+        'windows': [{k: w[k] for k in ('id', 'mode', 'pose', 'dockSlot')}
+                    for w in trace['windows']],
+    }
+
+
+def saved_layout_matches(wire, trace):
+    """Compare the durable file to native-input-observed state, allowing trace rounding."""
+    def near(a, b):
+        return len(a) == len(b) and all(abs(x - y) <= .00002 for x, y in zip(a, b))
+    if wire.get('profile') != 'wyndlet.layout/1':
+        return False
+    if wire['focused'] != (APP_KEYS[trace['focused']] if trace['focused'] >= 0 else None):
+        return False
+    if wire['back_to_front'] != [APP_KEYS[i] for i in trace['order']]:
+        return False
+    groups = [sorted(APP_KEYS[i] for i in g) for g in trace['groups'] if g]
+    if {tuple(sorted(g)) for g in wire['groups']} != {tuple(g) for g in groups}:
+        return False
+    if len(wire['windows']) != 4:
+        return False
+    for saved, actual in zip(wire['windows'], trace['windows']):
+        if saved['id'] != APP_KEYS[actual['id']] or saved['mode'] != actual['mode'] or not near(saved['pose'], actual['pose']):
+            return False
+        if (saved['dock']['slot'] if saved['dock'] else None) != actual['dockSlot']:
+            return False
+    camera = wire['camera']
+    return (camera['mode'] == trace['cameraMode'] and
+            near(camera['perspective_orbit'], trace['cameraOrbits'][0]) and
+            near(camera['orthographic_orbit'], trace['cameraOrbits'][1]) and
+            abs(camera['radius'] - trace['cameraZoom']) <= .00002)
+
 def content_region(trace, app):
     """Interior sample of the application, avoiding the title and frame."""
     x, y = trace['points'][f'{app}:Surface']
@@ -141,13 +185,23 @@ def binary_sha256(path):
 
 
 class DesktopSmoke:
-    def __init__(self, binary: Path, out: Path, theme: Path | None = None, record=False):
+    def __init__(self, binary: Path, out: Path, theme: Path | None = None, record=False, layout: Path | None = None):
         self.out = out
+        self.binary = binary
+        self.theme = theme
+        self.layout = layout
+        self.closed = False
+        self.restored_results = []
+        self.restored_recording = None
         self.log = out / 'viewer.log'
         self.log_file = self.log.open('xb')
         command = [str(binary), '--acceptance-trace']
         if theme is not None:
             command += ['--theme', str(theme)]
+        if layout is not None:
+            command += ['--layout', str(layout)]
+        else:
+            command += ['--no-layout']
         self.proc = subprocess.Popen(command,
                                      stdout=self.log_file, stderr=subprocess.STDOUT,
                                      env=dict(os.environ, WGPU_BACKEND='vulkan',
@@ -208,6 +262,9 @@ class DesktopSmoke:
                 self.record_log.close()
 
     def close(self):
+        if self.closed:
+            return
+        self.closed = True
         self.finish_recording()
         if self.proc.poll() is None:
             self.proc.terminate()
@@ -709,6 +766,100 @@ class DesktopSmoke:
                   t['selection'] == [])
         self.screenshot('09-group-reset')
 
+    def layout_preview(self):
+        if self.layout is None:
+            raise RuntimeError('Layout preview requires its own private file')
+        self.initial_desktop()
+        baseline = self.screenshot('01-before-layout-changes')
+
+        def shortcut(key):
+            self.command('keydown', 'Control_L')
+            try:
+                self.key(key)
+            finally:
+                self.command('keyup', 'Control_L')
+
+        # First create a non-default floating pose with actual pointer input.
+        self.burst_drag(3, 'Title', 1, -28, 18)
+        floating = state_of(self.state(), 3)['pose']
+        shortcut('a')
+        self.wait('all windows selected', lambda t: t['selection'] == [0, 1, 2, 3])
+        shortcut('g')
+        self.wait('group linked', lambda t: t['groups'] == [[0, 1, 2, 3]] * 4)
+        self.key('Escape')
+        shortcut('Left')
+        self.wait('Notes docked left', lambda t: state_of(t, 3)['dockSlot'] == 'Left')
+        self.key('m')
+        self.wait('Notes minimised', lambda t: t['settled'] and state_of(t, 3)['mode'] == 'Minimised')
+        self.key('3')
+        self.key('Delete')
+        self.wait('Monitor closed', lambda t: t['settled'] and state_of(t, 2)['mode'] == 'Closed')
+        self.key('2')
+        self.wait('Files focused', lambda t: t['focused'] == 1)
+        self.switch_camera('Orthographic')
+        self.command('keydown', 'Right')
+        try:
+            self.wait('non-default saved orthographic orbit', lambda t: abs(t['cameraOrbits'][1][0]) > .01)
+        finally:
+            self.command('keyup', 'Right')
+        self.command('keydown', 'equal')
+        try:
+            self.wait('non-default saved zoom', lambda t: abs(t['cameraZoom'] - 12.8) > .05)
+        finally:
+            self.command('keyup', 'equal')
+        self.move((5, 5))
+        expected = self.wait('layout settled', lambda t: t['settled'] and t['cameraMode'] == 'Orthographic' and
+                             abs(t['cameraOrbits'][1][0]) > .001 and abs(t['cameraZoom'] - 12.8) > .001)
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            latest = self.state()
+            try:
+                wire = json.loads(self.layout.read_text(encoding='utf-8'))
+                if latest and latest['settled'] and saved_layout_matches(wire, latest):
+                    expected = latest
+                    break
+            except (FileNotFoundError, json.JSONDecodeError, KeyError, TypeError, ValueError):
+                pass
+            time.sleep(.1)
+        else:
+            raise RuntimeError('Settled layout not saved to disk')
+        if any(abs(a - b) > .00002 for a, b in zip(wire['windows'][3]['dock']['floating_pose'], floating)):
+            raise RuntimeError('Dock restoration pose was not saved')
+        before = self.screenshot('02-layout-before-restart', baseline, regions=[content_region(expected, 1)])
+        shutil.copyfile(self.layout, self.out / 'layout-before-restart.json')
+        # Terminate the first isolated process *after* observing an autosave;
+        # clean-shutdown flush is a separate Rust unit test. No user state used.
+        self.close()
+        restored_dir = self.out / 'restored'
+        restored_dir.mkdir()
+        restored = DesktopSmoke(self.binary, restored_dir, self.theme, self.record, self.layout)
+        try:
+            restored.find_window()
+            actual = restored.wait('layout restored on new process', lambda t: t['settled'] and t['windowFocused'] and
+                                   layout_signature(t) == layout_signature(expected))
+            if actual['selection'] or actual['grabbed'] != -1 or actual['pressed'] is not None:
+                raise RuntimeError('Transient input state survived restart')
+            restored.start_recording()
+            restored.move((5, 5))
+            after = restored.screenshot('03-layout-after-restart', regions=[content_region(actual, 1)])
+            if changed_pixels(before, after) > .04:
+                raise RuntimeError('Restart changed visible layout unexpectedly')
+            restored.key('4')
+            restored.wait('minimised Notes restored', lambda t: t['settled'] and state_of(t, 3)['dockSlot'] == 'Left' and
+                          state_of(t, 3)['mode'] == 'Normal')
+            restored.command('keydown', 'Control_L')
+            try:
+                restored.key('Home')
+            finally:
+                restored.command('keyup', 'Control_L')
+            restored.wait('saved floating pose restored', lambda t: state_of(t, 3)['dockSlot'] is None and
+                          state_of(t, 3)['pose'] == floating)
+            restored.screenshot('04-restored-floating-window')
+        finally:
+            restored.close()
+            self.restored_results = [dict(capture, capture='restored/' + capture['capture']) for capture in restored.results]
+            self.restored_recording = restored.recording
+
     def lighting_preview(self):
         initial, regions = self.initial_desktop()
         if not initial['keyShadows']:
@@ -764,13 +915,14 @@ def main():
     previews.add_argument('--camera-preview', action='store_true', help='Exercise both native camera projections on an isolated desktop')
     previews.add_argument('--spatial-preview', action='store_true', help='Exercise alignment guides and docking on an isolated desktop')
     previews.add_argument('--group-preview', action='store_true', help='Exercise native multi-selection, grouping and arrangements')
+    previews.add_argument('--layout-preview', action='store_true', help='Save and restore a private desktop across two real processes')
     args = parser.parse_args()
     if args.lighting_preview:
         if not args.theme or args.preview_baseline:
             parser.error('--lighting-preview requires --theme and forbids --preview-baseline')
-    elif args.camera_preview or args.spatial_preview or args.group_preview:
+    elif args.camera_preview or args.spatial_preview or args.group_preview or args.layout_preview:
         if args.preview_baseline:
-            parser.error('Camera/spatial/group previews forbid --preview-baseline')
+            parser.error('Camera/spatial/group/layout previews forbid --preview-baseline')
     elif bool(args.theme) != bool(args.preview_baseline):
         parser.error('--theme and --preview-baseline must be used together')
     if os.name != 'posix' or not os.environ.get('DISPLAY'):
@@ -780,7 +932,8 @@ def main():
     baseline = args.preview_baseline.resolve(strict=True) if args.preview_baseline else None
     binary = args.binary.resolve(strict=True)
     digest = binary_sha256(binary)
-    run = DesktopSmoke(binary, args.out, theme, args.record)
+    layout = args.out.resolve() / 'layout.json' if args.layout_preview else None
+    run = DesktopSmoke(binary, args.out, theme, args.record, layout)
     passed = False
     try:
         if args.lighting_preview:
@@ -791,6 +944,8 @@ def main():
             run.spatial_preview()
         elif args.group_preview:
             run.group_preview()
+        elif args.layout_preview:
+            run.layout_preview()
         elif theme is not None:
             run.theme_preview(theme, baseline)
         else:
@@ -800,13 +955,15 @@ def main():
         run.close()
         (args.out / 'result.json').write_text(json.dumps({
             'profile': 'wyndlet.x11-software-smoke/2', 'passed': passed,
-            'captures': run.results, 'themePreview': theme.name if theme else None,
+            'captures': run.results + run.restored_results, 'themePreview': theme.name if theme else None,
             'pointerBursts': run.pointer_bursts,
             'recording': run.recording,
             'lightingPreview': args.lighting_preview,
             'cameraPreview': args.camera_preview,
             'spatialPreview': args.spatial_preview,
             'groupPreview': args.group_preview,
+            'layoutPreview': args.layout_preview,
+            'restoredRecording': run.restored_recording,
             'cameraTransitionsObserved': sorted(run.camera_motion_seen),
             'ciSourceCommit': os.environ.get('GITHUB_SHA'),
             'binarySha256': digest, 'requestedBackend': 'vulkan',

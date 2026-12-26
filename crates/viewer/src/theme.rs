@@ -554,15 +554,17 @@ impl LoadedTheme {
 }
 
 pub(crate) enum Launch {
-    Run(Option<PathBuf>),
+    Run(Option<PathBuf>, crate::session_layout::LayoutChoice),
     Check(PathBuf),
     Help,
 }
 
 pub(crate) fn arguments(args: impl IntoIterator<Item = OsString>) -> Result<Launch, String> {
     let mut args = args.into_iter();
-    let mut launch = Launch::Run(None);
-    let mut selected = false;
+    use crate::session_layout::LayoutChoice;
+    let mut theme = None;
+    let mut check = false;
+    let mut layout = LayoutChoice::Default;
     let mut trace = false;
     while let Some(arg) = args.next() {
         if arg == "--acceptance-trace" {
@@ -570,30 +572,43 @@ pub(crate) fn arguments(args: impl IntoIterator<Item = OsString>) -> Result<Laun
         } else if arg == "--help" || arg == "-h" {
             return Ok(Launch::Help);
         } else if arg == "--theme" || arg == "--check-theme" {
-            if selected {
+            if theme.is_some() {
                 return Err("Select exactly one theme or theme check".into());
             }
             let path = args.next().ok_or("Theme option requires a manifest path")?;
             if path.is_empty() || path.to_string_lossy().starts_with("--") {
                 return Err("Theme option requires a manifest path".into());
             }
-            launch = if arg == "--theme" {
-                Launch::Run(Some(path.into()))
+            check = arg == "--check-theme";
+            theme = Some(PathBuf::from(path));
+        } else if arg == "--layout" || arg == "--no-layout" {
+            if layout != LayoutChoice::Default {
+                return Err("Select exactly one layout option".into());
+            }
+            layout = if arg == "--no-layout" {
+                LayoutChoice::Disabled
             } else {
-                Launch::Check(path.into())
+                let path = args.next().ok_or("--layout requires a file path")?;
+                if path.is_empty() || path.to_string_lossy().starts_with("--") {
+                    return Err("--layout requires a file path".into());
+                }
+                LayoutChoice::Explicit(PathBuf::from(path))
             };
-            selected = true;
         } else {
-            return Err(format!(
-                "Unknown Wyndlet argument: {}",
-                arg.to_string_lossy()
-            ));
+            return Err(format!("Unknown Wyndlet argument: {}", arg.to_string_lossy()));
         }
     }
-    if trace && matches!(&launch, Launch::Check(_)) {
-        return Err("--acceptance-trace requires the desktop, not --check-theme".into());
+    if check {
+        if trace || layout != LayoutChoice::Default {
+            return Err("Layout and trace options require a running desktop".into());
+        }
+        return Ok(Launch::Check(theme.expect("theme check requires path")));
     }
-    Ok(launch)
+    // Ordinary smoke tests never access a user's persistent desktop.
+    if trace && layout == LayoutChoice::Default {
+        layout = LayoutChoice::Disabled;
+    }
+    Ok(Launch::Run(theme, layout))
 }
 
 #[cfg(test)]
@@ -721,7 +736,7 @@ mod tests {
         let parse = |args: &[&str]| arguments(args.iter().map(|arg| OsString::from(*arg)));
         assert!(matches!(
             parse(&["--theme", "test.json"]).unwrap(),
-            Launch::Run(Some(_))
+            Launch::Run(Some(_), _)
         ));
         assert!(matches!(
             parse(&["--check-theme", "test.json"]).unwrap(),
@@ -730,5 +745,11 @@ mod tests {
         assert!(parse(&["--theme"]).is_err());
         assert!(parse(&["--theme", "a", "--theme", "b"]).is_err());
         assert!(parse(&["--check-theme", "a", "--acceptance-trace"]).is_err());
+        use crate::session_layout::LayoutChoice;
+        assert!(matches!(parse(&["--acceptance-trace"]).unwrap(), Launch::Run(None, LayoutChoice::Disabled)));
+        assert!(matches!(parse(&["--acceptance-trace", "--layout", "demo.json"]).unwrap(), Launch::Run(None, LayoutChoice::Explicit(_))));
+        assert!(parse(&["--layout"]).is_err());
+        assert!(parse(&["--layout", "a", "--no-layout"]).is_err());
+        assert!(parse(&["--check-theme", "a", "--layout", "b"]).is_err());
     }
 }

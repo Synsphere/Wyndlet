@@ -6,6 +6,7 @@ mod geometry;
 mod group_markers;
 mod pointer;
 mod presentation;
+mod session_layout;
 mod spatial_guides;
 mod theme;
 
@@ -166,15 +167,15 @@ fn main() {
             std::process::exit(2);
         }
     };
-    let (path, check_only) = match launch {
+    let (path, check_only, layout) = match launch {
         theme::Launch::Help => {
             println!(
-                "Wyndlet [--theme <manifest.json>] [--acceptance-trace]\nWyndlet --check-theme <manifest.json>"
+                "Wyndlet [--theme <manifest.json>] [--layout <file.json> | --no-layout] [--acceptance-trace]\nWyndlet --check-theme <manifest.json>"
             );
             return;
         }
-        theme::Launch::Run(path) => (path, false),
-        theme::Launch::Check(path) => (Some(path), true),
+        theme::Launch::Run(path, layout) => (path, false, layout),
+        theme::Launch::Check(path) => (Some(path), true, session_layout::LayoutChoice::Disabled),
     };
     let loaded = match theme::LoadedTheme::load(path.as_deref()) {
         Ok(loaded) => loaded,
@@ -188,12 +189,14 @@ fn main() {
         return;
     }
     let settings = loaded.config;
+    let (desktop, view, layout_store) = session_layout::LayoutStore::open(layout);
+    let presentation = Presentation::new(&desktop);
     App::new()
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {
                 title: format!(
-                    "Wyndlet | {} | Perspective | Drag title • Right-drag rotate • 1–4 restore • R reset • F7 camera • F8 shadows • Shift align • Ctrl+arrows dock • Ctrl+click select • Ctrl+G group • Ctrl+T tile",
-                    settings.name
+                    "Wyndlet | {} | {:?} | Drag title • Right-drag rotate • 1–4 restore • R reset • F7 camera • F8 shadows • Shift align • Ctrl+arrows dock • Ctrl+click select • Ctrl+G group • Ctrl+T tile",
+                    settings.name, view.target()
                 ),
                 resolution: WindowResolution::new(1440, 900),
                 // Reduce queued presentation latency without disabling vsync.
@@ -212,10 +215,11 @@ fn main() {
         })
         .insert_resource(settings)
         .insert_resource(loaded.chrome)
-        .init_resource::<Model>()
+        .insert_resource(Model(desktop))
         .init_resource::<Interaction>()
-        .init_resource::<View>()
-        .init_resource::<Presentation>()
+        .insert_resource(view)
+        .insert_resource(presentation)
+        .insert_resource(layout_store)
         .init_resource::<Feedback>()
         .insert_resource(acceptance::Trace::from_args())
         .add_systems(Startup, (setup, spatial_guides::setup))
@@ -237,7 +241,7 @@ fn main() {
             )
                 .chain(),
         )
-        .add_systems(Last, acceptance::trace_scene)
+        .add_systems(Last, (session_layout::observe, acceptance::trace_scene).chain())
         .run();
 }
 
@@ -337,6 +341,7 @@ fn setup(
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
     model: Res<Model>,
+    view: Res<View>,
     settings: Res<ThemeConfig>,
     mut chrome: ResMut<PreparedChrome>,
 ) {
@@ -347,7 +352,8 @@ fn setup(
         .spawn((
             Camera3d::default(),
             DesktopCamera,
-            View::default().transform(),
+            view.transform(),
+            view.changed_projection(&Projection::default()).unwrap_or_default(),
         ))
         .id();
     if let Some(environment) = settings.lighting.environment {
@@ -362,6 +368,7 @@ fn setup(
         .with_intensity(environment.intensity);
         commands.entity(camera).insert(light);
     }
+    let (shadow_near, shadow_far) = view.shadow_bounds();
     commands.spawn((
         Name::new("Desktop key light"),
         KeyLight,
@@ -375,7 +382,8 @@ fn setup(
         // One cascade avoids unnecessary shadow passes for distant scenery.
         CascadeShadowConfigBuilder {
             num_cascades: 1,
-            maximum_distance: 32.0,
+            minimum_distance: shadow_near,
+            maximum_distance: shadow_far,
             ..default()
         }
         .build(),
@@ -499,7 +507,7 @@ fn setup(
                 Name::new(id.title()),
                 WindowRoot(id),
                 pose_transform(&model.0, id),
-                Visibility::Visible,
+                if model.0.presented(id) { Visibility::Visible } else { Visibility::Hidden },
             ))
             .id();
         group_markers::spawn(&mut commands, root, id, &cube, &marker_materials);

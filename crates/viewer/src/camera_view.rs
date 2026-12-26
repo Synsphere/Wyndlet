@@ -131,6 +131,36 @@ impl View {
         self.radius
     }
 
+    /// Save the intended endpoint, not an intermediate animation frame.
+    pub(crate) fn saved_orbits(&self) -> [[f32; 2]; 2] {
+        self.orbits.map(|orbit| orbit.to_array())
+    }
+
+    pub(crate) fn restored(
+        mode: CameraMode,
+        orbits: [[f32; 2]; 2],
+        radius: f32,
+    ) -> Result<Self, &'static str> {
+        if !(10.0..=19.0).contains(&radius)
+            || orbits.iter().any(|orbit| {
+                !(-0.48..=0.48).contains(&orbit[0]) || !(-0.30..=0.30).contains(&orbit[1])
+            })
+        {
+            return Err("invalid camera orbit or zoom");
+        }
+        let orbits = orbits.map(Vec2::from_array);
+        Ok(Self {
+            current: Sample {
+                orbit: orbits[mode.index()],
+                flatten: mode.flatten(),
+            },
+            target: mode,
+            orbits,
+            radius,
+            transition: None,
+        })
+    }
+
     fn destination(&self) -> Sample {
         Sample {
             orbit: self.orbits[self.target.index()],
@@ -197,7 +227,7 @@ impl View {
         Transform::from_translation(position).looking_at(Vec3::ZERO, Vec3::Y)
     }
 
-    fn changed_projection(&self, projection: &Projection) -> Option<Projection> {
+    pub(crate) fn changed_projection(&self, projection: &Projection) -> Option<Projection> {
         let frame = self.framing();
         if frame.orthographic {
             let reference_height = framing(DEFAULT_RADIUS, 0.0).height;
@@ -234,7 +264,7 @@ impl View {
         }
     }
 
-    fn shadow_bounds(&self) -> (f32, f32) {
+    pub(crate) fn shadow_bounds(&self) -> (f32, f32) {
         // The Studio key light uses one shallow cascade. Moving the camera
         // back must move its depth interval too, or the desk loses shadows.
         // Preserve exactly the prior bounds in ordinary perspective mode.

@@ -147,6 +147,11 @@ Spatial snapping is opt-in: hold Shift while dragging a title bar to align desk-
 
 Ctrl-click selects individual windows; amber physical outlines identify the current selection and matching title badges identify linked groups. Ctrl+G links two or more selected windows. Drag a selected title to translate the set rigidly in desk XY; Ctrl+T tiles and Ctrl+Shift+T cascades the selected windows. A normal click on an unselected group member recalls its visible group. Escape clears selection without unlinking. Hidden members retain links but are not moved, and close/minimise/maximise and rotation/resize remain individual. Shift snapping remains available for single-window moves; group drags are unsnapped. See [M2.8 groups and arrangements](docs/m2-groups.md).
 
+### Persistent layouts (M2.9 source candidate)
+
+The desktop automatically remembers positions, rotations, dimensions, modes, stacking/focus, dock slots and their original floating poses, linked groups and both camera orbits/zoom. Saves run off the rendering thread after a 500 ms idle debounce. Use `--layout <file.json>` for a named layout or `--no-layout` for a temporary desktop. R resets the desktop and camera; the reset is persisted. Invalid layout files are preserved and the desktop falls back to defaults without overwriting them. See [M2.9 persistence and recovery](docs/m2-layouts.md) for locations, locking and visual acceptance.
+
+
 Direct drag, rotation and resizing consume ordered native pointer events. Press and release retain their own logical cursor coordinates even when a fast gesture arrives in a single update; ordinary motion is applied without waiting for an animation. The presentation queue requests a one-frame latency hint while retaining vsync. Leaving the host window or losing focus cancels capture. See [pointer responsiveness](docs/pointer-responsiveness.md) for the regression tests, evidence requirements and performance limitations.
 
 ## Repository layout
