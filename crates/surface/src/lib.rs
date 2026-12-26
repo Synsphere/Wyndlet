@@ -12,6 +12,7 @@ pub mod spatial_controls;
 pub mod spatial_clip;
 pub mod spatial_motion;
 pub mod spatial_pointer;
+pub mod spatial_events;
 pub mod spatial_pointer_wire;
 pub mod spatial_ui;
 
