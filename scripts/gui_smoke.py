@@ -95,7 +95,7 @@ def check_tiling(trace, members):
 
 
 
-APP_KEYS = ('terminal', 'files', 'monitor', 'notes', 'xeyes', 'minesweeper')
+APP_KEYS = ('terminal', 'files', 'monitor', 'notes', 'xeyes', 'minesweeper', 'minesweeper-help')
 
 
 def layout_signature(trace):
@@ -117,7 +117,7 @@ def saved_layout_matches(wire, trace):
     def near(a, b):
         return len(a) == len(b) and all(abs(x - y) <= .00002 for x, y in zip(a, b))
     count = len(trace['windows'])
-    profile = {4: 'wyndlet.layout/1', 6: 'wyndlet.layout/2'}.get(count)
+    profile = {4: 'wyndlet.layout/1', 6: 'wyndlet.layout/2', 7: 'wyndlet.layout/3'}.get(count)
     if profile is None or wire.get('profile') != profile:
         return False
     if wire['focused'] != (APP_KEYS[trace['focused']] if trace['focused'] >= 0 else None):
@@ -870,7 +870,7 @@ class DesktopSmoke:
     def native_apps_preview(self):
         self.find_window()
         ready = self.wait('two independent child processes with initial pixels', lambda t:
-                          t['settled'] and all(w['presented'] for w in t['windows'][4:]) and
+                          t['settled'] and all(w['presented'] for w in t['windows'][4:6]) and state_of(t, 6)['mode'] == 'Closed' and
                           all(p[0] is not None and p[1] >= 1 and not p[2] for p in t['nativeApps']))
         eyes, mines = (p[0] for p in ready['nativeApps'])
         if len({eyes, mines, self.proc.pid}) != 3:
@@ -897,6 +897,25 @@ class DesktopSmoke:
         c = self.screenshot('03-minesweeper-flag', b, compare_region=board_region, min_change=.0003)
         app_click('cell00', 1)
         d = self.screenshot('04-minesweeper-reveal', c, compare_region=board_region, min_change=.005)
+        # A child-originated announcement binds a second shell to the existing PID.
+        app_click('help', 1)
+        opened = self.wait('Minesweeper announces and paints help', lambda t:
+                           t['settled'] and state_of(t, 6)['presented'] and t['nativeAuxiliary'] is not None and
+                           t['nativeAuxiliary'][1] == mines and t['nativeAuxiliary'][2] > 0)
+        aux_id = opened['nativeAuxiliary'][0]
+        self.screenshot('04c-native-auxiliary-open', regions=[content_region(opened, 6)])
+        self.burst_drag(6, 'Title', 1, -35, 16)
+        self.screenshot('04d-native-auxiliary-moved')
+        self.click(6, 'Close')
+        self.wait('closing help retires only the surface', lambda t:
+                  t['settled'] and state_of(t, 6)['mode'] == 'Closed' and t['nativeAuxiliary'] is None and t['nativeApps'][1][0] == mines)
+        app_click('help', 1)
+        self.wait('reopening help allocates a fresh ID', lambda t:
+                  t['settled'] and state_of(t, 6)['presented'] and t['nativeAuxiliary'] is not None and
+                  t['nativeAuxiliary'][0] > aux_id and t['nativeAuxiliary'][1] == mines and t['nativeAuxiliary'][2] > 0)
+        self.screenshot('04e-native-auxiliary-reopened')
+        self.click(6, 'Close')
+        self.wait('help close acknowledged', lambda t: t['settled'] and t['nativeAuxiliary'] is None)
         # Exercise real projection-driven density negotiation without restarting
         # the child. A flagged/revealed board must survive both density tiers.
         original_size = self.state()['nativeSurfaces'][1]['width']
@@ -931,9 +950,16 @@ class DesktopSmoke:
         # A right drag on the title rotates the shell; app right click does not.
         self.burst_drag(5, 'Title', 3, 30, 9)
         self.screenshot('07-native-rotated', e)
+        app_click('help', 1)
+        self.wait('auxiliary live before parent close', lambda t:
+                  t['settled'] and state_of(t, 6)['presented'] and t['nativeAuxiliary'] is not None and t['nativeAuxiliary'][2] > 0)
+        # Focus the primary shell using its title before closing both surfaces.
+        self.click(5, 'Dock')
+        self.wait('primary focused for close', lambda t: t['settled'] and t['focused'] == 5)
         self.click(5, 'Close')
         self.wait('close stops only Minesweeper', lambda t: t['settled'] and state_of(t, 5)['mode'] == 'Closed' and
-                  t['nativeApps'][1][0] is None and t['nativeApps'][0][0] == eyes)
+                  t['nativeApps'][1][0] is None and t['nativeApps'][0][0] == eyes and
+                  state_of(t, 6)['mode'] == 'Closed' and t['nativeAuxiliary'] is None)
         # Linux CI can independently verify that the old child actually exited.
         deadline = time.monotonic() + 8
         while Path(f'/proc/{mines}').exists() and time.monotonic() < deadline:

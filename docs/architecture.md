@@ -20,13 +20,13 @@ The [motion contract](m2-motion.md) separates transient presentation from the mo
 
 The viewer supports `--acceptance-trace` for disposable graphical test fixtures. In the `Last` schedule it reports changes to the fixed demo window modes, normal poses, focus/grab and button-capture state, animation state, and physical-pixel projections of actual mesh centres. Ordinary launches emit no trace. The test harness uses these projections to click the real controls through OS input events; there is no command channel that can mutate the model or grant privileges. The Linux CI fixture uses a software Vulkan adapter and Xvfb only to exercise Wyndlet's own host window; this is not an application-hosting backend.
 
-## Native application surface boundary (M3.1)
+## Native application surface boundary (M3.1–M3.3)
 
-See [M3.1 native apps](m3-native-apps.md) for the two process-backed applications, inherited pipe protocol, supervision, lifecycle semantics and evidence gates. The viewer links only the wire protocol, not the app implementations. M3.2 extends this initial adapter with negotiated raster density and bounded rectangular damage. It is not yet an arbitrary dynamic registry or Xpra stream, and partial GPU uploads remain future work.
+See [M3.1 native apps](m3-native-apps.md) for the two process-backed applications, inherited pipe protocol, supervision, lifecycle semantics and evidence gates. The viewer links only the wire protocol, not the app implementations. M3.2 extends this initial adapter with negotiated raster density and bounded rectangular damage. M3.3 adds [connection-scoped surface identities and child-announced auxiliary surfaces](m3-multiple-surfaces.md). The first shell adapter reserves one auxiliary role for Minesweeper Help; arbitrary dynamic shell allocation, Xpra streams and partial GPU uploads remain future work.
 
 ## Future backend boundary (design only)
 
-The static app screen and the future live content surface share a renderer-facing concept: a stable window identity, original pixel dimensions, an owned texture, and local presentation state. The next milestone will generalise the fixed demo registry to dynamic window identities and introduce a backend event/command contract. No Xpra implementation exists in this milestone.
+The static app screen and the future live content surface share a renderer-facing concept: a stable window identity, original pixel dimensions, an owned texture, and local presentation state. The next increment will replace the bounded role-based shell adapter with a general dynamic shell registry and introduce backend-neutral metadata and event/command contracts. No Xpra implementation exists in this milestone.
 
 Suggested event vocabulary: `WindowOpened`, `WindowMetadataChanged`, `SurfaceFull`, `SurfaceDamage`, `WindowClosed`, `SessionDisconnected`; commands: `SetVisible`, `RequestFullFrame`, `Focus`, `Pointer`, `Button`, `Key`, `Resize`. Every identity must be scoped to workspace/session/connection epoch/window ID/generation. Frame sequence gaps invalidate the baseline and require full refresh. Validate dimensions, crop bounds and byte counts; bound all queues and allocation budgets.
 

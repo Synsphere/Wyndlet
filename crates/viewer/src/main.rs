@@ -261,6 +261,7 @@ fn main() {
                 interact,
                 camera_view::controls,
                 toggle_shadows,
+                native_apps::update,
                 presentation::animate_windows,
                 presentation::animate_controls,
                 sync_scene,
@@ -271,7 +272,6 @@ fn main() {
                 spatial_guides::sync,
                 group_markers::sync,
                 keyboard_desk::sync,
-                native_apps::update,
             )
                 .chain(),
         )
@@ -307,7 +307,7 @@ fn image_for(id: AppId) -> Image {
         AppId::Files => include_bytes!("../assets/files.png"),
         AppId::Monitor => include_bytes!("../assets/monitor.png"),
         AppId::Notes => include_bytes!("../assets/notes.png"),
-        AppId::Xeyes | AppId::Minesweeper => return native_apps::placeholder(false),
+        AppId::Xeyes | AppId::Minesweeper | AppId::MinesweeperHelp => return native_apps::placeholder(false),
     };
     embedded_png(data)
 }
@@ -470,6 +470,7 @@ fn setup(
     let accents: [[f32; 3]; APP_COUNT] = std::array::from_fn(|i| match i {
         4 => [0.18, 0.65, 0.61],
         5 => [0.68, 0.39, 0.19],
+        6 => [0.48, 0.55, 0.72],
         _ => p.accents[i],
     });
     let title_active = accents.map(|c| chrome_material(&mut materials, c, &title_image));
@@ -656,7 +657,7 @@ fn setup(
             "Extruded title text",
             id.title(),
             Vec3::ZERO,
-            if id == AppId::Minesweeper {
+            if matches!(id, AppId::Minesweeper | AppId::MinesweeperHelp) {
                 0.023
             } else {
                 0.027
@@ -795,7 +796,7 @@ fn setup(
             "Dock label",
             id.title(),
             Vec3::new(x, 0., 0.28),
-            if id == AppId::Minesweeper {
+            if matches!(id, AppId::Minesweeper | AppId::MinesweeperHelp) {
                 0.020
             } else {
                 0.023
@@ -952,11 +953,16 @@ fn sync_pieces(
 }
 
 fn sync_dock(
+    model: Res<Model>,
     feedback: Res<Feedback>,
     settings: Res<ThemeConfig>,
-    mut pieces: Query<(&DockPiece, &mut Transform)>,
+    mut pieces: Query<(&DockPiece, &mut Transform, &mut Visibility)>,
 ) {
-    for (piece, mut transform) in &mut pieces {
+    for (piece, mut transform, mut visibility) in &mut pieces {
+        let desired = if piece.app == AppId::MinesweeperHelp && model.0.window(piece.app).mode == Mode::Closed {
+            Visibility::Hidden
+        } else { Visibility::Inherited };
+        if *visibility != desired { *visibility = desired; }
         let mut target = piece.rest;
         target.translation.z += feedback
             .get(Hit {
@@ -1090,6 +1096,9 @@ fn hit_at(
     let ray = camera.0.viewport_to_world(camera.1, cursor).ok()?;
     let mut nearest: Option<(f32, Hit)> = None;
     for (hit, global) in hits {
+        if hit.part == Part::Dock && hit.app == AppId::MinesweeperHelp && model.window(hit.app).mode == Mode::Closed {
+            continue;
+        }
         if hit.part != Part::Dock && !presentation.window(hit.app).drawn() {
             continue;
         }
@@ -1445,12 +1454,15 @@ fn interact(
                         {
                             model.0.dispatch(hit.app, Action::Focus);
                             model.0.clear_selection();
-                            interaction.surface_press = Some(native_apps::SurfacePress {
-                                app: hit.app,
-                                button,
-                                cursor,
-                                pixel,
-                            });
+                            if let Some(key) = apps.key(hit.app) {
+                                interaction.surface_press = Some(native_apps::SurfacePress {
+                                    app: hit.app,
+                                    key,
+                                    button,
+                                    cursor,
+                                    pixel,
+                                });
+                            }
                         }
                     } else {
                         let lock_aspect =

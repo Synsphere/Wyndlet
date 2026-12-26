@@ -70,6 +70,9 @@ pub(crate) fn trace_scene(
             Part::Resize,
             Part::Dock,
         ] {
+            if part == Part::Dock && id == AppId::MinesweeperHelp && state.mode == wyndlet_core::Mode::Closed {
+                continue;
+            }
             if part != Part::Dock && !visual.interactive() {
                 continue;
             }
@@ -96,18 +99,38 @@ pub(crate) fn trace_scene(
     }
     // Named points inside the real content mesh support native input tests.
     for (piece, global) in &content {
-        if !piece.app.is_native() || !matches!(piece.kind, crate::PieceKind::Content)
-            || !presentation.window(piece.app).interactive() { continue; }
+        if !piece.app.is_native()
+            || !matches!(piece.kind, crate::PieceKind::Content)
+            || !presentation.window(piece.app).interactive()
+        {
+            continue;
+        }
         let samples: &[(&str, f32, f32)] = match piece.app {
-            AppId::Minesweeper => &[("cell00", 138.5, 56.5), ("cell88", 338.5, 256.5), ("new", 418.0, 25.0)],
+            AppId::Minesweeper => &[
+                ("cell00", 138.5, 56.5),
+                ("cell88", 338.5, 256.5),
+                ("new", 418.0, 25.0),
+                ("help", 418.0, 249.0),
+            ],
             AppId::Xeyes => &[("left-eye", 141.0, 142.0), ("right-eye", 339.0, 142.0)],
             _ => &[],
         };
         for &(label, x, y) in samples {
-            let world = global.affine().transform_point3(Vec3::new(x / wyndlet_surface::WIDTH as f32 - 0.5, 0.5 - y / wyndlet_surface::HEIGHT as f32, 0.0));
+            let world = global.affine().transform_point3(Vec3::new(
+                x / wyndlet_surface::WIDTH as f32 - 0.5,
+                0.5 - y / wyndlet_surface::HEIGHT as f32,
+                0.0,
+            ));
             if let Ok(point) = camera.world_to_viewport(transform, world) {
                 let point = point * window.scale_factor() as f32;
-                if point.is_finite() { points.push(format!("\"{}:{label}\":[{:.0},{:.0}]", piece.app.index(), point.x, point.y)); }
+                if point.is_finite() {
+                    points.push(format!(
+                        "\"{}:{label}\":[{:.0},{:.0}]",
+                        piece.app.index(),
+                        point.x,
+                        point.y
+                    ));
+                }
             }
         }
     }
@@ -148,12 +171,17 @@ pub(crate) fn trace_scene(
     let guide_y = guide_value(interaction.guides.y);
     let orbit = view.orbit();
     let ids = |set: wyndlet_core::groups::WindowSet| {
-        set.iter().map(|id| id.index().to_string()).collect::<Vec<_>>().join(",")
+        set.iter()
+            .map(|id| id.index().to_string())
+            .collect::<Vec<_>>()
+            .join(",")
     };
     let selection = ids(model.0.selection());
-    let groups = AppId::ALL.into_iter().map(|id| {
-        format!("[{}]", ids(model.0.group_members(id)))
-    }).collect::<Vec<_>>().join(",");
+    let groups = AppId::ALL
+        .into_iter()
+        .map(|id| format!("[{}]", ids(model.0.group_members(id))))
+        .collect::<Vec<_>>()
+        .join(",");
     let order = model.0.snapshot().order.map(AppId::index);
     let orbits = view.saved_orbits();
     let desk_open = desk.open();
@@ -162,8 +190,9 @@ pub(crate) fn trace_scene(
     let desk_focus = serde_json::to_string(&desk.focused_label(&model.0)).expect("JSON string");
     let native = serde_json::to_string(&apps.report()).expect("native process trace");
     let surfaces = serde_json::to_string(&apps.surface_report()).expect("native surface trace");
+    let auxiliary = serde_json::to_string(&apps.auxiliary_report()).expect("auxiliary surface trace");
     let line = format!(
-        "{{\"nativeSurfaces\":{surfaces},\"nativeApps\":{native},\"deskOpen\":{desk_open},\"deskApp\":{desk_app},\"deskPage\":\"{desk_page}\",\"deskFocus\":{desk_focus},\"focused\":{focused},\"order\":{order:?},\"cameraOrbits\":{orbits:?},\"grabbed\":{grabbed},\"selection\":[{selection}],\"groups\":[{groups}],\"snapGuides\":[{guide_x},{guide_y}],\"pressed\":{pressed},\"hovered\":{hovered},\"depression\":{depression:.5},\"settled\":{settled},\"keyShadows\":{shadows},\"cameraMode\":\"{mode}\",\"cameraTarget\":\"{:?}\",\"cameraTransition\":{},\"cameraFlatten\":{:.5},\"cameraOrbit\":[{:.5},{:.5}],\"cameraZoom\":{:.5},\"windowFocused\":{},\"windows\":[{}],\"points\":{{{}}}}}",
+        "{{\"nativeSurfaces\":{surfaces},\"nativeAuxiliary\":{auxiliary},\"nativeApps\":{native},\"deskOpen\":{desk_open},\"deskApp\":{desk_app},\"deskPage\":\"{desk_page}\",\"deskFocus\":{desk_focus},\"focused\":{focused},\"order\":{order:?},\"cameraOrbits\":{orbits:?},\"grabbed\":{grabbed},\"selection\":[{selection}],\"groups\":[{groups}],\"snapGuides\":[{guide_x},{guide_y}],\"pressed\":{pressed},\"hovered\":{hovered},\"depression\":{depression:.5},\"settled\":{settled},\"keyShadows\":{shadows},\"cameraMode\":\"{mode}\",\"cameraTarget\":\"{:?}\",\"cameraTransition\":{},\"cameraFlatten\":{:.5},\"cameraOrbit\":[{:.5},{:.5}],\"cameraZoom\":{:.5},\"windowFocused\":{},\"windows\":[{}],\"points\":{{{}}}}}",
         view.target(),
         view.transitioning(),
         view.flatten(),

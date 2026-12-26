@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise actual independent Rust children using the WYAP/2 wire protocol.
+"""Exercise actual independent Rust children using the WYM3/WYAP/2 wire protocol.
 
 Display-free and cross-platform. Not graphical or physical-GPU evidence.
 """
@@ -14,35 +14,49 @@ from pathlib import Path
 WIDTH, HEIGHT = 480, 280
 FRAME_BYTES = WIDTH * HEIGHT * 4
 HEADER = struct.Struct('<4sBBH8I')
+ENVELOPE = struct.Struct('<4sII')
+PRIMARY = 1
 SIZES = {(480, 280), (960, 560)}
 
 
-def command(seq, kind, x=0, y=0):
-    return struct.pack('<4sBBHIii', b'WYAP', 2, kind, 0, seq, x, y)
+def command(seq, kind, x=0, y=0, surface=PRIMARY):
+    return ENVELOPE.pack(b'WYM3', surface, 0) + struct.pack('<4sBBHIii', b'WYAP', 2, kind, 0, seq, x, y)
 
 
-def configure(seq, density=1):
-    return command(seq, 6, WIDTH * density, HEIGHT * density)
+def configure(seq, density=1, surface=PRIMARY):
+    return command(seq, 6, WIDTH * density, HEIGHT * density, surface)
 
 
-def frames(blob, commands):
-    """Independently reconstruct all updates and reject malformed streams."""
+def frames(blob, commands, allow_auxiliary=True):
+    """Independent decoder: each surface owns its baseline, IDs never repeat."""
     offset = 0
-    previous = None
-    size = None
+    live = {PRIMARY: (None, None)}
+    highest = PRIMARY
     for seq, cmd in enumerate(commands, 1):
-        if len(blob) - offset < HEADER.size:
+        if len(blob) - offset < ENVELOPE.size + HEADER.size:
             raise RuntimeError('Truncated native reply header')
+        envelope, surface, opened = ENVELOPE.unpack_from(blob, offset)
+        cmd_magic, target, reserved = ENVELOPE.unpack_from(cmd)
+        if envelope != b'WYM3' or cmd_magic != b'WYM3' or reserved != 0 or surface != target or target not in live:
+            raise RuntimeError('Invalid or retired surface identity')
+        offset += ENVELOPE.size
         magic, version, kind, reserved, reply_seq, w, h, x, y, rw, rh, length = HEADER.unpack_from(blob, offset)
         if (magic, version, reserved, reply_seq) != (b'WYAP', 2, 0, seq) or (w, h) not in SIZES:
             raise RuntimeError('Invalid reply header or dimensions')
-        config = cmd[5] == 6
-        if config:
-            expected_size = struct.unpack_from('<ii', cmd, 12)
+        previous, size = live[surface]
+        op = cmd[ENVELOPE.size + 5]
+        closing = op == 7
+        if closing:
+            if surface == PRIMARY or opened or kind != 130 or (w, h) != (size or (WIDTH, HEIGHT)):
+                raise RuntimeError('Invalid close acknowledgement')
+        elif op == 6:
+            expected_size = struct.unpack_from('<ii', cmd, ENVELOPE.size + 12)
             if kind != 128 or (w, h) != expected_size:
                 raise RuntimeError('Missing full Configure baseline')
         elif size != (w, h) or previous is None:
             raise RuntimeError('Unexpected resolution or missing baseline')
+        if opened and (not allow_auxiliary or surface != PRIMARY or len(live) != 1 or opened <= highest or op not in (4, 5)):
+            raise RuntimeError('Invalid auxiliary announcement')
         if kind == 130:
             if (x, y, rw, rh, length) != (0, 0, 0, 0, 0):
                 raise RuntimeError('Invalid unchanged reply')
@@ -58,15 +72,24 @@ def frames(blob, commands):
             raise RuntimeError('Truncated native payload')
         payload = blob[offset:offset + length]
         offset += length
-        if kind == 128:
-            previous = bytearray(payload)
-            size = w, h
-        elif kind == 129:
-            for row in range(rh):
-                dest = ((y + row) * w + x) * 4
-                source = row * rw * 4
-                previous[dest:dest + rw * 4] = payload[source:source + rw * 4]
-        yield bytes(previous), {'seq': seq, 'size': [w, h], 'kind': kind, 'payloadBytes': length}
+        if closing:
+            del live[surface]
+        else:
+            if kind == 128:
+                previous = bytearray(payload)
+                size = w, h
+            elif kind == 129:
+                for row in range(rh):
+                    dest = ((y + row) * w + x) * 4
+                    source = row * rw * 4
+                    previous[dest:dest + rw * 4] = payload[source:source + rw * 4]
+            live[surface] = previous, size
+        if opened:
+            live[opened] = None, None
+            highest = opened
+        yield bytes(previous) if previous is not None and not closing else b'', {
+            'seq': seq, 'surface': surface, 'opened': opened or None,
+            'closed': closing, 'size': [w, h], 'kind': kind, 'payloadBytes': length}
     if offset != len(blob):
         raise RuntimeError('Unexpected extra native reply data')
 
@@ -93,13 +116,18 @@ def smoke(directory):
                         command(4, 2, 1000, 140), command(5, 3), configure(6, 2),
                         command(7, 2, 1000, 140), command(8, 3), command(9, 1)]
         mine_commands = [configure(1), command(2, 5, 338, 256), command(3, 1), configure(4, 2),
-                         command(5, 4, 138, 56), configure(6), command(7, 4, 418, 25)]
+                         command(5, 4, 138, 56), configure(6), command(7, 4, 418, 25),
+                         command(8, 4, 418, 249), configure(9, 2, surface=2),
+                         command(10, 5, 338, 256), command(11, 1, surface=2),
+                         command(12, 7, surface=2), command(13, 1),
+                         command(14, 4, 418, 249), configure(15, surface=3),
+                         command(16, 7, surface=3)]
         results, metrics = [], []
         for proc, inputs in ((eyes, eye_commands), (mines, mine_commands)):
             data, error = proc.communicate(b''.join(inputs), timeout=20)
             if proc.returncode != 0:
                 raise RuntimeError(f'Native app exited {proc.returncode}: {error.decode(errors="replace")}')
-            decoded = list(frames(data, inputs))
+            decoded = list(frames(data, inputs, allow_auxiliary=proc is mines))
             results.append([f for f, _ in decoded])
             metrics.append([m for _, m in decoded])
         e, m = results
@@ -119,9 +147,17 @@ def smoke(directory):
             raise RuntimeError('Logical first reveal did not survive density negotiation')
         if m[0] != m[6]:
             raise RuntimeError('New game did not reset to initial board')
+        if mm[7]['opened'] != 2 or mm[8]['surface'] != 2 or mm[8]['size'] != [960, 560] or m[8] == m[3]:
+            raise RuntimeError('Minesweeper did not create a distinct auxiliary surface')
+        if m[6] != m[7] or m[8] != m[10] or mm[10]['kind'] != 130:
+            raise RuntimeError('Auxiliary baseline contaminated the board or vice versa')
+        if not mm[11]['closed'] or m[9] != m[12] or pixel(m[12], 338, 251) != (255, 125, 113, 255):
+            raise RuntimeError('Closing help changed the primary board')
+        if mm[13]['opened'] != 3 or mm[14]['surface'] != 3 or not mm[15]['closed']:
+            raise RuntimeError('Auxiliary ID was not retired and replaced')
         return {'viewerIndependent': True, 'childPids': [eyes.pid, mines.pid],
                 'frameHashes': [[hashlib.sha256(f).hexdigest() for f in fs] for fs in results],
-                'wireUpdates': metrics, 'protocolVersion': 2,
+                'wireUpdates': metrics, 'protocolVersion': 3,
                 'cleanEofExit': True, 'renderedDesktopQualified': False}
     finally:
         for proc in (eyes, mines):

@@ -2,11 +2,11 @@
 import struct
 import unittest
 
-from native_apps_smoke import HEADER, WIDTH, HEIGHT, command, configure, frames, pixel
+from native_apps_smoke import ENVELOPE, HEADER, WIDTH, HEIGHT, command, configure, frames, pixel
 
 
-def packet(seq, kind, w, h, rect, data):
-    return HEADER.pack(b'WYAP', 2, kind, 0, seq, w, h, *rect, len(data)) + data
+def packet(seq, kind, w, h, rect, data, surface=1, opened=0):
+    return ENVELOPE.pack(b'WYM3', surface, opened) + HEADER.pack(b'WYAP', 2, kind, 0, seq, w, h, *rect, len(data)) + data
 
 
 class NativeSurfaceTests(unittest.TestCase):
@@ -37,17 +37,36 @@ class NativeSurfaceTests(unittest.TestCase):
                      packet(2, 130, WIDTH, HEIGHT, (0, 0, 1, 0), b''),
                      packet(2, 129, WIDTH, HEIGHT, (0, 0, 1, 1), bytes(4))[:-1]]
         for bad in malformed:
-            with self.subTest(bad=bad[:HEADER.size]):
+            with self.subTest(bad=bad[:ENVELOPE.size + HEADER.size]):
                 with self.assertRaises(RuntimeError):
                     list(frames(self.full + bad, [configure(1), command(2, 1)]))
         with self.assertRaises(RuntimeError):
             list(frames(self.full, [command(1, 1)]))
         with self.assertRaises(RuntimeError):
             list(frames(self.full + b'x', [configure(1)]))
-        huge = bytearray(self.full[:HEADER.size])
-        struct.pack_into('<I', huge, 36, 0xffffffff)
+        huge = bytearray(self.full[:ENVELOPE.size + HEADER.size])
+        struct.pack_into('<I', huge, ENVELOPE.size + 36, 0xffffffff)
         with self.assertRaises(RuntimeError):
             list(frames(huge, [configure(1)]))
+
+    def test_surface_lifecycle_and_cross_surface_rejection(self):
+        def ack(seq, surface=1, opened=0):
+            return packet(seq, 130, WIDTH, HEIGHT, (0, 0, 0, 0), b'', surface, opened)
+        aux = packet(3, 128, WIDTH, HEIGHT, (0, 0, WIDTH, HEIGHT), bytes([7, 8, 9, 255]) * (WIDTH * HEIGHT), 2)
+        inputs = [configure(1), command(2, 4, 1, 1), configure(3, surface=2),
+                  command(4, 1), command(5, 7, surface=2), command(6, 4, 1, 1)]
+        wire = self.full + ack(2, opened=2) + aux + ack(4) + ack(5, surface=2) + ack(6, opened=3)
+        result = list(frames(wire, inputs))
+        self.assertEqual(result[0][0], result[3][0])
+        self.assertEqual(pixel(result[2][0], 0, 0), (7, 8, 9, 255))
+        self.assertEqual(result[4][0], b'')
+        self.assertEqual(result[5][1]['opened'], 3)
+        with self.assertRaises(RuntimeError):
+            list(frames(wire, inputs, allow_auxiliary=False))
+        with self.assertRaises(RuntimeError):
+            list(frames(wire[:-ENVELOPE.size-HEADER.size] + ack(6, opened=2), inputs))
+        with self.assertRaises(RuntimeError):
+            list(frames(self.full + ack(2, surface=2), [configure(1), command(2, 1)]))
 
 
 if __name__ == '__main__':

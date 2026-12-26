@@ -1,18 +1,29 @@
 //! Process-backed surfaces. Only the fixed, reviewed sibling executables can
 //! be launched. Child IO and decoding never execute on the renderer thread.
-use crate::{DesktopCamera, Interaction, Model, PieceKind, WindowPiece, keyboard_desk::KeyboardDesk};
+use crate::{
+    DesktopCamera, Interaction, Model, PieceKind, WindowPiece, keyboard_desk::KeyboardDesk,
+};
 use crate::{camera_view::View, presentation::Presentation};
-use bevy::{asset::RenderAssetUsages, prelude::*, render::render_resource::{Extent3d, TextureDimension, TextureFormat}, window::PrimaryWindow};
+use bevy::{
+    asset::RenderAssetUsages,
+    prelude::*,
+    render::render_resource::{Extent3d, TextureDimension, TextureFormat},
+    window::PrimaryWindow,
+};
 use std::{
     collections::VecDeque,
     path::PathBuf,
     process::{Child, Command, Stdio},
-    sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}, mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError}},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError},
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
-use wyndlet_core::{AppId, Mode, surface_pixel};
-use wyndlet_surface::{Frame, HEIGHT, Input, Resolution, Update, WIDTH, read_frame, write_input};
+use wyndlet_core::{APP_COUNT, AppId, Desktop, Mode, surface_pixel};
+use wyndlet_surface::{Frame, HEIGHT, Input, Resolution, Update, WIDTH, multiplex::{PRIMARY, Reply as SurfaceReply, Request, SurfaceBook, SurfaceId, read_reply, write_request}};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 const POINTER_INTERVAL: Duration = Duration::from_millis(33);
@@ -22,14 +33,31 @@ const MAX_CLICKS: usize = 32;
 pub(crate) struct NativeTexture(pub AppId, pub Handle<Image>);
 
 pub(crate) fn placeholder(failed: bool) -> Image {
-    let colour = if failed { [99, 31, 42, 255] } else { [19, 34, 50, 255] };
-    Image::new_fill(Extent3d { width: WIDTH, height: HEIGHT, depth_or_array_layers: 1 },
-        TextureDimension::D2, &colour, TextureFormat::Rgba8UnormSrgb, RenderAssetUsages::default())
+    let colour = if failed {
+        [99, 31, 42, 255]
+    } else {
+        [19, 34, 50, 255]
+    };
+    Image::new_fill(
+        Extent3d {
+            width: WIDTH,
+            height: HEIGHT,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        &colour,
+        TextureFormat::Rgba8UnormSrgb,
+        RenderAssetUsages::default(),
+    )
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SurfaceKey { epoch: u64, id: SurfaceId }
 
 #[derive(Clone, Copy)]
 pub(crate) struct SurfacePress {
     pub app: AppId,
+    pub key: SurfaceKey,
     pub button: MouseButton,
     pub cursor: Vec2,
     pub pixel: (i32, i32),
@@ -37,16 +65,27 @@ pub(crate) struct SurfacePress {
 
 /// Intersect the actual unit content plane, not the larger bezel collider.
 /// Eyes may look outside their own plane; clicks require an in-bounds front hit.
-pub(crate) fn coords(camera: (&Camera, &GlobalTransform), transform: &GlobalTransform, cursor: Vec2, inside: bool) -> Option<(i32, i32)> {
+pub(crate) fn coords(
+    camera: (&Camera, &GlobalTransform),
+    transform: &GlobalTransform,
+    cursor: Vec2,
+    inside: bool,
+) -> Option<(i32, i32)> {
     let ray = camera.0.viewport_to_world(camera.1, cursor).ok()?;
     let inverse = transform.affine().inverse();
     let o = inverse.transform_point3(ray.origin);
     let d = inverse.transform_vector3(*ray.direction);
-    if !o.is_finite() || !d.is_finite() || d.z >= -1e-7 { return None; }
+    if !o.is_finite() || !d.is_finite() || d.z >= -1e-7 {
+        return None;
+    }
     let t = -o.z / d.z;
-    if t < 0.0 || !t.is_finite() { return None; }
+    if t < 0.0 || !t.is_finite() {
+        return None;
+    }
     let p = o + d * t;
-    if !p.is_finite() { return None; }
+    if !p.is_finite() {
+        return None;
+    }
     if inside {
         return surface_pixel(p.x, p.y, WIDTH, HEIGHT).map(|(x, y)| (x as i32, y as i32));
     }
@@ -76,12 +115,12 @@ impl Drop for ChildGuard {
 
 enum Reply {
     Started(u32),
-    Frame(Frame),
+    Frame(SurfaceReply),
     Failed(String),
 }
 
 struct Worker {
-    tx: SyncSender<Input>,
+    tx: SyncSender<Request>,
     rx: Mutex<Receiver<Reply>>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -94,89 +133,136 @@ impl Worker {
         let (replies, rx) = mpsc::sync_channel(2);
         let stop = Arc::new(AtomicBool::new(false));
         let signal = stop.clone();
-        let thread = thread::Builder::new().name(format!("wyndlet-app-{app:?}")).spawn(move || {
-            if let Err(error) = run_child(path, &signal, commands, &replies) {
-                if !signal.load(Ordering::Acquire) {
-                    // Never block the supervisor on a closing renderer.
-                    let _ = replies.try_send(Reply::Failed(error));
+        let thread = thread::Builder::new()
+            .name(format!("wyndlet-app-{app:?}"))
+            .spawn(move || {
+                if let Err(error) = run_child(path, app == AppId::Minesweeper, &signal, commands, &replies) {
+                    if !signal.load(Ordering::Acquire) {
+                        // Never block the supervisor on a closing renderer.
+                        let _ = replies.try_send(Reply::Failed(error));
+                    }
                 }
-            }
-        }).map_err(|e| e.to_string())?;
-        Ok(Self { tx, rx: Mutex::new(rx), stop, thread: Some(thread) })
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(Self {
+            tx,
+            rx: Mutex::new(rx),
+            stop,
+            thread: Some(thread),
+        })
     }
 
-    fn stopping(&self) { self.stop.store(true, Ordering::Release); }
-    fn finished(&self) -> bool { self.thread.as_ref().is_none_or(|t| t.is_finished()) }
+    fn stopping(&self) {
+        self.stop.store(true, Ordering::Release);
+    }
+    fn finished(&self) -> bool {
+        self.thread.as_ref().is_none_or(|t| t.is_finished())
+    }
 }
 
 impl Drop for Worker {
     fn drop(&mut self) {
         self.stopping();
-        if let Some(thread) = self.thread.take() { let _ = thread.join(); }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 
-fn run_child(path: PathBuf, stop: &AtomicBool, commands: Receiver<Input>, replies: &SyncSender<Reply>) -> Result<(), String> {
+fn run_child(
+    path: PathBuf,
+    allow_auxiliary: bool,
+    stop: &AtomicBool,
+    commands: Receiver<Request>,
+    replies: &SyncSender<Reply>,
+) -> Result<(), String> {
     let mut command = Command::new(&path);
-    command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x08000000); // CREATE_NO_WINDOW
     }
-    let child = command.spawn().map_err(|e| format!("{}: {e}; build the workspace first", path.display()))?;
+    let child = command
+        .spawn()
+        .map_err(|e| format!("{}: {e}; build the workspace first", path.display()))?;
     let mut child = ChildGuard(child);
     let mut stdin = child.0.stdin.take().ok_or("child input unavailable")?;
     let mut stdout = child.0.stdout.take().ok_or("child output unavailable")?;
     let pid = child.0.id();
     let (frame_tx, frame_rx) = mpsc::sync_channel(1);
-    let reader = thread::Builder::new().name(format!("wyndlet-pixels-{pid}")).spawn(move || {
-        loop {
-            let frame = read_frame(&mut stdout);
-            let done = frame.is_err();
-            if frame_tx.send(frame).is_err() || done { break; }
-        }
-    }).map_err(|e| e.to_string())?;
+    let reader = thread::Builder::new()
+        .name(format!("wyndlet-pixels-{pid}"))
+        .spawn(move || {
+            loop {
+                let frame = read_reply(&mut stdout);
+                let done = frame.is_err();
+                if frame_tx.send(frame).is_err() || done {
+                    break;
+                }
+            }
+        })
+        .map_err(|e| e.to_string())?;
     let result: Result<(), String> = (|| {
-        replies.try_send(Reply::Started(pid)).map_err(|_| "viewer disconnected")?;
+        replies
+            .try_send(Reply::Started(pid))
+            .map_err(|_| "viewer disconnected")?;
         let mut seq = 1_u32;
-        let mut input = Input::Configure(Resolution::Standard);
-        let mut resolution = None;
+        let mut request = Request { surface: PRIMARY, input: Input::Configure(Resolution::Standard) };
+        let mut book = SurfaceBook::new(allow_auxiliary);
         loop {
-            if stop.load(Ordering::Acquire) { return Ok(()); }
-            write_input(&mut stdin, seq, input).map_err(|e| e.to_string())?;
+            if stop.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            book.check_request(request).map_err(|e| e.to_string())?;
+            write_request(&mut stdin, seq, request).map_err(|e| e.to_string())?;
             let deadline = Instant::now() + TIMEOUT;
             let frame = loop {
-                if stop.load(Ordering::Acquire) { return Ok(()); }
-                if Instant::now() >= deadline { return Err("application frame timed out".into()); }
+                if stop.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                if Instant::now() >= deadline {
+                    return Err("application frame timed out".into());
+                }
                 match frame_rx.recv_timeout(Duration::from_millis(20)) {
                     Ok(frame) => break frame.map_err(|e| e.to_string())?,
-                    Err(mpsc::RecvTimeoutError::Timeout) => {},
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Err(_) => return Err("application output disconnected".into()),
                 }
             };
-            frame.validate_reply(seq, input, resolution).map_err(|e| e.to_string())?;
-            resolution = Some(frame.size);
+            book.accept(seq, request, &frame).map_err(|e| e.to_string())?;
             let mut reply = Reply::Frame(frame);
             loop {
-                if stop.load(Ordering::Acquire) { return Ok(()); }
-                if Instant::now() >= deadline { return Err("viewer did not drain frame queue".into()); }
+                if stop.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                if Instant::now() >= deadline {
+                    return Err("viewer did not drain frame queue".into());
+                }
                 match replies.try_send(reply) {
                     Ok(()) => break,
-                    Err(TrySendError::Full(pending)) => { reply = pending; thread::sleep(Duration::from_millis(10)); }
+                    Err(TrySendError::Full(pending)) => {
+                        reply = pending;
+                        thread::sleep(Duration::from_millis(10));
+                    }
                     Err(TrySendError::Disconnected(_)) => return Ok(()),
                 }
             }
             seq = seq.checked_add(1).ok_or("application sequence exhausted")?;
-            input = loop {
-                if stop.load(Ordering::Acquire) { return Ok(()); }
+            request = loop {
+                if stop.load(Ordering::Acquire) {
+                    return Ok(());
+                }
                 match commands.recv_timeout(Duration::from_millis(20)) {
                     Ok(input) => break input,
                     Err(mpsc::RecvTimeoutError::Timeout) => {
                         if let Some(status) = child.0.try_wait().map_err(|e| e.to_string())? {
                             return Err(format!("application exited: {status}"));
                         }
-                    },
+                    }
                     Err(_) => return Ok(()),
                 }
             };
@@ -190,16 +276,16 @@ fn run_child(path: PathBuf, stop: &AtomicBool, commands: Receiver<Input>, replie
     result
 }
 
-enum ImageChange { Clear(bool), Frame(Frame) }
+enum ImageChange {
+    Clear(bool),
+    Frame(Frame),
+}
 
+// One raster/click queue per surface, one supervisor and one in-flight
+// command per process. Never merge or discard a delta across surface IDs.
 #[derive(Default)]
-struct Slot {
-    worker: Option<Worker>,
-    stopped: bool,
-    failed: bool,
-    pid: Option<u32>,
+struct SurfaceState {
     seq: u32,
-    inflight: bool,
     clicks: VecDeque<Input>,
     pointer: Option<Input>,
     last_pointer: Option<Input>,
@@ -213,22 +299,73 @@ struct Slot {
     total_payload: u64,
 }
 
+impl SurfaceState {
+    fn observe(&mut self, frame: Frame) -> Option<ImageChange> {
+        self.seq = frame.seq;
+        self.resolution = frame.size;
+        self.last_payload = frame.payload_len();
+        self.total_payload = self.total_payload.saturating_add(self.last_payload as u64);
+        match &frame.update {
+            Update::Full(_) => self.full_updates = self.full_updates.saturating_add(1),
+            Update::Damage(..) => self.damage_updates = self.damage_updates.saturating_add(1),
+            Update::Unchanged => self.unchanged_updates = self.unchanged_updates.saturating_add(1),
+        }
+        (!matches!(&frame.update, Update::Unchanged)).then_some(ImageChange::Frame(frame))
+    }
+
+    fn next(&mut self, visible: bool, can_configure: bool) -> Option<Input> {
+        if !visible {
+            self.clicks.clear();
+            self.pointer = None;
+            return None;
+        }
+        self.clicks.front().copied().or_else(|| {
+            (can_configure && self.desired != self.resolution).then_some(Input::Configure(self.desired))
+        }).or_else(|| {
+            if self.last_sent.is_none_or(|t| t.elapsed() >= POINTER_INTERVAL) { self.pointer } else { None }
+        })
+    }
+
+    fn sent(&mut self, input: Input) {
+        if self.clicks.front() == Some(&input) { self.clicks.pop_front(); }
+        else if !matches!(input, Input::Configure(_) | Input::CloseSurface) {
+            self.pointer = None;
+            self.last_pointer = Some(input);
+            self.last_sent = Some(Instant::now());
+        }
+    }
+
+    fn report(&self) -> SurfaceReport {
+        SurfaceReport { width: self.resolution.width(), height: self.resolution.height(),
+            last_payload: self.last_payload, full_updates: self.full_updates,
+            damage_updates: self.damage_updates, unchanged_updates: self.unchanged_updates,
+            total_payload: self.total_payload }
+    }
+}
+
+#[derive(Default)]
+struct Slot {
+    worker: Option<Worker>,
+    stopped: bool,
+    failed: bool,
+    pid: Option<u32>,
+    epoch: u64,
+    primary: SurfaceState,
+    auxiliary: Option<(SurfaceId, SurfaceState)>,
+    inflight: Option<Request>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct SurfacePolicy { visible: bool, configure: bool }
+
 impl Slot {
     fn stop(&mut self) {
         if let Some(worker) = &self.worker { worker.stopping(); }
         self.stopped = true;
         self.pid = None;
-        self.seq = 0;
-        self.resolution = Resolution::Standard;
-        self.desired = Resolution::Standard;
-        self.last_payload = 0;
-        self.full_updates = 0;
-        self.damage_updates = 0;
-        self.unchanged_updates = 0;
-        self.total_payload = 0;
-        self.clicks.clear();
-        self.pointer = None;
-        self.last_pointer = None;
+        self.primary = SurfaceState::default();
+        self.auxiliary = None;
+        self.inflight = None;
     }
 
     fn fail(&mut self, app: AppId, error: &str) {
@@ -237,81 +374,106 @@ impl Slot {
         self.failed = true;
     }
 
-    fn poll(&mut self, app: AppId, mode: Mode, visible: bool, can_configure: bool) -> Option<ImageChange> {
-        let mut change = None;
+    fn state_mut(&mut self, surface: SurfaceId) -> Option<&mut SurfaceState> {
+        if surface == PRIMARY { Some(&mut self.primary) }
+        else { self.auxiliary.as_mut().filter(|(id, _)| *id == surface).map(|(_, state)| state) }
+    }
+
+    fn poll(&mut self, app: AppId, model: &mut Desktop, policy: &[SurfacePolicy; APP_COUNT]) -> Vec<(AppId, ImageChange)> {
+        let mut changes = Vec::new();
+        let mode = model.window(app).mode;
+        let help = AppId::MinesweeperHelp;
         if mode == Mode::Closed && (!self.stopped || self.failed) {
             self.stop();
             self.failed = false;
-            // Retain the last texture during the shell close animation.
-            // A fresh launch clears it before showing the new child frame.
         }
         if self.stopped {
             if self.worker.as_ref().is_some_and(Worker::finished) { self.worker = None; }
-            if self.worker.is_some() || mode == Mode::Closed || self.failed { return change; }
+            if self.worker.is_some() || mode == Mode::Closed || self.failed { return changes; }
             self.stopped = false;
-            change = Some(ImageChange::Clear(false));
+            changes.push((app, ImageChange::Clear(false)));
         }
         if self.worker.is_none() && mode != Mode::Closed && !self.failed {
             match Worker::spawn(app) {
-                Ok(worker) => { self.worker = Some(worker); self.inflight = true; self.last_sent = None; }
-                Err(error) => { self.fail(app, &error); return Some(ImageChange::Clear(true)); }
+                Ok(worker) => {
+                    self.epoch = self.epoch.checked_add(1).expect("application connection epoch exhausted");
+                    self.worker = Some(worker);
+                    self.inflight = Some(Request { surface: PRIMARY, input: Input::Configure(Resolution::Standard) });
+                }
+                Err(error) => {
+                    self.fail(app, &error);
+                    return vec![(app, ImageChange::Clear(true))];
+                }
             }
         }
         let mut failure = None;
-        let Some(worker) = &self.worker else { return change; };
-        // A bounded drain; normally at most the startup PID and one frame.
+        // Drain a bounded number of messages without holding a worker borrow
+        // while mutating process/surface state.
         for _ in 0..3 {
+            let Some(worker) = &self.worker else { break; };
             let reply = worker.rx.lock().expect("private frame receiver").try_recv();
             match reply {
                 Ok(Reply::Started(pid)) => self.pid = Some(pid),
-                Ok(Reply::Frame(frame)) => {
-                    self.seq = frame.seq;
-                    self.inflight = false;
-                    self.resolution = frame.size;
-                    self.last_payload = frame.payload_len();
-                    self.total_payload = self.total_payload.saturating_add(self.last_payload as u64);
-                    match &frame.update {
-                        Update::Full(_) => self.full_updates = self.full_updates.saturating_add(1),
-                        Update::Damage(..) => self.damage_updates = self.damage_updates.saturating_add(1),
-                        Update::Unchanged => self.unchanged_updates = self.unchanged_updates.saturating_add(1),
+                Ok(Reply::Frame(reply)) => {
+                    let request = self.inflight.take();
+                    if request.is_none_or(|r| r.surface != reply.surface) {
+                        failure = Some("unexpected surface reply".into()); break;
                     }
-                    // A zero-payload acknowledgement advances the sequence but
-                    // does not mark a GPU image dirty.
-                    if !matches!(&frame.update, Update::Unchanged) {
-                        change = Some(ImageChange::Frame(frame));
+                    if request.is_some_and(|r| r.input == Input::CloseSurface) {
+                        self.auxiliary = None;
+                        continue;
                     }
-                },
-                Ok(Reply::Failed(error)) => { failure = Some(error); break; },
+                    let target = if reply.surface == PRIMARY { app } else { help };
+                    let Some(state) = self.state_mut(reply.surface) else {
+                        failure = Some("unbound auxiliary reply".into()); break;
+                    };
+                    if let Some(change) = state.observe(reply.frame) { changes.push((target, change)); }
+                    if let Some(id) = reply.opened {
+                        self.auxiliary = Some((id, SurfaceState::default()));
+                        changes.push((help, ImageChange::Clear(false)));
+                        // The shell is driven by the application's announcement,
+                        // never by a compositor-side interpretation of Help pixels.
+                        model.open_auxiliary();
+                    }
+                }
+                Ok(Reply::Failed(error)) => { failure = Some(error); break; }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => { failure = Some("application worker disconnected".into()); break; }
             }
         }
         if let Some(error) = failure {
             self.fail(app, &error);
-            return Some(ImageChange::Clear(true));
+            if app == AppId::Minesweeper { model.close_auxiliary(); }
+            changes.push((app, ImageChange::Clear(true)));
+            return changes;
         }
-        if !visible { self.clicks.clear(); self.pointer = None; return change; }
-        if self.inflight { return change; }
-        let input = self.clicks.front().copied().or_else(|| {
-            (can_configure && self.desired != self.resolution).then_some(Input::Configure(self.desired))
-        }).or_else(|| {
-            if self.last_sent.is_none_or(|t| t.elapsed() >= POINTER_INTERVAL) { self.pointer } else { None }
-        });
-        if let Some(input) = input {
-            match worker.tx.try_send(input) {
+        if self.inflight.is_some() { return changes; }
+        let mut next = None;
+        if let Some((id, state)) = &mut self.auxiliary {
+            let input = if model.window(help).mode == Mode::Closed { Some(Input::CloseSurface) }
+                else if state.seq == 0 { Some(Input::Configure(Resolution::Standard)) }
+                else { state.next(policy[help.index()].visible, policy[help.index()].configure) };
+            next = input.map(|input| Request { surface: *id, input });
+        }
+        let primary_policy = policy[app.index()];
+        let request = next.or_else(|| self.primary.next(primary_policy.visible, primary_policy.configure)
+            .map(|input| Request { surface: PRIMARY, input }));
+        if let Some(request) = request {
+            let Some(worker) = &self.worker else { return changes; };
+            match worker.tx.try_send(request) {
                 Ok(()) => {
-                    self.inflight = true;
-                    if self.clicks.front() == Some(&input) { self.clicks.pop_front(); }
-                    else if !matches!(input, Input::Configure(_)) { self.pointer = None; self.last_pointer = Some(input); self.last_sent = Some(Instant::now()); }
-                },
-                Err(TrySendError::Full(_)) => {},
+                    self.inflight = Some(request);
+                    if let Some(state) = self.state_mut(request.surface) { state.sent(request.input); }
+                }
+                Err(TrySendError::Full(_)) => {}
                 Err(TrySendError::Disconnected(_)) => {
                     self.fail(app, "application command channel disconnected");
-                    return Some(ImageChange::Clear(true));
-                },
+                    if app == AppId::Minesweeper { model.close_auxiliary(); }
+                    changes.push((app, ImageChange::Clear(true)));
+                }
             }
         }
-        change
+        changes
     }
 }
 
@@ -319,30 +481,46 @@ impl Slot {
 pub(crate) struct NativeApps([Slot; 2]);
 
 impl NativeApps {
-    fn slot(&mut self, app: AppId) -> Option<&mut Slot> {
-        match app { AppId::Xeyes => Some(&mut self.0[0]), AppId::Minesweeper => Some(&mut self.0[1]), _ => None }
+    fn owner_index(app: AppId) -> Option<usize> {
+        match app { AppId::Xeyes => Some(0), AppId::Minesweeper | AppId::MinesweeperHelp => Some(1), _ => None }
+    }
+    fn surface_mut(&mut self, app: AppId) -> Option<&mut SurfaceState> {
+        let slot = &mut self.0[Self::owner_index(app)?];
+        if app == AppId::MinesweeperHelp { slot.auxiliary.as_mut().map(|(_, state)| state) }
+        else { Some(&mut slot.primary) }
+    }
+    pub fn key(&self, app: AppId) -> Option<SurfaceKey> {
+        let slot = &self.0[Self::owner_index(app)?];
+        if slot.pid.is_none() || slot.stopped || slot.failed { return None; }
+        let (id, state) = if app == AppId::MinesweeperHelp {
+            let (id, state) = slot.auxiliary.as_ref()?;
+            (*id, state)
+        } else { (PRIMARY, &slot.primary) };
+        (state.seq != 0).then_some(SurfaceKey { epoch: slot.epoch, id })
     }
     pub fn click(&mut self, press: SurfacePress) {
-        let Some(slot) = self.slot(press.app) else { return; };
-        if slot.pid.is_none() || slot.seq == 0 || slot.stopped || slot.failed || slot.clicks.len() >= MAX_CLICKS { return; }
+        // A click captured against a retired surface/connection must never
+        // be delivered to a later incarnation of the same physical shell.
+        if self.key(press.app) != Some(press.key) { return; }
+        let Some(state) = self.surface_mut(press.app) else { return; };
+        if state.seq == 0 || state.clicks.len() >= MAX_CLICKS { return; }
         let (x, y) = press.pixel;
         let input = match press.button { MouseButton::Left => Input::Left(x, y), MouseButton::Right => Input::Right(x, y), _ => return };
-        slot.clicks.push_back(input);
+        state.clicks.push_back(input);
     }
-    pub fn reset(&mut self) { for slot in &mut self.0 { slot.stop(); slot.failed = false; } }
+    pub fn reset(&mut self) {
+        for slot in &mut self.0 { slot.stop(); slot.failed = false; }
+    }
     pub fn report(&self) -> [(Option<u32>, u32, bool); 2] {
-        self.0.each_ref().map(|slot| (slot.pid, slot.seq, slot.failed))
+        self.0.each_ref().map(|slot| (slot.pid, slot.primary.seq, slot.failed))
     }
     pub fn surface_report(&self) -> [SurfaceReport; 2] {
-        self.0.each_ref().map(|slot| SurfaceReport {
-            width: slot.resolution.width(),
-            height: slot.resolution.height(),
-            last_payload: slot.last_payload,
-            full_updates: slot.full_updates,
-            damage_updates: slot.damage_updates,
-            unchanged_updates: slot.unchanged_updates,
-            total_payload: slot.total_payload,
-        })
+        self.0.each_ref().map(|slot| slot.primary.report())
+    }
+    pub fn auxiliary_report(&self) -> Option<(SurfaceId, u32, u32, SurfaceReport)> {
+        let slot = &self.0[1];
+        let (id, state) = slot.auxiliary.as_ref()?;
+        Some((*id, slot.pid?, state.seq, state.report()))
     }
 }
 
@@ -371,35 +549,66 @@ fn choose_resolution(current: Resolution, extent: Vec2) -> Resolution {
     }
 }
 
-fn projected_extent(camera: (&Camera, &GlobalTransform), transform: &GlobalTransform, dpi: f32) -> Option<Vec2> {
+fn projected_extent(
+    camera: (&Camera, &GlobalTransform),
+    transform: &GlobalTransform,
+    dpi: f32,
+) -> Option<Vec2> {
     let project = |x, y| {
-        camera.0.world_to_viewport(camera.1, transform.affine().transform_point3(Vec3::new(x, y, 0.0))).ok()
+        camera
+            .0
+            .world_to_viewport(
+                camera.1,
+                transform.affine().transform_point3(Vec3::new(x, y, 0.0)),
+            )
+            .ok()
     };
     let a = project(-0.5, 0.5)?;
     let b = project(0.5, 0.5)?;
     let c = project(-0.5, -0.5)?;
     let d = project(0.5, -0.5)?;
-    Some(Vec2::new(a.distance(b).max(c.distance(d)), a.distance(c).max(b.distance(d))) * dpi)
+    Some(
+        Vec2::new(
+            a.distance(b).max(c.distance(d)),
+            a.distance(c).max(b.distance(d)),
+        ) * dpi,
+    )
 }
 
 fn update_texture(image: &mut Image, frame: Frame) -> std::io::Result<()> {
     let size = frame.size;
     match frame.update {
         Update::Full(pixels) => {
-            if image.texture_descriptor.size.width != size.width() || image.texture_descriptor.size.height != size.height() {
+            if image.texture_descriptor.size.width != size.width()
+                || image.texture_descriptor.size.height != size.height()
+            {
                 *image = Image::new(
-                    Extent3d { width: size.width(), height: size.height(), depth_or_array_layers: 1 },
-                    TextureDimension::D2, pixels, TextureFormat::Rgba8UnormSrgb, RenderAssetUsages::default(),
+                    Extent3d {
+                        width: size.width(),
+                        height: size.height(),
+                        depth_or_array_layers: 1,
+                    },
+                    TextureDimension::D2,
+                    pixels,
+                    TextureFormat::Rgba8UnormSrgb,
+                    RenderAssetUsages::default(),
                 );
             } else {
                 image.data = Some(pixels);
             }
         }
         Update::Damage(rect, pixels) => {
-            if image.texture_descriptor.size.width != size.width() || image.texture_descriptor.size.height != size.height() {
-                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "stale texture baseline"));
+            if image.texture_descriptor.size.width != size.width()
+                || image.texture_descriptor.size.height != size.height()
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "stale texture baseline",
+                ));
             }
-            let dest = image.data.as_mut().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "missing texture baseline"))?;
+            let dest = image.data.as_mut().ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "missing texture baseline")
+            })?;
             Frame::apply_damage(size, rect, &pixels, dest)?;
         }
         Update::Unchanged => {}
@@ -408,7 +617,7 @@ fn update_texture(image: &mut Image, frame: Frame) -> std::io::Result<()> {
 }
 
 pub(crate) fn update(
-    mut apps: ResMut<NativeApps>, model: Res<Model>, presentation: Res<Presentation>,
+    mut apps: ResMut<NativeApps>, mut model: ResMut<Model>, presentation: Res<Presentation>,
     interaction: Res<Interaction>, desk: Res<KeyboardDesk>, view: Res<View>, windows: Query<&Window, With<PrimaryWindow>>,
     camera: Query<(&Camera, &GlobalTransform), With<DesktopCamera>>,
     pieces: Query<(&WindowPiece, &GlobalTransform)>, textures: Query<&NativeTexture>,
@@ -416,20 +625,20 @@ pub(crate) fn update(
 ) {
     let pointer = if desk.blocks_scene() || !windows.single().is_ok_and(|w| w.focused) { None }
         else { interaction.pointer.cursor() };
+    let mut policy = [SurfacePolicy::default(); APP_COUNT];
     for texture in &textures {
         let app = texture.0;
         let visible = model.0.presented(app) && presentation.window(app).interactive();
-        let Some(slot) = apps.slot(app) else { continue; };
-        // Density changes only when the shell and camera are settled and no
-        // input is captured. Logical click coordinates never change.
         let can_configure = visible && !view.transitioning() && interaction.grab.is_none()
             && interaction.surface_press.is_none() && interaction.press.held().is_none();
+        policy[app.index()] = SurfacePolicy { visible, configure: can_configure };
+        let Some(state) = apps.surface_mut(app) else { continue; };
         if can_configure {
             if let (Ok(window), Ok(cam), Some((_, transform))) = (
                 windows.single(), camera.single(), pieces.iter().find(|(piece, _)| piece.app == app && matches!(piece.kind, PieceKind::Content)),
             ) {
                 if let Some(extent) = projected_extent(cam, transform, window.scale_factor() as f32) {
-                    slot.desired = choose_resolution(slot.resolution, extent);
+                    state.desired = choose_resolution(state.resolution, extent);
                 }
             }
         }
@@ -439,18 +648,22 @@ pub(crate) fn update(
                 let (_, transform) = pieces.iter().find(|(piece, _)| piece.app == app && matches!(piece.kind, PieceKind::Content))?;
                 coords(cam, transform, cursor, false)
             }).map_or(Input::PointerGone, |(x, y)| Input::Pointer(x, y));
-            // Coalesce to the latest sample, even if it returns to the last sent point.
-            slot.pointer = (slot.last_pointer != Some(gaze)).then_some(gaze);
+            state.pointer = (state.last_pointer != Some(gaze)).then_some(gaze);
         }
-        // Only mark a texture changed when a new frame or lifecycle update arrives.
-        if let Some(change) = slot.poll(app, model.0.window(app).mode, visible, can_configure) {
+    }
+    for (index, owner) in AppId::NATIVE.into_iter().enumerate() {
+        let changes = apps.0[index].poll(owner, &mut model.0, &policy);
+        for (app, change) in changes {
+            let Some(texture) = textures.iter().find(|texture| texture.0 == app) else { continue; };
             if let Some(mut image) = images.get_mut(&texture.1) {
                 match change {
                     ImageChange::Clear(failed) => *image = placeholder(failed),
                     ImageChange::Frame(frame) => {
                         if let Err(error) = update_texture(&mut image, frame) {
-                            slot.fail(app, &error.to_string());
+                            apps.0[index].fail(owner, &error.to_string());
+                            if owner == AppId::Minesweeper { model.0.close_auxiliary(); }
                             *image = placeholder(true);
+                            break;
                         }
                     }
                 }
@@ -463,26 +676,81 @@ pub(crate) fn update(
 mod tests {
     use super::*;
     #[test]
+    fn stale_surface_capture_is_rejected_after_reopen() {
+        let mut apps = NativeApps::default();
+        apps.0[1].pid = Some(123);
+        apps.0[1].epoch = 1;
+        apps.0[1].auxiliary = Some((2, SurfaceState { seq: 3, ..default() }));
+        let key = apps.key(AppId::MinesweeperHelp).unwrap();
+        let press = SurfacePress { app: AppId::MinesweeperHelp, key, button: MouseButton::Left, cursor: Vec2::ZERO, pixel: (1, 1) };
+        apps.0[1].auxiliary = Some((3, SurfaceState { seq: 4, ..default() }));
+        apps.click(press);
+        assert!(apps.surface_mut(AppId::MinesweeperHelp).unwrap().clicks.is_empty());
+        apps.0[1].epoch = 2;
+        apps.0[1].auxiliary = Some((2, SurfaceState { seq: 3, ..default() }));
+        apps.click(press);
+        assert!(apps.surface_mut(AppId::MinesweeperHelp).unwrap().clicks.is_empty());
+        let key = apps.key(AppId::MinesweeperHelp).unwrap();
+        apps.click(SurfacePress { key, ..press });
+        assert_eq!(apps.surface_mut(AppId::MinesweeperHelp).unwrap().clicks.len(), 1);
+    }
+
+    #[test]
     fn density_hysteresis_and_invalid_projection() {
-        assert_eq!(choose_resolution(Resolution::Standard, Vec2::new(800.0, 400.0)), Resolution::Double);
-        assert_eq!(choose_resolution(Resolution::Double, Vec2::new(500.0, 290.0)), Resolution::Double);
-        assert_eq!(choose_resolution(Resolution::Standard, Vec2::new(500.0, 290.0)), Resolution::Standard);
-        assert_eq!(choose_resolution(Resolution::Double, Vec2::new(400.0, 200.0)), Resolution::Standard);
-        assert_eq!(choose_resolution(Resolution::Double, Vec2::splat(f32::NAN)), Resolution::Double);
+        assert_eq!(
+            choose_resolution(Resolution::Standard, Vec2::new(800.0, 400.0)),
+            Resolution::Double
+        );
+        assert_eq!(
+            choose_resolution(Resolution::Double, Vec2::new(500.0, 290.0)),
+            Resolution::Double
+        );
+        assert_eq!(
+            choose_resolution(Resolution::Standard, Vec2::new(500.0, 290.0)),
+            Resolution::Standard
+        );
+        assert_eq!(
+            choose_resolution(Resolution::Double, Vec2::new(400.0, 200.0)),
+            Resolution::Standard
+        );
+        assert_eq!(
+            choose_resolution(Resolution::Double, Vec2::splat(f32::NAN)),
+            Resolution::Double
+        );
     }
     #[test]
     fn image_baseline_changes_density_and_applies_delta() {
         use wyndlet_surface::DamageRect;
         let size = Resolution::Double;
         let mut image = placeholder(false);
-        let patch = || Frame { seq: 2, size, update: Update::Damage(DamageRect { x: 10, y: 4, width: 1, height: 1 }, vec![1, 2, 3, 255]) };
+        let patch = || Frame {
+            seq: 2,
+            size,
+            update: Update::Damage(
+                DamageRect {
+                    x: 10,
+                    y: 4,
+                    width: 1,
+                    height: 1,
+                },
+                vec![1, 2, 3, 255],
+            ),
+        };
         assert!(update_texture(&mut image, patch()).is_err());
-        update_texture(&mut image, Frame { seq: 1, size, update: Update::Full(vec![0; size.byte_len()]) }).unwrap();
+        update_texture(
+            &mut image,
+            Frame {
+                seq: 1,
+                size,
+                update: Update::Full(vec![0; size.byte_len()]),
+            },
+        )
+        .unwrap();
         assert_eq!(image.texture_descriptor.size.width, 960);
         update_texture(&mut image, patch()).unwrap();
         let offset = (4 * 960 + 10) * 4;
         let data = image.data.as_ref().unwrap();
-        assert_eq!(&data[offset..offset+4], &[1, 2, 3, 255]);
+        assert_eq!(&data[offset..offset + 4], &[1, 2, 3, 255]);
         assert_eq!(data.iter().filter(|&&v| v != 0).count(), 4);
     }
 }

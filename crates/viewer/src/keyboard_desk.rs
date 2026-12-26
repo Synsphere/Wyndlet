@@ -142,7 +142,7 @@ impl Command {
         let selection = model.selection();
         let selected_ready = !selection.is_empty() && selection.intersection(allowed) == selection;
         match self {
-            Self::Show => true,
+            Self::Show => app != AppId::MinesweeperHelp || model.window(app).mode != Mode::Closed,
             Self::Minimise | Self::Maximise | Self::Close => visible,
             Self::Undock => normal && model.docked_slot(app).is_some(),
             Self::SelectAll => !allowed
@@ -227,6 +227,7 @@ impl Control {
         self.visible(desk)
             && match self {
                 Self::Execute(_, cmd) => cmd.enabled(model, desk.app, allowed),
+                Self::App(AppId::MinesweeperHelp) => model.window(AppId::MinesweeperHelp).mode != Mode::Closed,
                 _ => true,
             }
     }

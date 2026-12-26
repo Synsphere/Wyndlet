@@ -1,20 +1,25 @@
 //! Xeyes-style native application. No Bevy, X server, host cursor hook or
 //! shared desktop state. It receives only Wyndlet-local pointer samples.
 use wyndlet_native_apps::Canvas;
-use wyndlet_surface::{Input, serve};
+use wyndlet_surface::{Input, multiplex::serve_multi};
 
 fn pupil(center: (i32, i32), pointer: Option<(i32, i32)>) -> (i32, i32) {
-    let Some((x, y)) = pointer else { return center; };
+    let Some((x, y)) = pointer else {
+        return center;
+    };
     let dx = (x - center.0) as f32;
     let dy = (y - center.1) as f32;
     // Elliptical travel constraint leaves the whole pupil inside the sclera.
     let distance = ((dx / 42.0).powi(2) + (dy / 56.0).powi(2)).sqrt().max(1.0);
-    (center.0 + (dx / distance) as i32, center.1 + (dy / distance) as i32)
+    (
+        center.0 + (dx / distance) as i32,
+        center.1 + (dy / distance) as i32,
+    )
 }
 
 fn main() -> std::io::Result<()> {
     let mut pointer = None;
-    serve(|input, resolution, pixels| {
+    serve_multi(|_, input, resolution, pixels| {
         match input {
             Input::Pointer(x, y) => pointer = Some((x, y)),
             Input::PointerGone => pointer = None,
@@ -32,6 +37,7 @@ fn main() -> std::io::Result<()> {
             c.ellipse(x - 7, y - 9, 7, 7, [248, 251, 255]);
         }
         c.text(90, 258, "FOLLOW THE DESKTOP POINTER", 2, [156, 184, 207]);
+        false
     })
 }
 

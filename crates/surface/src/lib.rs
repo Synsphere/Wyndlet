@@ -3,6 +3,8 @@
 //! Logical input coordinates are independent of the negotiated pixel density.
 use std::io::{self, Read, Write};
 
+pub mod multiplex;
+
 pub const WIDTH: u32 = 480;
 pub const HEIGHT: u32 = 280;
 pub const RGBA_LEN: usize = WIDTH as usize * HEIGHT as usize * 4;
@@ -51,6 +53,8 @@ pub enum Input {
     Left(i32, i32),
     Right(i32, i32),
     Configure(Resolution),
+    /// Release a secondary surface, not its owning application.
+    CloseSurface,
 }
 
 fn invalid(message: &'static str) -> io::Error {
@@ -72,7 +76,9 @@ fn header(kind: u8, seq: u32) -> [u8; 12] {
 
 fn validate_header(bytes: &[u8]) -> io::Result<u32> {
     if bytes[..4] != MAGIC || bytes[4] != VERSION || bytes[6..8] != [0, 0] {
-        return Err(invalid("invalid native surface header (rebuild all executables together)"));
+        return Err(invalid(
+            "invalid native surface header (rebuild all executables together)",
+        ));
     }
     let seq = int(&bytes[8..12]);
     if seq == 0 {
@@ -96,6 +102,7 @@ pub fn write_input(mut writer: impl Write, seq: u32, input: Input) -> io::Result
         Input::Left(x, y) => (4, x, y),
         Input::Right(x, y) => (5, x, y),
         Input::Configure(size) => (6, size.width() as i32, size.height() as i32),
+        Input::CloseSurface => (7, 0, 0),
     };
     writer.write_all(&header(kind, seq))?;
     writer.write_all(&x.to_le_bytes())?;
@@ -120,6 +127,7 @@ pub fn read_input(mut reader: impl Read) -> io::Result<Option<(u32, Input)>> {
         4 if in_surface(x, y) => Input::Left(x, y),
         5 if in_surface(x, y) => Input::Right(x, y),
         6 => Input::Configure(Resolution::from_dimensions(x as u32, y as u32)?),
+        7 if x == 0 && y == 0 => Input::CloseSurface,
         _ => return Err(invalid("unknown input or invalid coordinates")),
     };
     Ok(Some((seq, input)))
@@ -135,15 +143,32 @@ pub struct DamageRect {
 
 impl DamageRect {
     fn full(size: Resolution) -> Self {
-        Self { x: 0, y: 0, width: size.width(), height: size.height() }
+        Self {
+            x: 0,
+            y: 0,
+            width: size.width(),
+            height: size.height(),
+        }
     }
     fn empty() -> Self {
-        Self { x: 0, y: 0, width: 0, height: 0 }
+        Self {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+        }
     }
     fn byte_len(self, size: Resolution) -> io::Result<usize> {
-        if self.width == 0 || self.height == 0
-            || self.x.checked_add(self.width).is_none_or(|x| x > size.width())
-            || self.y.checked_add(self.height).is_none_or(|y| y > size.height())
+        if self.width == 0
+            || self.height == 0
+            || self
+                .x
+                .checked_add(self.width)
+                .is_none_or(|x| x > size.width())
+            || self
+                .y
+                .checked_add(self.height)
+                .is_none_or(|y| y > size.height())
         {
             return Err(invalid("damage outside negotiated surface"));
         }
@@ -175,7 +200,12 @@ impl Frame {
 
     /// Apply a validated delta to an existing, same-resolution RGBA buffer.
     /// Validate all bounds and lengths before touching the destination.
-    pub fn apply_damage(size: Resolution, rect: DamageRect, pixels: &[u8], dest: &mut [u8]) -> io::Result<()> {
+    pub fn apply_damage(
+        size: Resolution,
+        rect: DamageRect,
+        pixels: &[u8],
+        dest: &mut [u8],
+    ) -> io::Result<()> {
         let length = rect.byte_len(size)?;
         if pixels.len() != length || dest.len() != size.byte_len() {
             return Err(invalid("damage buffer length mismatch"));
@@ -191,7 +221,12 @@ impl Frame {
 
     /// Enforce stream semantics beyond message-level bounds. A Configure is
     /// acknowledged with a complete baseline; no delta may precede it.
-    pub fn validate_reply(&self, seq: u32, command: Input, previous: Option<Resolution>) -> io::Result<()> {
+    pub fn validate_reply(
+        &self,
+        seq: u32,
+        command: Input,
+        previous: Option<Resolution>,
+    ) -> io::Result<()> {
         if self.seq != seq {
             return Err(invalid("out-of-order native surface reply"));
         }
@@ -212,12 +247,24 @@ pub fn write_frame(mut writer: impl Write, frame: &Frame) -> io::Result<()> {
         Update::Damage(rect, pixels) => (129, *rect, pixels),
         Update::Unchanged => (130, DamageRect::empty(), &[]),
     };
-    let expected = if kind == 130 { 0 } else { rect.byte_len(frame.size)? };
+    let expected = if kind == 130 {
+        0
+    } else {
+        rect.byte_len(frame.size)?
+    };
     if frame.seq == 0 || expected != pixels.len() {
         return Err(invalid("invalid frame size or sequence"));
     }
     writer.write_all(&header(kind, frame.seq))?;
-    for value in [frame.size.width(), frame.size.height(), rect.x, rect.y, rect.width, rect.height, expected as u32] {
+    for value in [
+        frame.size.width(),
+        frame.size.height(),
+        rect.x,
+        rect.y,
+        rect.width,
+        rect.height,
+        expected as u32,
+    ] {
         writer.write_all(&value.to_le_bytes())?;
     }
     writer.write_all(pixels)?;
@@ -229,7 +276,12 @@ pub fn read_frame(mut reader: impl Read) -> io::Result<Frame> {
     reader.read_exact(&mut bytes)?;
     let seq = validate_header(&bytes)?;
     let size = Resolution::from_dimensions(int(&bytes[12..16]), int(&bytes[16..20]))?;
-    let rect = DamageRect { x: int(&bytes[20..24]), y: int(&bytes[24..28]), width: int(&bytes[28..32]), height: int(&bytes[32..36]) };
+    let rect = DamageRect {
+        x: int(&bytes[20..24]),
+        y: int(&bytes[24..28]),
+        width: int(&bytes[28..32]),
+        height: int(&bytes[32..36]),
+    };
     let kind = bytes[5];
     let len = match kind {
         128 if rect == DamageRect::full(size) => rect.byte_len(size)?,
@@ -257,7 +309,11 @@ pub fn read_frame(mut reader: impl Read) -> io::Result<Frame> {
 fn difference(size: Resolution, previous: &[u8], current: &[u8]) -> Update {
     let stride = size.width() as usize * 4;
     let (mut left, mut top, mut right, mut bottom) = (size.width(), size.height(), 0, 0);
-    for (y, (a, b)) in previous.chunks_exact(stride).zip(current.chunks_exact(stride)).enumerate() {
+    for (y, (a, b)) in previous
+        .chunks_exact(stride)
+        .zip(current.chunks_exact(stride))
+        .enumerate()
+    {
         if a == b {
             continue;
         }
@@ -273,7 +329,12 @@ fn difference(size: Resolution, previous: &[u8], current: &[u8]) -> Update {
     if right == 0 {
         return Update::Unchanged;
     }
-    let rect = DamageRect { x: left, y: top, width: right - left, height: bottom - top };
+    let rect = DamageRect {
+        x: left,
+        y: top,
+        width: right - left,
+        height: bottom - top,
+    };
     if rect == DamageRect::full(size) {
         return Update::Full(current.to_vec());
     }
@@ -291,7 +352,11 @@ pub fn serve(draw: impl FnMut(Input, Resolution, &mut [u8])) -> io::Result<()> {
     serve_stream(io::stdin().lock(), io::stdout().lock(), draw)
 }
 
-fn serve_stream(mut reader: impl Read, mut writer: impl Write, mut draw: impl FnMut(Input, Resolution, &mut [u8])) -> io::Result<()> {
+fn serve_stream(
+    mut reader: impl Read,
+    mut writer: impl Write,
+    mut draw: impl FnMut(Input, Resolution, &mut [u8]),
+) -> io::Result<()> {
     let mut resolution = None;
     let mut previous = Vec::new();
     let mut pixels = Vec::new();
@@ -299,6 +364,9 @@ fn serve_stream(mut reader: impl Read, mut writer: impl Write, mut draw: impl Fn
     while let Some((seq, input)) = read_input(&mut reader)? {
         if seq != expected {
             return Err(invalid("unexpected command sequence"));
+        }
+        if input == Input::CloseSurface {
+            return Err(invalid("CloseSurface requires multiplex transport"));
         }
         let configured = if let Input::Configure(size) = input {
             resolution = Some(size);
@@ -309,12 +377,18 @@ fn serve_stream(mut reader: impl Read, mut writer: impl Write, mut draw: impl Fn
         };
         let size = resolution.ok_or_else(|| invalid("Configure must precede input"))?;
         draw(input, size, &mut pixels);
-        let update = if configured { Update::Full(pixels.clone()) } else { difference(size, &previous, &pixels) };
+        let update = if configured {
+            Update::Full(pixels.clone())
+        } else {
+            difference(size, &previous, &pixels)
+        };
         write_frame(&mut writer, &Frame { seq, size, update })?;
         // Reuse both buffers rather than allocating a new full frame per input.
         std::mem::swap(&mut previous, &mut pixels);
         pixels.resize(size.byte_len(), 0);
-        expected = expected.checked_add(1).ok_or_else(|| invalid("sequence exhausted"))?;
+        expected = expected
+            .checked_add(1)
+            .ok_or_else(|| invalid("sequence exhausted"))?;
     }
     Ok(())
 }
@@ -326,13 +400,22 @@ mod tests {
     #[test]
     fn command_round_trip_and_eof() {
         let mut bytes = Vec::new();
-        let inputs = [Input::Configure(Resolution::Double), Input::Render, Input::Pointer(-30, 40), Input::Right(479, 279), Input::PointerGone];
+        let inputs = [
+            Input::Configure(Resolution::Double),
+            Input::Render,
+            Input::Pointer(-30, 40),
+            Input::Right(479, 279),
+            Input::PointerGone,
+        ];
         for (i, input) in inputs.into_iter().enumerate() {
             write_input(&mut bytes, i as u32 + 1, input).unwrap();
         }
         let mut stream = bytes.as_slice();
         for (i, input) in inputs.into_iter().enumerate() {
-            assert_eq!(read_input(&mut stream).unwrap(), Some((i as u32 + 1, input)));
+            assert_eq!(
+                read_input(&mut stream).unwrap(),
+                Some((i as u32 + 1, input))
+            );
         }
         assert_eq!(read_input(&mut stream).unwrap(), None);
     }
@@ -357,13 +440,19 @@ mod tests {
         for (x, y) in [(100, 10), (105, 19), (103, 12)] {
             new[(y * size.width() as usize + x) * 4] = 200;
         }
-        let frame = Frame { seq: 7, size, update: difference(size, &old, &new) };
+        let frame = Frame {
+            seq: 7,
+            size,
+            update: difference(size, &old, &new),
+        };
         let mut bytes = Vec::new();
         write_frame(&mut bytes, &frame).unwrap();
         let received = read_frame(bytes.as_slice()).unwrap();
         assert_eq!(received, frame);
         assert_eq!(received.payload_len(), 6 * 10 * 4);
-        let Update::Damage(rect, pixels) = received.update else { panic!("expected delta") };
+        let Update::Damage(rect, pixels) = received.update else {
+            panic!("expected delta")
+        };
         Frame::apply_damage(size, rect, &pixels, &mut old).unwrap();
         assert_eq!(old, new);
         assert_eq!(difference(size, &old, &new), Update::Unchanged);
@@ -372,8 +461,17 @@ mod tests {
     #[test]
     fn rejects_invalid_damage_before_allocating_or_writing() {
         let size = Resolution::Standard;
-        let rect = DamageRect { x: 4, y: 4, width: 2, height: 2 };
-        let frame = Frame { seq: 1, size, update: Update::Damage(rect, vec![3; 16]) };
+        let rect = DamageRect {
+            x: 4,
+            y: 4,
+            width: 2,
+            height: 2,
+        };
+        let frame = Frame {
+            seq: 1,
+            size,
+            update: Update::Damage(rect, vec![3; 16]),
+        };
         let mut bytes = Vec::new();
         write_frame(&mut bytes, &frame).unwrap();
         bytes[36..40].copy_from_slice(&u32::MAX.to_le_bytes());
@@ -383,14 +481,23 @@ mod tests {
         assert!(read_frame(bytes.as_slice()).is_err());
         assert!(read_frame(&bytes[..12]).is_err());
         let mut dest = vec![0; size.byte_len()];
-        let overflow = DamageRect { x: u32::MAX, ..rect };
+        let overflow = DamageRect {
+            x: u32::MAX,
+            ..rect
+        };
         assert!(Frame::apply_damage(size, overflow, &[3; 16], &mut dest).is_err());
         assert!(dest.iter().all(|&b| b == 0));
     }
 
     #[test]
     fn configure_requires_full_baseline_and_retains_state() {
-        let inputs = [Input::Configure(Resolution::Standard), Input::Left(1, 1), Input::Render, Input::Configure(Resolution::Double), Input::Render];
+        let inputs = [
+            Input::Configure(Resolution::Standard),
+            Input::Left(1, 1),
+            Input::Render,
+            Input::Configure(Resolution::Double),
+            Input::Render,
+        ];
         let mut commands = Vec::new();
         for (i, input) in inputs.into_iter().enumerate() {
             write_input(&mut commands, i as u32 + 1, input).unwrap();
@@ -398,10 +505,13 @@ mod tests {
         let mut result = Vec::new();
         let mut state = 0;
         serve_stream(commands.as_slice(), &mut result, |input, _, pixels| {
-            if let Input::Left(..) = input { state += 1; }
+            if let Input::Left(..) = input {
+                state += 1;
+            }
             pixels.fill(0);
             pixels[0] = state;
-        }).unwrap();
+        })
+        .unwrap();
         let mut stream = result.as_slice();
         let mut previous = None;
         for (i, input) in inputs.into_iter().enumerate() {
@@ -409,16 +519,30 @@ mod tests {
             frame.validate_reply(i as u32 + 1, input, previous).unwrap();
             match (i, frame.update) {
                 (0, Update::Full(pixels)) => assert_eq!(pixels[0], 0),
-                (1, Update::Damage(rect, pixels)) => { assert_eq!(rect.width, 1); assert_eq!(pixels[0], 1); },
-                (2 | 4, Update::Unchanged) => {},
-                (3, Update::Full(pixels)) => { assert_eq!(pixels.len(), Resolution::Double.byte_len()); assert_eq!(pixels[0], 1); },
+                (1, Update::Damage(rect, pixels)) => {
+                    assert_eq!(rect.width, 1);
+                    assert_eq!(pixels[0], 1);
+                }
+                (2 | 4, Update::Unchanged) => {}
+                (3, Update::Full(pixels)) => {
+                    assert_eq!(pixels.len(), Resolution::Double.byte_len());
+                    assert_eq!(pixels[0], 1);
+                }
                 _ => panic!("unexpected reply"),
             }
             previous = Some(frame.size);
         }
         assert!(stream.is_empty());
-        let delta = Frame { seq: 1, size: Resolution::Double, update: Update::Unchanged };
-        assert!(delta.validate_reply(1, Input::Configure(Resolution::Double), None).is_err());
+        let delta = Frame {
+            seq: 1,
+            size: Resolution::Double,
+            update: Update::Unchanged,
+        };
+        assert!(
+            delta
+                .validate_reply(1, Input::Configure(Resolution::Double), None)
+                .is_err()
+        );
         assert!(delta.validate_reply(1, Input::Render, None).is_err());
         let mut commands = Vec::new();
         write_input(&mut commands, 1, Input::Render).unwrap();

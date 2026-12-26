@@ -8,7 +8,7 @@ Wyndlet is a standalone native Rust windowing environment for the [Synsphere](ht
 
 The long-term goal is an extensible spatial desktop for local and remote Potbot applications via Xpra. The current priority is **building and qualifying the independent desktop with process-backed native applications**, before the optional Xpra backend is introduced.
 
-> **Status:** M3.2 source candidate, not a production release. The initial commit compiled on Linux and Windows in provisional CI. The latest accessibility/native-app merge has a Cargo lockfile mismatch; a Cargo-generated correction must be reviewed and committed before locked builds pass. Exact-head locked builds, software-rendered smoke, physical-GPU graphical acceptance and performance measurements remain separate qualification gates. No Potbot, Xpra or Syn service is needed to run the desktop or its two native apps. Building requires a Rust toolchain and dependencies.
+> **Status:** M3.3 source candidate, not a production release. The initial commit compiled on Linux and Windows in provisional CI. The lockfile repair from the exact M3.2 CI run adds two missing Bevy dependency edges without changing pinned versions; the new locked build still needs qualification. Exact-head locked builds, software-rendered smoke, physical-GPU graphical acceptance and performance measurements remain separate qualification gates. No Potbot, Xpra or Syn service is needed to run the desktop or its two native apps. Building requires a Rust toolchain and dependencies.
 
 ## Features in the current source
 
@@ -22,14 +22,14 @@ The long-term goal is an extensible spatial desktop for local and remote Potbot 
 - A GPU-independent Rust core for state, transforms and hit-testing.
 - Independent native Xeyes and Minesweeper processes, with private bounded surface/input IPC.
 
-### Native applications (M3.1–M3.2)
+### Native applications (M3.1–M3.3)
 
 | App | Behaviour |
 | --- | --- |
 | Xeyes (`wyndlet-xeyes`) | Two pupils follow the pointer within the spatial desktop, including when it is over another window. |
-| Minesweeper (`wyndlet-minesweeper`) | Playable 9×9 board, ten mines, safe first reveal, flood fill, right-click flags, win/loss and New Game. |
+| Minesweeper (`wyndlet-minesweeper`) | Playable 9×9 board, ten mines, safe first reveal, flood fill, right-click flags, win/loss, New Game and a separately owned Help window. |
 
-Each runs in its own native child process and draws its own pixels; the compositor owns only its local window geometry, input routing and texture. Minimise preserves the child and app state, Close stops the owned child, and reopening launches a fresh one. These original implementations need no X11 application server or Xpra. Fresh desktops open the two native apps. Press 5 or 6 to launch them from an existing layout. M3.2 negotiates standard/2× raster density and sends changed rectangles rather than complete pixels for every input. See [native app architecture and acceptance](docs/m3-native-apps.md).
+Each runs in its own native child process and draws its own pixels; the compositor owns only its local window geometry, input routing and texture. Minimise preserves the child and app state, Close stops the owned child, and reopening launches a fresh one. These original implementations need no X11 application server or Xpra. Fresh desktops open the two native apps. Press 5 or 6 to launch them from an existing layout. M3.2 negotiates standard/2× raster density and sends changed rectangles rather than complete pixels for every input. M3.3 multiplexes the primary and a dynamically announced auxiliary surface in a single application connection. Click Help in Minesweeper to open a second independently movable 3D window; closing Help never terminates the game. See [native app architecture and acceptance](docs/m3-native-apps.md).
 
 ### Static regression fixtures
 
@@ -60,7 +60,7 @@ Wyndlet desktop (Bevy / wgpu)
   └─ supervisor ↔ private pipes ↔ wyndlet-minesweeper (own process)
 ```
 
-Analytic ray-box picking compares hits in world-ray distance even with scaled objects. The viewer has constrained native perspective/orthographic camera modes, a fixed-size demo registry and in-memory state. Maximise is a temporary presentation pose; normal pose is retained. For static fixtures, closing and minimising only change local visibility; for the two owned native children, close stops that child while minimise retains it. Future remote window close remains a local detach. The initial title font is restricted bitmap-derived extruded geometry, not a general Unicode text engine.
+Analytic ray-box picking compares hits in world-ray distance even with scaled objects. The viewer has constrained native perspective/orthographic camera modes, a fixed-size demo registry and in-memory state. Maximise is a temporary presentation pose; normal pose is retained. For static fixtures, closing and minimising only change local visibility; for the two primary native windows, close stops that child while minimise retains it. An auxiliary close releases only its own raster and shell. Future remote window close remains a local detach. The initial title font is restricted bitmap-derived extruded geometry, not a general Unicode text engine.
 
 | Layer | Technology |
 | --- | --- |
@@ -68,9 +68,9 @@ Analytic ray-box picking compares hits in world-ray distance even with scaled ob
 | Scene and rendering | Bevy 0.20.1 / wgpu (repository pin) |
 | Local policy | wyndlet-core |
 | Desktop executable | wyndlet |
-| Native app surfaces | wyndlet-surface v2 (negotiated density, bounded damage, input) |
+| Native app surfaces | WYM3 multiplexed WYAP/2 raster messages (per-surface density, damage and input) |
 | Native apps | Independent Rust executable targets in wyndlet-native-apps |
-| Future live surfaces | Dynamic identities, multiple surfaces, GPU partial uploads and backend-neutral events/commands |
+| Future live surfaces | General dynamic shell allocation, keyboard/text/wheel input, GPU partial uploads and backend-neutral events/commands |
 | Future Potbot adapter | Existing scoped Xpra decoder/transport, later native Rust |
 | Future remote workspaces | Existing Syn routes and admission controls |
 

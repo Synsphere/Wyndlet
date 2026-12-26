@@ -1,0 +1,232 @@
+//! WYM3 envelope around bounded WYAP/2 pixel messages. Surface IDs belong to
+//! one process connection; a fresh connection starts at PRIMARY. IDs are
+//! never recycled within that connection. At most one auxiliary is live in
+//! this first implementation, and only the primary may request its creation.
+use super::{Frame, Input, Resolution, Update, difference, invalid, read_frame, read_input, write_frame, write_input};
+use std::{collections::BTreeMap, io::{self, Read, Write}};
+
+const MAGIC: [u8; 4] = *b"WYM3";
+pub type SurfaceId = u32;
+pub const PRIMARY: SurfaceId = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Request {
+    pub surface: SurfaceId,
+    pub input: Input,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Reply {
+    pub surface: SurfaceId,
+    pub opened: Option<SurfaceId>,
+    pub frame: Frame,
+}
+
+fn envelope(mut writer: impl Write, surface: SurfaceId, opened: SurfaceId) -> io::Result<()> {
+    if surface == 0 { return Err(invalid("zero surface id")); }
+    writer.write_all(&MAGIC)?;
+    writer.write_all(&surface.to_le_bytes())?;
+    writer.write_all(&opened.to_le_bytes())
+}
+
+fn read_envelope(mut reader: impl Read) -> io::Result<Option<(SurfaceId, SurfaceId)>> {
+    let mut bytes = [0; 12];
+    if reader.read(&mut bytes[..1])? == 0 { return Ok(None); }
+    reader.read_exact(&mut bytes[1..])?;
+    if bytes[..4] != MAGIC { return Err(invalid("invalid multiplex header; rebuild all executables")); }
+    let surface = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+    let opened = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+    if surface == 0 { return Err(invalid("zero surface id")); }
+    Ok(Some((surface, opened)))
+}
+
+pub fn write_request(mut writer: impl Write, seq: u32, request: Request) -> io::Result<()> {
+    envelope(&mut writer, request.surface, 0)?;
+    write_input(writer, seq, request.input)
+}
+
+pub fn read_request(mut reader: impl Read) -> io::Result<Option<(u32, Request)>> {
+    let Some((surface, reserved)) = read_envelope(&mut reader)? else { return Ok(None); };
+    if reserved != 0 { return Err(invalid("request cannot announce surface")); }
+    let (seq, input) = read_input(reader)?.ok_or_else(|| invalid("missing multiplex command"))?;
+    Ok(Some((seq, Request { surface, input })))
+}
+
+pub fn write_reply(mut writer: impl Write, reply: &Reply) -> io::Result<()> {
+    envelope(&mut writer, reply.surface, reply.opened.unwrap_or(0))?;
+    write_frame(writer, &reply.frame)
+}
+
+pub fn read_reply(mut reader: impl Read) -> io::Result<Reply> {
+    let (surface, opened) = read_envelope(&mut reader)?.ok_or_else(|| invalid("missing multiplex reply"))?;
+    Ok(Reply { surface, opened: (opened != 0).then_some(opened), frame: read_frame(reader)? })
+}
+
+/// Supervisor-side connection state. Validation is transactional: an invalid
+/// message cannot introduce a new surface or advance any surface baseline.
+pub struct SurfaceBook {
+    live: BTreeMap<SurfaceId, Option<Resolution>>,
+    highest: SurfaceId,
+    allow_auxiliary: bool,
+}
+
+impl SurfaceBook {
+    pub fn new(allow_auxiliary: bool) -> Self {
+        Self { live: BTreeMap::from([(PRIMARY, None)]), highest: PRIMARY, allow_auxiliary }
+    }
+
+    pub fn check_request(&self, request: Request) -> io::Result<()> {
+        let previous = self.live.get(&request.surface).ok_or_else(|| invalid("unknown or retired surface"))?;
+        match request.input {
+            Input::CloseSurface if request.surface == PRIMARY => Err(invalid("cannot close primary via surface command")),
+            Input::Configure(_) | Input::CloseSurface => Ok(()),
+            _ if previous.is_none() => Err(invalid("Configure required before surface input")),
+            _ => Ok(()),
+        }
+    }
+
+    pub fn accept(&mut self, seq: u32, request: Request, reply: &Reply) -> io::Result<()> {
+        self.check_request(request)?;
+        if reply.surface != request.surface || reply.frame.seq != seq {
+            return Err(invalid("reply addressed to wrong surface or sequence"));
+        }
+        let previous = self.live[&request.surface];
+        if request.input == Input::CloseSurface {
+            if reply.opened.is_some() || !matches!(&reply.frame.update, Update::Unchanged)
+                || reply.frame.size != previous.unwrap_or_default() {
+                return Err(invalid("invalid surface close acknowledgement"));
+            }
+            self.live.remove(&request.surface);
+            return Ok(());
+        }
+        reply.frame.validate_reply(seq, request.input, previous)?;
+        if let Some(id) = reply.opened {
+            if !self.allow_auxiliary || request.surface != PRIMARY || self.live.len() != 1
+                || id <= self.highest || !matches!(request.input, Input::Left(..) | Input::Right(..)) {
+                return Err(invalid("invalid auxiliary announcement"));
+            }
+        }
+        self.live.insert(request.surface, Some(reply.frame.size));
+        if let Some(id) = reply.opened {
+            self.live.insert(id, None);
+            self.highest = id;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct Raster {
+    size: Option<Resolution>,
+    previous: Vec<u8>,
+    pixels: Vec<u8>,
+}
+
+/// Return true from the primary draw callback to request an auxiliary window.
+/// Only the application decides when to make this request. The compositor
+/// supplies its own shell, routes by ID, and may decline unsupported roles.
+pub fn serve_multi(draw: impl FnMut(SurfaceId, Input, Resolution, &mut [u8]) -> bool) -> io::Result<()> {
+    serve_stream(io::stdin().lock(), io::stdout().lock(), draw)
+}
+
+fn serve_stream(mut reader: impl Read, mut writer: impl Write, mut draw: impl FnMut(SurfaceId, Input, Resolution, &mut [u8]) -> bool) -> io::Result<()> {
+    let mut surfaces = BTreeMap::from([(PRIMARY, Raster::default())]);
+    let mut expected = 1_u32;
+    let mut highest = PRIMARY;
+    while let Some((seq, request)) = read_request(&mut reader)? {
+        if seq != expected { return Err(invalid("unexpected multiplex command sequence")); }
+        let raster = surfaces.get_mut(&request.surface).ok_or_else(|| invalid("unknown or retired surface"))?;
+        let reply = if request.input == Input::CloseSurface {
+            if request.surface == PRIMARY { return Err(invalid("cannot close primary via surface command")); }
+            let size = raster.size.unwrap_or_default();
+            surfaces.remove(&request.surface);
+            Reply { surface: request.surface, opened: None, frame: Frame { seq, size, update: Update::Unchanged } }
+        } else {
+            let configured = if let Input::Configure(size) = request.input {
+                raster.size = Some(size);
+                raster.pixels.resize(size.byte_len(), 0);
+                true
+            } else { false };
+            let size = raster.size.ok_or_else(|| invalid("Configure required before surface input"))?;
+            let open = draw(request.surface, request.input, size, &mut raster.pixels);
+            let update = if configured { Update::Full(raster.pixels.clone()) } else { difference(size, &raster.previous, &raster.pixels) };
+            std::mem::swap(&mut raster.previous, &mut raster.pixels);
+            raster.pixels.resize(size.byte_len(), 0);
+            let opened = if open && request.surface == PRIMARY && surfaces.len() == 1
+                && matches!(request.input, Input::Left(..) | Input::Right(..)) {
+                highest = highest.checked_add(1).ok_or_else(|| invalid("surface id exhausted"))?;
+                surfaces.insert(highest, Raster::default());
+                Some(highest)
+            } else { None };
+            Reply { surface: request.surface, opened, frame: Frame { seq, size, update } }
+        };
+        write_reply(&mut writer, &reply)?;
+        expected = expected.checked_add(1).ok_or_else(|| invalid("sequence exhausted"))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn independent_baselines_and_monotonic_reopen() {
+        use Input::*;
+        use Resolution::*;
+        let requests = [(1, Configure(Standard)), (1, Left(1, 1)), (2, Configure(Double)),
+            (1, Render), (2, Render), (2, CloseSurface), (1, Left(1, 1)), (3, Configure(Standard))];
+        let mut bytes = Vec::new();
+        for (i, (surface, input)) in requests.into_iter().enumerate() {
+            write_request(&mut bytes, i as u32 + 1, Request { surface, input }).unwrap();
+        }
+        let mut replies = Vec::new();
+        serve_stream(bytes.as_slice(), &mut replies, |id, input, _, pixels| {
+            pixels.fill(id as u8);
+            matches!(input, Left(..))
+        }).unwrap();
+        let mut stream = replies.as_slice();
+        let mut book = SurfaceBook::new(true);
+        for (i, (surface, input)) in requests.into_iter().enumerate() {
+            let reply = read_reply(&mut stream).unwrap();
+            book.accept(i as u32 + 1, Request { surface, input }, &reply).unwrap();
+            match i {
+                1 => assert_eq!(reply.opened, Some(2)),
+                2 => assert!(matches!(reply.frame.update, Update::Full(p) if p[0] == 2 && p.len() == Double.byte_len())),
+                3 | 4 | 5 => assert_eq!(reply.frame.update, Update::Unchanged),
+                6 => assert_eq!(reply.opened, Some(3)),
+                _ => {}
+            }
+        }
+        assert!(stream.is_empty());
+        assert!(book.check_request(Request { surface: 2, input: Render }).is_err());
+        assert!(book.check_request(Request { surface: 1, input: CloseSurface }).is_err());
+    }
+
+    #[test]
+    fn rejects_cross_surface_stale_and_unapproved_announcements() {
+        let size = Resolution::Standard;
+        let req = Request { surface: PRIMARY, input: Input::Configure(size) };
+        let mut book = SurfaceBook::new(true);
+        let mut reply = Reply { surface: 2, opened: None, frame: Frame { seq: 1, size, update: Update::Full(vec![0; size.byte_len()]) } };
+        assert!(book.accept(1, req, &reply).is_err());
+        reply.surface = PRIMARY;
+        book.accept(1, req, &reply).unwrap();
+        let req = Request { surface: PRIMARY, input: Input::Left(1, 1) };
+        reply.frame.seq = 2;
+        reply.frame.update = Update::Unchanged;
+        reply.opened = Some(2);
+        book.accept(2, req, &reply).unwrap();
+        assert!(book.accept(2, req, &reply).is_err());
+        assert!(book.check_request(Request { surface: 2, input: Input::Render }).is_err());
+        let mut no_aux = SurfaceBook::new(false);
+        reply.frame.seq = 1;
+        reply.opened = None;
+        reply.frame.update = Update::Full(vec![0; size.byte_len()]);
+        no_aux.accept(1, Request { surface: PRIMARY, input: Input::Configure(size) }, &reply).unwrap();
+        reply.frame.seq = 2;
+        reply.frame.update = Update::Unchanged;
+        reply.opened = Some(2);
+        assert!(no_aux.accept(2, req, &reply).is_err());
+    }
+}

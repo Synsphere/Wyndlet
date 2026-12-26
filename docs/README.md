@@ -18,6 +18,7 @@ Start with the active development plan. Design documents are not evidence of imp
 | [M2.9 persistent layouts](m2-layouts.md) | Versioned snapshots, background saves and restart acceptance (source candidate) |
 | [M2.10 accessibility and keyboard desk](m2-accessibility.md) | Non-spatial command surface, direct keyboard manipulation and AccessKit semantics (source candidate) |
 | [M3.1 independent native apps](m3-native-apps.md) | Xeyes and Minesweeper, process ownership, density negotiation and incremental local IPC (source candidate) |
+| [M3.3 multiplexed native surfaces](m3-multiple-surfaces.md) | Child-announced auxiliary surfaces, distinct baselines, lifecycle and same-process Help window (source candidate) |
 | [Pointer responsiveness](pointer-responsiveness.md) | Ordered native input, rapid drag regression and latency measurement boundaries |
 | [Milestone 1 acceptance](acceptance.md) | Source and real-device tests, evidence requirements |
 | [Repository practices](repository-practices.md) | Potbot-derived portable engineering fixes |

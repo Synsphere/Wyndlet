@@ -20,6 +20,10 @@ impl WindowSet {
         self.0 |= Self::one(id).0;
     }
 
+    pub fn without(self, id: AppId) -> Self {
+        Self(self.0 & !Self::one(id).0)
+    }
+
     pub fn len(self) -> usize {
         self.0.count_ones() as usize
     }
