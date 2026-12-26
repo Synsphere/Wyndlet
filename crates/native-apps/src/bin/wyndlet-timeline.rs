@@ -354,6 +354,7 @@ struct Browser { timeline: Timeline, first: f64, span: f64, cursor:f64, page:usi
     fragment_sources:BTreeMap<ItemKey,ItemKey>,
     group_lanes:BTreeMap<ItemKey,usize>, reject_overlap:bool,
     ripple:bool, overwrite:bool, ripple_preview:BTreeMap<ItemKey,TimeRange>,
+    fragment_preview:Vec<(ItemKey,TimeRange)>,
     group:BTreeSet<ItemKey>, group_before:BTreeMap<ItemKey,TimeRange>, group_delta:f64, group_overflow:bool,
     range:Option<(f64,f64)>, loop_enabled:bool, snap_enabled:bool, snap_points:Vec<f64>,
 }
@@ -391,7 +392,7 @@ impl Browser {
         }
         snap_points.sort_by(f64::total_cmp);snap_points.dedup();
         Self {timeline,first:0.,span,cursor:0.,page:0,selected:None,actions:BTreeMap::new(),transport:Transport::new(span),cues:None,undo:vec![],scrub:None,track_offset:0.,header_width:200,track_height:132,layout_drag:None,
-            range:None,loop_enabled:false,snap_enabled:true,snap_points,local_times:BTreeMap::new(),local_values:BTreeMap::new(),item_drag:None,redo:vec![],local_lanes:BTreeMap::new(),fragment_sources:BTreeMap::new(),group_lanes:BTreeMap::new(),reject_overlap:false,ripple:false,overwrite:false,ripple_preview:BTreeMap::new(),
+            range:None,loop_enabled:false,snap_enabled:true,snap_points,local_times:BTreeMap::new(),local_values:BTreeMap::new(),item_drag:None,redo:vec![],local_lanes:BTreeMap::new(),fragment_sources:BTreeMap::new(),group_lanes:BTreeMap::new(),reject_overlap:false,ripple:false,overwrite:false,ripple_preview:BTreeMap::new(),fragment_preview:vec![],
             group:BTreeSet::new(),group_before:BTreeMap::new(),group_delta:0.,group_overflow:false}
     }
     fn clamp(&mut self) { self.span=self.span.clamp(self.timeline.duration.min(0.05),self.timeline.duration); self.first=self.first.clamp(0.,(self.timeline.duration-self.span).max(0.)); }
@@ -712,27 +713,30 @@ impl Browser {
         let Some((key,cut))=self.split_target() else {return;};
         let (start,end)=self.committed_times(key);
         let lane=self.committed_lane(key);
-        let source=self.fragment_sources.get(&key).copied().unwrap_or(key);
-        // The original record and its source metadata are never shortened.
-        // Create an append-only sibling, then project both visible intervals.
-        let copy=self.timeline.lanes[key.0].events[key.1].clone();
-        let fragment=(key.0,self.timeline.lanes[key.0].events.len());
-        self.timeline.lanes[key.0].events.push(copy);
-        self.fragment_sources.insert(fragment,source);
         let previous=self.local_times.insert(key,(start,cut));
-        self.local_times.insert(fragment,(cut,end));
-        let mut changes=vec![Undo::Item(key,previous,self.local_values.get(&key).copied()),
-            Undo::Item(fragment,Some((cut,cut)),None)];
-        if lane!=fragment.0 {
-            self.local_lanes.insert(fragment,lane);
-            changes.push(Undo::Track(fragment,None));
-        }
+        let mut changes=vec![Undo::Item(key,previous,self.local_values.get(&key).copied())];
+        let fragment=self.append_fragment(key,(cut,end),lane,&mut changes);
         // Undo hides the new sibling via the existing media tombstone. Never
         // delete or recycle a key; redo and later edits may still refer to it.
         self.push_undo(Undo::Group(changes));
         self.clear_group();
         self.selected=Some(Select::Event(fragment.0,fragment.1));
         self.transport.seek(cut);self.cursor=cut;
+    }
+    // Call only after preflighting both fragment and total-event budgets.
+    fn append_fragment(&mut self,key:ItemKey,times:TimeRange,lane:usize,changes:&mut Vec<Undo>)->ItemKey {
+        let source=self.fragment_sources.get(&key).copied().unwrap_or(key);
+        let copy=self.timeline.lanes[key.0].events[key.1].clone();
+        let fragment=(key.0,self.timeline.lanes[key.0].events.len());
+        self.timeline.lanes[key.0].events.push(copy);
+        self.fragment_sources.insert(fragment,source);
+        self.local_times.insert(fragment,times);
+        changes.push(Undo::Item(fragment,Some((times.0,times.0)),None));
+        if lane!=fragment.0 {
+            self.local_lanes.insert(fragment,lane);
+            changes.push(Undo::Track(fragment,None));
+        }
+        fragment
     }
     // A fully covered positive-length source clip is represented by a
     // zero-width local timing override. It is not removed from source storage.
@@ -744,36 +748,29 @@ impl Browser {
         let (a,b)=self.event_times(key);
         b>a
     }
-    // Subtract sorted, disjoint covering intervals from a stationary clip.
-    // A single surviving interval can retain the original identity. More
-    // than one needs a fragment model; reject the entire drop for now.
-    fn overwrite_remainder(times:TimeRange,cover:&[TimeRange])->Option<TimeRange> {
+    // Subtract sorted, disjoint covering intervals. The earliest remainder
+    // keeps the existing key; subsequent remainders become new siblings.
+    fn overwrite_parts(times:TimeRange,cover:&[TimeRange])->Vec<TimeRange> {
         const EPS:f64=1e-9;
         let (start,end)=times;
         let mut cursor=start;
-        let mut remainder=None;
+        let mut parts=Vec::new();
         for &(a,b) in cover {
             if b<=cursor+EPS {continue;}
             if a>=end-EPS {break;}
-            if a>cursor+EPS {
-                if remainder.is_some() {return None;}
-                remainder=Some((cursor,a.min(end)));
-            }
+            if a>cursor+EPS {parts.push((cursor,a.min(end)));}
             cursor=cursor.max(b.min(end));
             if cursor>=end-EPS {break;}
         }
-        if end>cursor+EPS {
-            if remainder.is_some() {return None;}
-            remainder=Some((cursor,end));
-        }
-        Some(remainder.unwrap_or((start,start)))
+        if end>cursor+EPS {parts.push((cursor,end));}
+        parts
     }
-    fn overwrite_plan(&self,proposed:&BTreeMap<ItemKey,(usize,TimeRange)>)->Option<BTreeMap<ItemKey,TimeRange>> {
+    fn overwrite_plan(&self,proposed:&BTreeMap<ItemKey,(usize,TimeRange)>)->Option<(BTreeMap<ItemKey,TimeRange>,Vec<(ItemKey,TimeRange)>)> {
         const EPS:f64=1e-9;
         let affected:BTreeSet<_>=proposed.iter().filter_map(|(&key,&(lane,times))| {
             (self.media_clip(key) && (lane!=self.committed_lane(key) || times!=self.committed_times(key))).then_some(lane)
         }).collect();
-        if affected.is_empty() {return Some(BTreeMap::new());}
+        if affected.is_empty() {return Some((BTreeMap::new(),vec![]));}
         let mut pinned:BTreeMap<usize,Vec<TimeRange>>=BTreeMap::new();
         for (&key,&(lane,(a,b))) in proposed {
             if self.media_clip(key) && affected.contains(&lane) && b>a {
@@ -785,6 +782,8 @@ impl Browser {
             if intervals.windows(2).any(|w|w[0].1>w[1].0+EPS) {return None;}
         }
         let mut result=BTreeMap::new();
+        let mut fragments=Vec::new();
+        let capacity=MAX_FRAGMENTS.saturating_sub(self.fragment_sources.len()).min(MAX_EVENTS.saturating_sub(self.timeline.lanes.iter().map(|lane|lane.events.len()).sum::<usize>()));
         for (l,lane) in self.timeline.lanes.iter().enumerate() {
             for i in 0..lane.events.len() {
                 let key=(l,i);
@@ -792,19 +791,23 @@ impl Browser {
                 let Some(cover)=pinned.get(&self.committed_lane(key)) else {continue;};
                 let times=self.committed_times(key);
                 if times.1<=times.0 {continue;}
-                let remaining=Self::overwrite_remainder(times,cover)?;
+                let parts=Self::overwrite_parts(times,cover);
+                let remaining=parts.first().copied().unwrap_or((times.0,times.0));
+                let extra=parts.len().saturating_sub(1);
+                if extra>capacity.saturating_sub(fragments.len()) {return None;}
+                fragments.extend(parts.into_iter().skip(1).map(|part|(key,part)));
                 if remaining!=times {
                     if result.len()>=MAX_GROUP_ITEMS {return None;}
                     result.insert(key,remaining);
                 }
             }
         }
-        Some(result)
+        Some((result,fragments))
     }
-    fn plan_drop(&self,proposed:&BTreeMap<ItemKey,(usize,TimeRange)>)->Option<BTreeMap<ItemKey,TimeRange>> {
+    fn plan_drop(&self,proposed:&BTreeMap<ItemKey,(usize,TimeRange)>)->Option<(BTreeMap<ItemKey,TimeRange>,Vec<(ItemKey,TimeRange)>)> {
         if self.overwrite {self.overwrite_plan(proposed)}
-        else if self.ripple {self.ripple_plan(proposed)}
-        else {self.collision_free(proposed).then(BTreeMap::new)}
+        else if self.ripple {self.ripple_plan(proposed).map(|plan|(plan,vec![]))}
+        else {self.collision_free(proposed).then(||(BTreeMap::new(),vec![]))}
     }
     // Only overrides need an incoming index. Unmoved items stay in the
     // immutable source lane; neither sorting nor reparenting changes keys.
@@ -886,6 +889,7 @@ impl Browser {
         let Some(d)=self.item_drag.take() else {return;};
         let destinations=std::mem::take(&mut self.group_lanes);
         let ripple=std::mem::take(&mut self.ripple_preview);
+        let fragments=std::mem::take(&mut self.fragment_preview);
         let mut changes=Vec::new();
         if !self.group_before.is_empty() {
             let before=std::mem::take(&mut self.group_before);
@@ -945,6 +949,12 @@ impl Browser {
                 changes.push(Undo::Item(key,old,self.local_values.get(&key).copied()));
             }
         }
+        if !cancel && d.valid_destination {
+            for (key,times) in fragments {
+                let lane=self.committed_lane(key);
+                self.append_fragment(key,times,lane,&mut changes);
+            }
+        }
         if changes.len()==1 {self.push_undo(changes.pop().expect("one edit"));}
         else if !changes.is_empty() {self.push_undo(Undo::Group(changes));}
         if resume && d.resume {self.play_transport();}
@@ -981,6 +991,7 @@ impl Browser {
             let dy=g.offset[1]-d.press_y;
             let grouped=!self.group_before.is_empty();
             let mut ripple=BTreeMap::new();
+            let mut fragments=vec![];
             let (preview,kind,destination)=if grouped {
                 self.group_delta=self.group_shift(d.before,delta);
                 let lanes=if d.cross_track {self.group_destinations(dy)}else{
@@ -988,7 +999,7 @@ impl Browser {
                 };
                 let valid=lanes.and_then(|lanes| {
                     let proposed=self.group_before.iter().map(|(&key,&times)|(key,(lanes[&key],self.shifted(times)))).collect();
-                    ripple=self.plan_drop(&proposed)?;
+                    (ripple,fragments)=self.plan_drop(&proposed)?;
                     Some(lanes)
                 });
                 let destination=valid.as_ref().map(|lanes|lanes[&d.key]);
@@ -1003,12 +1014,13 @@ impl Browser {
                 } else {(self.trim_preview(d.target,d.before,delta),d.before_kind)};
                 let destination=if d.cross_track {self.lane_at_delta(d.key,d.before_lane,dy)}else{Some(d.before_lane)};
                 let destination=destination.and_then(|lane| {
-                    if d.target==MOVE_ITEM {ripple=self.plan_drop(&BTreeMap::from([(d.key,(lane,preview))]))?;}
+                    if d.target==MOVE_ITEM {(ripple,fragments)=self.plan_drop(&BTreeMap::from([(d.key,(lane,preview))]))?;}
                     Some(lane)
                 });
                 (preview,kind,destination)
             };
             self.ripple_preview=ripple;
+            self.fragment_preview=fragments;
             if let Some(active)=&mut self.item_drag {
                 active.valid_destination=destination.is_some();
                 active.preview_lane=destination.unwrap_or(d.before_lane);
@@ -1251,36 +1263,38 @@ impl Browser {
             let keys=lane.events.iter().enumerate().map(|(i,_)|(li,i)).filter(|&key|self.event_lane(key)==li)
                 .chain(incoming.get(&li).into_iter().flatten().copied());
             let mut vis:Vec<_>=keys.filter(|&key|self.event_visible(key))
-                .map(|key|(key,&self.timeline.lanes[key.0].events[key.1],self.event_times(key)))
-                .filter(|(_,_,(a,b))|*a<=last && *b>=self.first).collect();
-            vis.sort_by(|a,b|a.2.0.total_cmp(&b.2.0).then_with(||a.0.cmp(&b.0)));
-            let dense=vis.len()>bins || vis.iter().any(|(_,e,_)| matches!(e.kind,Kind::Wave(_)));
+                .map(|key|(key,&self.timeline.lanes[key.0].events[key.1],self.event_times(key),None))
+                .chain(self.fragment_preview.iter().enumerate().filter(|(_, (key,_))|self.committed_lane(*key)==li)
+                    .map(|(index,&(key,times))|(key,&self.timeline.lanes[key.0].events[key.1],times,Some(index))))
+                .filter(|(_,_,(a,b),_)|*a<=last && *b>=self.first).collect();
+            vis.sort_by(|a,b|a.2.0.total_cmp(&b.2.0).then_with(||a.0.cmp(&b.0)).then_with(||a.3.cmp(&b.3)));
+            let dense=vis.len()>bins || vis.iter().any(|(_,e,_,_)| matches!(e.kind,Kind::Wave(_)));
             let heading=Self::clip_track(10,y,x-20,h).expect("visible track");
             nodes.push(solid(40+slot as u32,heading,&format!("{} {}",lane.title,if dense {"BINS"}else{""}),color,false,14,0));
             if dense {
                 for bin in 0..bins {
                     let a=self.first+self.span*bin as f64/bins as f64; let b=self.first+self.span*(bin+1) as f64/bins as f64;
-                    let selected:Vec<_>=vis.iter().filter(|(_,_,(start,end))| *start<b && (*end>a || *start==a) || bin+1==bins && *start==b).collect();
+                    let selected:Vec<_>=vis.iter().filter(|(_,_,(start,end),_)| *start<b && (*end>a || *start==a) || bin+1==bins && *start==b).collect();
                     if selected.is_empty(){continue;}
                     let count=selected.len(); let id=100_000_000+slot as u32*10+bin as u32;
-                    let amp=selected.iter().filter_map(|(_,e,_)| if let Kind::Wave(v)=e.kind{Some(v)}else{None}).reduce(f64::max);
+                    let amp=selected.iter().filter_map(|(_,e,_,_)| if let Kind::Wave(v)=e.kind{Some(v)}else{None}).reduce(f64::max);
                     let height=((f64::from(h)*amp.map_or((35.+count.min(12) as f64*6.)/132.,|v|(10.+v*110.)/132.)).round() as u16).clamp(10,h);
                     let left=x+((usize::from(w)*bin)/bins) as u16;
                     let right=x+((usize::from(w)*(bin+1))/bins) as u16;
                     let title=if let Some(v)=amp{format!("{v:.2}")}else{format!("{count} items")};
                     if let Some(rect)=Self::clip_track(left,y+i32::from(h-height),right-left-4,height) {
                         self.actions.insert(id,Select::Bin(li,a,b,count));
-                        let grouped=selected.iter().any(|(i,_,_)|self.group.contains(i));
+                        let grouped=selected.iter().any(|(i,_,_,_)|self.group.contains(i));
                         nodes.push(solid(id,rect,&title,if grouped{[109,166,213]}else{color},true,20+(count.min(12) as u16)*2,0));
                     }
                 }
             } else {
-                for (key,e,(start,end)) in vis {
-                    let chosen=selected_item==Some(key);
+                for (key,e,(start,end),provisional) in vis {
+                    let chosen=provisional.is_none() && selected_item==Some(key);
                     // Keep the activation ID anchored to source identity,
                     // even when the item is rendered in a different lane.
                     let direct=chosen;
-                    let id=if direct {MOVE_ITEM}else{1000+key.0 as u32*MAX_EVENTS as u32+key.1 as u32};
+                    let id=if let Some(index)=provisional {200_000_000+index as u32}else if direct {MOVE_ITEM}else{1000+key.0 as u32*MAX_EVENTS as u32+key.1 as u32};
                     let x1=((start-self.first)/self.span*f64::from(w)).clamp(0.,f64::from(w-10)) as u16;
                     let x2=((end-self.first)/self.span*f64::from(w)).clamp(0.,f64::from(w)) as u16;
                     let width=x2.saturating_sub(x1).max(10).min(w-x1);
@@ -1293,18 +1307,20 @@ impl Browser {
                     let height=((u32::from(height)*u32::from(h)/132) as u16).clamp(10,h);
                     let offset=((u32::from(offset)*u32::from(h)/132) as u16).min(h-height);
                     if let Some(rect)=Self::clip_track(x+x1,y+i32::from(offset),width,height) {
-                        self.actions.insert(id,Select::Event(key.0,key.1));
+                        if provisional.is_none() {self.actions.insert(id,Select::Event(key.0,key.1));}
                         body_emitted|=direct;
-                        let moved=li!=key.0 || self.local_times.contains_key(&key) || kind!=e.kind || self.item_drag.is_some_and(|d|d.key==key&&d.before!=d.preview);
+                        let moved=provisional.is_some() || self.ripple_preview.contains_key(&key) || li!=key.0 || self.local_times.contains_key(&key) || kind!=e.kind || self.item_drag.is_some_and(|d|d.key==key&&d.before!=d.preview);
                         let title=if kind!=e.kind {kind.value_label().unwrap_or_else(||e.title.clone())}else{e.title.clone()};
-                        nodes.push(solid(id,rect,&title,if chosen{GOLD}else if self.group.contains(&key){[109,166,213]}else if moved{[48,147,133]}else{color},true,depth,if chosen{18}else{0}));
+                        nodes.push(solid(id,rect,&title,if chosen{GOLD}else if self.group.contains(&key){[109,166,213]}else if moved{[48,147,133]}else{color},provisional.is_none(),depth,if chosen{18}else{0}));
                     }
                 }
             }
         }
         let detail=if self.item_drag.is_some_and(|d|!d.valid_destination) {
-            if self.overwrite {"INVALID OVERWRITE: TRACK OR SPLIT | CANCELS".into()}
+            if self.overwrite {"INVALID OVERWRITE: TRACK / BUDGET | CANCELS".into()}
             else {"INVALID DROP: TRACK OR OVERLAP | RELEASE CANCELS".into()}
+        } else if !self.fragment_preview.is_empty() {
+            format!("OVERWRITE {} CLIPS | {} NEW FRAGMENTS",self.ripple_preview.len(),self.fragment_preview.len())
         } else if !self.ripple_preview.is_empty() {
             format!("{} {} CLIPS | RELEASE TO COMMIT",if self.overwrite {"OVERWRITE"}else{"RIPPLE PUSH"},self.ripple_preview.len())
         } else if self.group_active() {
@@ -1448,12 +1464,40 @@ mod tests {
     }
 
     #[test]
-    fn overwrite_trims_and_hides_without_mutating_source_or_splitting() {
-        assert_eq!(Browser::overwrite_remainder((2.,8.),&[(0.,4.)]),Some((4.,8.)));
-        assert_eq!(Browser::overwrite_remainder((2.,8.),&[(6.,9.)]),Some((2.,6.)));
-        assert_eq!(Browser::overwrite_remainder((2.,8.),&[(0.,9.)]),Some((2.,2.)));
-        assert_eq!(Browser::overwrite_remainder((2.,8.),&[(4.,6.)]),None);
-        assert_eq!(Browser::overwrite_remainder((2.,8.),&[(0.,2.),(8.,9.)]),Some((2.,8.)));
+    fn overwrite_middle_creates_siblings_only_on_commit() {
+        let mut t=Timeline::new("Middle overwrite".into(),"Seconds".into(),12.).unwrap();
+        t.edit_step=0.01;
+        t.typed_lane("Video A",vec![event(0.,2.,"Moving","Source",Kind::Block)],TrackRole::Video).unwrap();
+        t.typed_lane("Video B",vec![event(2.,10.,"Long clip","Source",Kind::Block)],TrackRole::Video).unwrap();
+        let mut b=Browser::new(t);b.snap_enabled=false;b.overwrite=true;b.scene(1);b.activate(1000);
+        let frame=|kind,button,buttons,offset,modifiers|PointerFrame {revision:2,event:wyndlet_surface::spatial_pointer::Event {
+            kind,target:Target(MOVE_ITEM),related_target:None,sample:wyndlet_surface::spatial_pointer::Sample {pointer_id:1,pointer_type:PointerType::Mouse,is_primary:true,
+            client:[0.;2],canvas:[0.;2],button,buttons,pressure:if buttons==0 {0.}else{0.5},width:1.,height:1.,tilt_x:0,tilt_y:0,twist:0,modifiers,timestamp_ms:0.}},
+            geometry:Some(pointer::HitGeometry {offset,position:[0.;3],normal:[0.,0.,1.]})};
+        let pitch=f32::from(b.track_pitch());let down=frame(PointerKind::Down,0,1,[5.,5.],1);
+        assert!(down.admitted(&b.scene(2)));b.pointer(down);
+        b.pointer(frame(PointerKind::Move,-1,1,[265.,5.+pitch],0));
+        assert_eq!(b.event_times((1,0)),(2.,4.));
+        assert_eq!(b.fragment_preview,vec![((1,0),(6.,10.))]);
+        assert!(b.fragment_sources.is_empty());assert_eq!(b.timeline.lanes[1].events.len(),1);
+        b.scene(3).validate().unwrap();
+        b.pointer(frame(PointerKind::Cancel,-1,0,[265.,5.+pitch],0));
+        assert!(b.fragment_preview.is_empty()&&b.undo.is_empty());assert_eq!(b.event_times((1,0)),(2.,10.));
+        b.pointer(down);b.pointer(frame(PointerKind::Up,0,0,[265.,5.+pitch],0));
+        assert_eq!(b.event_times((1,1)),(6.,10.));assert_eq!(b.fragment_sources[&(1,1)],(1,0));
+        assert_eq!(b.undo.len(),1);assert_eq!(b.event_lane((0,0)),1);
+        b.activate(12);assert!(!b.event_visible((1,1)));assert_eq!(b.event_times((1,0)),(2.,10.));
+        b.activate(REDO);assert!(b.event_visible((1,1)));assert_eq!(b.event_times((1,1)),(6.,10.));
+        assert_eq!(b.timeline.lanes[1].events[0].end,10.);b.scene(4).validate().unwrap();
+    }
+
+    #[test]
+    fn overwrite_trims_and_hides_without_mutating_source() {
+        assert_eq!(Browser::overwrite_parts((2.,8.),&[(0.,4.)]),vec![(4.,8.)]);
+        assert_eq!(Browser::overwrite_parts((2.,8.),&[(6.,9.)]),vec![(2.,6.)]);
+        assert!(Browser::overwrite_parts((2.,8.),&[(0.,9.)]).is_empty());
+        assert_eq!(Browser::overwrite_parts((2.,8.),&[(4.,6.)]),vec![(2.,4.),(6.,8.)]);
+        assert_eq!(Browser::overwrite_parts((2.,8.),&[(0.,2.),(8.,9.)]),vec![(2.,8.)]);
         let mut t=Timeline::new("Overwrite".into(),"Seconds".into(),12.).unwrap();
         t.edit_step=0.01;
         t.typed_lane("Video",vec![event(0.,3.,"Moving","Source",Kind::Block),
