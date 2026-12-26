@@ -341,6 +341,8 @@ enum Undo { CueLane(usize,Vec<Event>), Item(ItemKey,Option<TimeRange>,Option<Kin
 const GROUP_TOGGLE:u32=17;
 const OVERLAP_TOGGLE:u32=18;
 const SPLIT_RANGE:u32=19;
+const LIFT_RANGE:u32=24;
+const EXTRACT_RANGE:u32=25;
 const MAX_FRAGMENTS:usize=256;
 const MAX_GROUP_ITEMS:usize=256;
 #[derive(Clone,Copy,Debug)]
@@ -764,6 +766,61 @@ impl Browser {
         }
         if end>cursor+EPS {parts.push((cursor,end));}
         parts
+    }
+    // Lift removes the chosen interval on one media track; extract also
+    // translates everything after its right edge. Source duration is fixed.
+    fn range_edit_plan(&self,extract:bool)->Option<(BTreeMap<ItemKey,TimeRange>,Vec<(ItemKey,TimeRange)>)> {
+        let selected=self.selected_item()?;
+        if self.group_active() || self.item_drag.is_some() || !self.media_clip(selected) {return None;}
+        let (a,b)=self.range?;
+        if !a.is_finite() || !b.is_finite() || a<0. || b>self.timeline.duration || b-a+1e-9<self.timeline.edit_step {return None;}
+        let track=self.committed_lane(selected);
+        let capacity=MAX_FRAGMENTS.saturating_sub(self.fragment_sources.len())
+            .min(MAX_EVENTS.saturating_sub(self.timeline.lanes.iter().map(|lane|lane.events.len()).sum::<usize>()));
+        let mut updates=BTreeMap::new();
+        let mut fragments=Vec::new();
+        for (l,lane) in self.timeline.lanes.iter().enumerate() {
+            for i in 0..lane.events.len() {
+                let key=(l,i);
+                if !self.media_clip(key) || self.committed_lane(key)!=track {continue;}
+                let times=self.committed_times(key);
+                if times.1<=times.0 || times.1<=a {continue;}
+                let mut parts=Self::overwrite_parts(times,&[(a,b)]);
+                if extract {
+                    for part in &mut parts {
+                        if part.0>=b {
+                            // Express relative to b to avoid rounding below a.
+                            *part=(a+(part.0-b),a+(part.1-b));
+                        }
+                    }
+                }
+                let first=parts.first().copied().unwrap_or((times.0,times.0));
+                if first==times && parts.len()==1 {continue;}
+                if updates.len()>=MAX_GROUP_ITEMS || parts.len().saturating_sub(1)>capacity.saturating_sub(fragments.len()) {return None;}
+                updates.insert(key,first);
+                fragments.extend(parts.into_iter().skip(1).map(|part|(key,part)));
+            }
+        }
+        (!updates.is_empty()).then_some((updates,fragments))
+    }
+    fn apply_range_edit(&mut self,extract:bool) {
+        let Some((updates,fragments))=self.range_edit_plan(extract) else {return;};
+        let at=self.range.expect("validated range").0;
+        let mut changes=Vec::new();
+        self.transport.pause();
+        for (key,times) in updates {
+            let e=&self.timeline.lanes[key.0].events[key.1];
+            let old=if times==(e.start,e.end) {self.local_times.remove(&key)}else{self.local_times.insert(key,times)};
+            changes.push(Undo::Item(key,old,self.local_values.get(&key).copied()));
+        }
+        for (key,times) in fragments {
+            let lane=self.committed_lane(key);
+            self.append_fragment(key,times,lane,&mut changes);
+        }
+        self.push_undo(Undo::Group(changes));
+        self.clear_range();
+        self.selected=None;
+        self.transport.seek(at);self.cursor=at;
     }
     fn overwrite_plan(&self,proposed:&BTreeMap<ItemKey,(usize,TimeRange)>)->Option<(BTreeMap<ItemKey,TimeRange>,Vec<(ItemKey,TimeRange)>)> {
         const EPS:f64=1e-9;
@@ -1191,6 +1248,8 @@ impl Browser {
             RANGE_CLEAR=>{self.clear_range();self.clear_group();},
             GROUP_TOGGLE=>self.toggle_group(),
             SPLIT_RANGE=>self.split_selected(),
+            LIFT_RANGE=>self.apply_range_edit(false),
+            EXTRACT_RANGE=>self.apply_range_edit(true),
             OVERLAP_TOGGLE=>{
                 if self.overwrite {self.overwrite=false;self.reject_overlap=false;}
                 else if self.ripple {self.ripple=false;self.overwrite=true;}
@@ -1372,8 +1431,11 @@ impl Browser {
         let split=self.split_target();
         let split_label=split.map_or_else(||"SET RANGE".to_string(),|(_,cut)|format!("SPLIT {cut:.2}"));
         let cue_or_split=if media_selected {(SPLIT_RANGE,split_label.as_str())}else{(10,"CUE -")};
-        for (i,(id,title)) in [(8,if self.transport.playing(){"PAUSE"}else{"PLAY"}),(9,"ADD CUE"),cue_or_split,(11,"CUE +"),(12,"UNDO"),(REDO,"REDO")].into_iter().enumerate(){
-            let enabled=match id{SPLIT_RANGE=>split.is_some(),10|11=>cue_selected&&!self.group_active(),12=>!self.undo.is_empty(),REDO=>!self.redo.is_empty(),_=>true};
+        let range_tools=media_selected && self.range.is_some() && !self.group_active();
+        let lift=if range_tools {(LIFT_RANGE,"LIFT RANGE")}else{(9,"ADD CUE")};
+        let extract=if range_tools {(EXTRACT_RANGE,"EXTRACT")}else{(11,"CUE +")};
+        for (i,(id,title)) in [(8,if self.transport.playing(){"PAUSE"}else{"PLAY"}),lift,cue_or_split,extract,(12,"UNDO"),(REDO,"REDO")].into_iter().enumerate(){
+            let enabled=match id{SPLIT_RANGE=>split.is_some(),LIFT_RANGE=>self.range_edit_plan(false).is_some(),EXTRACT_RANGE=>self.range_edit_plan(true).is_some(),10|11=>cue_selected&&!self.group_active(),12=>!self.undo.is_empty(),REDO=>!self.redo.is_empty(),_=>true};
             nodes.push(solid(id,[350+i as u16*107,510,102,40],title,if enabled{CONTROL}else{DARK},enabled,18,0));
         }
         let capture=pointer::capture_marker(self.scrub.as_ref().map(|_|Target(SCRUB))
@@ -1437,6 +1499,36 @@ fn main()->io::Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn lift_extract_and_gap_closing_are_track_local_and_atomic() {
+        let mut t=Timeline::new("Range edit".into(),"Seconds".into(),20.).unwrap();
+        t.edit_step=0.01;
+        t.typed_lane("Video A",vec![event(1.,9.,"A","Source",Kind::Block),event(11.,13.,"B","Source",Kind::Block)],TrackRole::Video).unwrap();
+        t.typed_lane("Video B",vec![event(4.,5.,"Other","Source",Kind::Block)],TrackRole::Video).unwrap();
+        let mut b=Browser::new(t);
+        b.selected=Some(Select::Event(0,0));b.range=Some((3.,6.));
+        let before=b.scene(1);before.validate().unwrap();
+        assert!(before.nodes.iter().any(|n|n.id==LIFT_RANGE && n.actionable));
+        assert!(before.nodes.iter().any(|n|n.id==EXTRACT_RANGE && n.actionable));
+        b.activate(LIFT_RANGE);
+        assert_eq!(b.event_times((0,0)),(1.,3.));assert_eq!(b.event_times((0,2)),(6.,9.));
+        assert_eq!(b.event_times((0,1)),(11.,13.));assert_eq!(b.event_times((1,0)),(4.,5.));
+        assert_eq!(b.fragment_sources[&(0,2)],(0,0));assert_eq!(b.undo.len(),1);
+        b.undo_edit();assert_eq!(b.event_times((0,0)),(1.,9.));assert!(!b.event_visible((0,2)));
+        b.redo_edit();assert!(b.event_visible((0,2)));b.undo_edit();
+        b.selected=Some(Select::Event(0,0));b.range=Some((3.,6.));b.activate(EXTRACT_RANGE);
+        assert_eq!(b.event_times((0,0)),(1.,3.));assert_eq!(b.event_times((0,3)),(3.,6.));
+        assert_eq!(b.event_times((0,1)),(8.,10.));assert_eq!(b.event_times((1,0)),(4.,5.));
+        assert_eq!(b.timeline.lanes[0].events[0].end,9.);assert_eq!(b.undo.len(),1);
+        assert!(!b.event_visible((0,2)));assert!(b.redo.is_empty());b.scene(2).validate().unwrap();
+        b.selected=Some(Select::Event(0,0));b.range=Some((6.,8.));
+        assert!(b.range_edit_plan(false).is_none());b.activate(EXTRACT_RANGE);
+        assert_eq!(b.event_times((0,1)),(6.,8.));assert_eq!(b.undo.len(),2);
+        b.undo_edit();assert_eq!(b.event_times((0,1)),(8.,10.));
+        b.undo_edit();assert_eq!(b.event_times((0,0)),(1.,9.));assert!(!b.event_visible((0,3)));
+        b.redo_edit();assert_eq!(b.event_times((0,3)),(3.,6.));b.scene(3).validate().unwrap();
+    }
 
     #[test]
     fn razor_split_keeps_identity_and_atomic_history() {
