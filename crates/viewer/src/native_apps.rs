@@ -3,7 +3,7 @@
 use crate::{
     DesktopCamera, Interaction, Model, PieceKind, WindowPiece, keyboard_desk::KeyboardDesk,
 };
-use crate::{camera_view::View, presentation::Presentation};
+use crate::{camera_view::View, presentation::Presentation, surface_scene::{self, SurfacePixels}};
 use bevy::{
     asset::RenderAssetUsages,
     prelude::*,
@@ -24,6 +24,8 @@ use std::{
 };
 use wyndlet_core::{APP_COUNT, AppId, Desktop, Mode, SizeLimits, groups::WindowSet, surface_pixel};
 use wyndlet_surface::metadata::Metadata;
+use wyndlet_surface::scene::{BackendKind, ConnectionKey, RasterBaseline, RasterDecision, RasterUpdate};
+pub(crate) use wyndlet_surface::scene::SurfaceKey;
 use wyndlet_surface::{Frame, HEIGHT, Input, Resolution, Update, WIDTH, multiplex::{PRIMARY, Reply as SurfaceReply, Request, SurfaceBook, SurfaceId, Message, read_message, write_request}};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -79,8 +81,13 @@ pub(crate) fn placeholder(failed: bool) -> Image {
     )
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct SurfaceKey { owner: AppId, epoch: u64, id: SurfaceId }
+fn connection(owner: AppId, epoch: u64) -> ConnectionKey {
+    ConnectionKey { backend: BackendKind::LocalProcess, source: owner.index() as u64 + 1, epoch }
+}
+
+fn surface_key(owner: AppId, epoch: u64, id: SurfaceId) -> SurfaceKey {
+    connection(owner, epoch).surface(u64::from(id), u64::from(id))
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct SurfacePress {
@@ -156,7 +163,8 @@ struct Worker {
 }
 
 impl Worker {
-    fn spawn(app: AppId) -> Result<Self, String> {
+    fn spawn(app: AppId, epoch: u64) -> Result<Self, String> {
+        let connection = connection(app, epoch);
         let path = executable(app)?;
         let (tx, commands) = mpsc::sync_channel(1);
         let (replies, rx) = mpsc::sync_channel(2);
@@ -165,7 +173,7 @@ impl Worker {
         let thread = thread::Builder::new()
             .name(format!("wyndlet-app-{app:?}"))
             .spawn(move || {
-                if let Err(error) = run_child(path, true, &signal, commands, &replies) {
+                if let Err(error) = run_child(path, connection, true, &signal, commands, &replies) {
                     if !signal.load(Ordering::Acquire) {
                         // Never block the supervisor on a closing renderer.
                         let _ = replies.try_send(Reply::Failed(error));
@@ -200,6 +208,7 @@ impl Drop for Worker {
 
 fn run_child(
     path: PathBuf,
+    connection: ConnectionKey,
     allow_auxiliary: bool,
     stop: &AtomicBool,
     commands: Receiver<Request>,
@@ -241,7 +250,7 @@ fn run_child(
             .map_err(|_| "viewer disconnected")?;
         let mut seq = 1_u32;
         let initial = Request { surface: PRIMARY, input: Input::Configure(Resolution::Standard) };
-        let mut book = SurfaceBook::new(allow_auxiliary);
+        let mut book = SurfaceBook::for_connection(connection, allow_auxiliary).map_err(|e| e.to_string())?;
         let mut pending = Some((initial, Instant::now() + TIMEOUT));
         write_request(&mut stdin, seq, initial).map_err(|e| e.to_string())?;
         loop {
@@ -311,7 +320,7 @@ fn run_child(
 
 enum ImageChange {
     Clear(bool),
-    Frame(Frame),
+    Frame(SurfacePixels),
 }
 
 // One raster/click queue per surface, one supervisor and one in-flight
@@ -337,12 +346,15 @@ struct SurfaceState {
     baseline_missing: bool,
     resyncs: u64,
     baseline_losses: u64,
+    pixel_revision: u64,
+    baseline: RasterBaseline,
 }
 
 impl SurfaceState {
     fn accepts_damage(&self) -> bool { !self.baseline_missing }
 
     fn lost_baseline(&mut self) {
+        self.baseline.invalidate();
         if !self.baseline_missing {
             self.baseline_losses = self.baseline_losses.saturating_add(1);
         }
@@ -351,7 +363,7 @@ impl SurfaceState {
 
     fn restored_baseline(&mut self) { self.baseline_missing = false; }
 
-    fn observe(&mut self, frame: Frame, event: bool) -> Option<ImageChange> {
+    fn observe(&mut self, frame: Frame, event: bool) -> std::io::Result<Option<RasterUpdate>> {
         if event {
             self.event_seq = frame.seq;
             self.event_updates = self.event_updates.saturating_add(1);
@@ -364,7 +376,13 @@ impl SurfaceState {
             Update::Damage(..) => self.damage_updates = self.damage_updates.saturating_add(1),
             Update::Unchanged => self.unchanged_updates = self.unchanged_updates.saturating_add(1),
         }
-        (!matches!(&frame.update, Update::Unchanged)).then_some(ImageChange::Frame(frame))
+        if matches!(&frame.update, Update::Unchanged) { return Ok(None); }
+        let revision = self.pixel_revision.checked_add(1).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "decoded raster revision exhausted")
+        })?;
+        let raster = RasterUpdate::new(revision, frame.size.raster_size(), frame.update)?;
+        self.pixel_revision = revision;
+        Ok(Some(raster))
     }
 
     fn next(&mut self, visible: bool, can_configure: bool, texture_available: bool) -> Option<Input> {
@@ -400,7 +418,8 @@ impl SurfaceState {
             last_payload: self.last_payload, full_updates: self.full_updates,
             damage_updates: self.damage_updates, unchanged_updates: self.unchanged_updates,
             total_payload: self.total_payload, event_seq: self.event_seq, event_updates: self.event_updates,
-            resyncs: self.resyncs, baseline_losses: self.baseline_losses, baseline_missing: self.baseline_missing }
+            resyncs: self.resyncs, baseline_losses: self.baseline_losses, baseline_missing: self.baseline_missing,
+            pixel_revision: self.pixel_revision, installed_revision: self.baseline.revision() }
     }
 }
 
@@ -504,9 +523,10 @@ impl Slot {
             changes.push((app, ImageChange::Clear(false)));
         }
         if self.worker.is_none() && mode != Mode::Closed && !self.failed {
-            match Worker::spawn(app) {
+            let epoch = self.epoch.checked_add(1).expect("application connection epoch exhausted");
+            match Worker::spawn(app, epoch) {
                 Ok(worker) => {
-                    self.epoch = self.epoch.checked_add(1).expect("application connection epoch exhausted");
+                    self.epoch = epoch;
                     self.worker = Some(worker);
                     self.inflight = Some(Request { surface: PRIMARY, input: Input::Configure(Resolution::Standard) });
                 }
@@ -545,6 +565,7 @@ impl Slot {
                     }
                     let target = if reply.surface == PRIMARY { Some(app) }
                         else { self.auxiliary.get(&reply.surface).and_then(|aux| aux.shell) };
+                    let key = surface_key(app, self.epoch, reply.surface);
                     let Some(state) = self.state_mut(reply.surface) else {
                         failure = Some("unbound auxiliary reply".into()); break;
                     };
@@ -565,8 +586,14 @@ impl Slot {
                         state.resyncs = state.resyncs.saturating_add(1);
                         recovery_arrived = true;
                     }
-                    if let Some(change) = state.observe(reply.frame, event) {
-                        if let Some(target) = target { changes.push((target, change)); }
+                    match state.observe(reply.frame, event) {
+                        Ok(Some(raster)) => {
+                            if let Some(target) = target {
+                                changes.push((target, ImageChange::Frame(SurfacePixels { key, raster })));
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(error) => { failure = Some(error.to_string()); break; }
                     }
                     if let Some(id) = reply.opened {
                         // A shared allocator, independent of process or wire ID.
@@ -697,7 +724,7 @@ impl NativeApps {
         if slot.pid.is_none() || slot.stopped || slot.failed { return None; }
         let state = if id == PRIMARY { &slot.primary }
             else { &slot.auxiliary.get(&id)?.state };
-        (state.seq != 0).then_some(SurfaceKey { owner: AppId::NATIVE[owner], epoch: slot.epoch, id })
+        (state.seq != 0).then_some(surface_key(AppId::NATIVE[owner], slot.epoch, id))
     }
     pub fn click(&mut self, press: SurfacePress) {
         // A click captured against a retired surface/connection must never
@@ -808,6 +835,8 @@ pub(crate) struct SurfaceReport {
     resyncs: u64,
     baseline_losses: u64,
     baseline_missing: bool,
+    pixel_revision: u64,
+    installed_revision: u64,
 }
 
 /// Use the longest projected horizontal and vertical edges, in physical
@@ -849,59 +878,15 @@ fn projected_extent(
     )
 }
 
-fn update_texture(image: &mut Image, frame: Frame) -> std::io::Result<()> {
-    let size = frame.size;
-    match frame.update {
-        Update::Full(pixels) => {
-            if pixels.len() != size.byte_len() {
-                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid full raster size"));
-            }
-            if image.texture_descriptor.size.width != size.width()
-                || image.texture_descriptor.size.height != size.height()
-            {
-                *image = Image::new(
-                    Extent3d {
-                        width: size.width(),
-                        height: size.height(),
-                        depth_or_array_layers: 1,
-                    },
-                    TextureDimension::D2,
-                    pixels,
-                    TextureFormat::Rgba8UnormSrgb,
-                    RenderAssetUsages::default(),
-                );
-            } else {
-                image.data = Some(pixels);
-            }
-        }
-        Update::Damage(rect, pixels) => {
-            if image.texture_descriptor.size.width != size.width()
-                || image.texture_descriptor.size.height != size.height()
-            {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "stale texture baseline",
-                ));
-            }
-            let dest = image.data.as_mut().ok_or_else(|| {
-                std::io::Error::new(std::io::ErrorKind::InvalidData, "missing texture baseline")
-            })?;
-            Frame::apply_damage(size, rect, &pixels, dest)?;
-        }
-        Update::Unchanged => {}
-    }
-    Ok(())
-}
-
-// The worker has already checked wire bounds and sequence numbers. Only
-// local texture-baseline failures are repairable; malformed IPC still stops
-// the connection at the supervisor. Ignore deltas until a full raster lands.
-fn apply_surface_frame(state: &mut SurfaceState, image: &mut Image, frame: Frame) -> std::io::Result<()> {
-    let full = matches!(&frame.update, Update::Full(_));
-    if !full && !state.accepts_damage() { return Ok(()); }
-    match update_texture(image, frame) {
-        Ok(()) => {
-            if full { state.restored_baseline(); }
+// Wire validation remains in the supervisor. This neutral sink tracks
+// installed raster revisions separately from the app's command/event counters.
+fn apply_surface_frame(state: &mut SurfaceState, image: &mut Image, raster: RasterUpdate) -> std::io::Result<()> {
+    match surface_scene::install(&mut state.baseline, image, raster) {
+        Ok(RasterDecision::Apply) => { state.restored_baseline(); Ok(()) }
+        Ok(RasterDecision::IgnoreStale) => Ok(()),
+        Ok(RasterDecision::NeedFull) => {
+            if state.accepts_damage() { *image = placeholder(false); }
+            state.lost_baseline();
             Ok(())
         }
         Err(error) => {
@@ -952,21 +937,29 @@ pub(crate) fn update(
     for (index, owner) in AppId::NATIVE.into_iter().enumerate() {
         let changes = apps.0[index].poll(owner, &mut model.0, &policy, &mut free);
         for (app, change) in changes {
-            let Some(texture) = textures.iter().find(|texture| texture.0 == app) else { continue; };
-            if let Some(mut image) = images.get_mut(&texture.1) {
-                match change {
-                    ImageChange::Clear(failed) => *image = placeholder(failed),
-                    ImageChange::Frame(frame) => {
-                        let Some(state) = apps.surface_mut(app) else { continue; };
-                        if let Err(error) = apply_surface_frame(state, &mut image, frame) {
-                            eprintln!("Wyndlet {app:?}: {error}; requesting full baseline");
-                        }
+            match change {
+                ImageChange::Clear(failed) => {
+                    if let Some(texture) = textures.iter().find(|texture| texture.0 == app) {
+                        if let Some(mut image) = images.get_mut(&texture.1) { *image = placeholder(failed); }
                     }
                 }
-            } else if matches!(change, ImageChange::Frame(_)) {
-                // Dropping even one validated update invalidates the local
-                // baseline. Defer resync until the scene owns the asset again.
-                if let Some(state) = apps.surface_mut(app) { state.lost_baseline(); }
+                ImageChange::Frame(pixels) => {
+                    // A queued frame may precede a retirement/failure in the
+                    // same drain batch. Never apply it to the next incarnation.
+                    if !pixels.matches(apps.key(app)) { continue; }
+                    let Some(state) = apps.surface_mut(app) else { continue; };
+                    let image = textures.iter().find(|texture| texture.0 == app)
+                        .and_then(|texture| images.get_mut(&texture.1));
+                    if let Some(mut image) = image {
+                        if let Err(error) = apply_surface_frame(state, &mut image, pixels.raster) {
+                            eprintln!("Wyndlet {app:?}: {error}; requesting full baseline");
+                        }
+                    } else {
+                        // Dropping a validated update invalidates the local
+                        // baseline; defer resync until the asset exists again.
+                        state.lost_baseline();
+                    }
+                }
             }
         }
     }
@@ -1006,23 +999,23 @@ mod tests {
     #[test]
     fn lost_cpu_pixels_recover_from_full_then_accept_next_delta() {
         use wyndlet_surface::DamageRect;
-        let size = Resolution::Standard;
+        let size = Resolution::Standard.raster_size();
         let mut state = SurfaceState { seq: 1, ..default() };
         let mut image = placeholder(false);
-        image.data = None;
-        let patch = || Frame { seq: 2, size, update: Update::Damage(DamageRect {
+        let full = |revision| RasterUpdate::new(revision, size, Update::Full(vec![23; size.byte_len()])).unwrap();
+        let patch = |revision| RasterUpdate::new(revision, size, Update::Damage(DamageRect {
             x: 1, y: 0, width: 1, height: 1,
-        }, vec![9, 8, 7, 255]) };
-        assert!(apply_surface_frame(&mut state, &mut image, patch()).is_err());
+        }, vec![9, 8, 7, 255])).unwrap();
+        apply_surface_frame(&mut state, &mut image, full(1)).unwrap();
+        image.data = None;
+        assert!(apply_surface_frame(&mut state, &mut image, patch(2)).is_err());
         assert_eq!(state.baseline_losses, 1);
         let placeholder_pixels = image.data.clone();
-        assert!(apply_surface_frame(&mut state, &mut image, patch()).is_ok());
+        assert!(apply_surface_frame(&mut state, &mut image, patch(3)).is_ok());
         assert_eq!(image.data, placeholder_pixels);
-        apply_surface_frame(&mut state, &mut image, Frame {
-            seq: 3, size, update: Update::Full(vec![23; size.byte_len()]),
-        }).unwrap();
+        apply_surface_frame(&mut state, &mut image, full(4)).unwrap();
         assert!(state.accepts_damage());
-        apply_surface_frame(&mut state, &mut image, patch()).unwrap();
+        apply_surface_frame(&mut state, &mut image, patch(5)).unwrap();
         assert_eq!(&image.data.as_ref().unwrap()[4..8], &[9, 8, 7, 255]);
         assert_eq!(&image.data.as_ref().unwrap()[..4], &[23; 4]);
     }
@@ -1046,12 +1039,15 @@ mod tests {
     fn unsolicited_frames_do_not_advance_the_command_counter() {
         let mut state = SurfaceState::default();
         let size = Resolution::Standard;
-        let _ = state.observe(Frame { seq: 7, size, update: Update::Full(vec![0; size.byte_len()]) }, false);
-        let _ = state.observe(Frame { seq: 1, size, update: Update::Full(vec![1; size.byte_len()]) }, true);
+        let first = state.observe(Frame { seq: 7, size, update: Update::Full(vec![0; size.byte_len()]) }, false).unwrap().unwrap();
+        let event = state.observe(Frame { seq: 1, size, update: Update::Full(vec![1; size.byte_len()]) }, true).unwrap().unwrap();
+        assert_eq!(first.revision(), 1);
+        assert_eq!(event.revision(), 2);
         assert_eq!(state.seq, 7);
         assert_eq!(state.event_seq, 1);
         assert_eq!(state.report().event_updates, 1);
-        let _ = state.observe(Frame { seq: 8, size, update: Update::Unchanged }, false);
+        assert!(state.observe(Frame { seq: 8, size, update: Update::Unchanged }, false).unwrap().is_none());
+        assert_eq!(state.pixel_revision, 2);
         assert_eq!(state.seq, 8);
         assert_eq!(state.event_seq, 1);
     }
@@ -1137,7 +1133,7 @@ mod tests {
         let app = AppId::Minesweeper;
         let key = apps.key(app).unwrap();
         assert!(apps.enqueue_input(app, key, &[Input::Focus(true), Input::Text('n')]));
-        assert!(!apps.enqueue_input(app, SurfaceKey { epoch: 1, ..key }, &[Input::Text('f')]));
+        assert!(!apps.enqueue_input(app, SurfaceKey { connection: ConnectionKey { epoch: 1, ..key.connection }, ..key }, &[Input::Text('f')]));
         assert!(!apps.enqueue_input(app, key, &[Input::Text('a'); MAX_CLICKS]));
         apps.cancel_input(app, key);
         let state = apps.surface_mut(app).unwrap();
@@ -1172,33 +1168,18 @@ mod tests {
     #[test]
     fn image_baseline_changes_density_and_applies_delta() {
         use wyndlet_surface::DamageRect;
-        let size = Resolution::Double;
+        let size = Resolution::Double.raster_size();
         let mut image = placeholder(false);
-        let patch = || Frame {
-            seq: 2,
-            size,
-            update: Update::Damage(
-                DamageRect {
-                    x: 10,
-                    y: 4,
-                    width: 1,
-                    height: 1,
-                },
-                vec![1, 2, 3, 255],
-            ),
-        };
-        assert!(update_texture(&mut image, patch()).is_err());
-        update_texture(
-            &mut image,
-            Frame {
-                seq: 1,
-                size,
-                update: Update::Full(vec![0; size.byte_len()]),
-            },
-        )
-        .unwrap();
+        let mut state = SurfaceState::default();
+        let patch = |revision| RasterUpdate::new(revision, size, Update::Damage(DamageRect {
+            x: 10, y: 4, width: 1, height: 1,
+        }, vec![1, 2, 3, 255])).unwrap();
+        apply_surface_frame(&mut state, &mut image, patch(1)).unwrap();
+        assert!(!state.accepts_damage());
+        apply_surface_frame(&mut state, &mut image,
+            RasterUpdate::new(2, size, Update::Full(vec![0; size.byte_len()])).unwrap()).unwrap();
         assert_eq!(image.texture_descriptor.size.width, 960);
-        update_texture(&mut image, patch()).unwrap();
+        apply_surface_frame(&mut state, &mut image, patch(3)).unwrap();
         let offset = (4 * 960 + 10) * 4;
         let data = image.data.as_ref().unwrap();
         assert_eq!(&data[offset..offset + 4], &[1, 2, 3, 255]);

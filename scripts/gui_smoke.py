@@ -1141,7 +1141,9 @@ class DesktopSmoke:
         self.screenshot('12-native-timed-animation', regions=[content_region(idle, 4)])
         after = self.wait('autonomous pixels without new commands', lambda t:
                           t['nativeApps'][0][0] == eye_pid and t['nativeApps'][0][1] == ack and
-                          t['nativeSurfaces'][0]['eventUpdates'] >= events + 3)
+                          t['nativeSurfaces'][0]['eventUpdates'] >= events + 3 and
+                          t['nativeSurfaces'][0]['installedRevision'] == t['nativeSurfaces'][0]['pixelRevision'] and
+                          t['nativeSurfaces'][0]['pixelRevision'] > idle['nativeSurfaces'][0]['pixelRevision'])
         # The event counter, not a single screenshot, establishes input-free progress.
         self.screenshot('13-native-timed-animation-later', regions=[content_region(after, 4)])
         self.command('mousedown', '1', 'mouseup', '1')
@@ -1174,6 +1176,8 @@ class DesktopSmoke:
                              t['nativeConnections'] == before['nativeConnections'] and
                              t['nativeSurfaces'][1]['resyncs'] == before['nativeSurfaces'][1]['resyncs'] + 1 and
                              not t['nativeSurfaces'][1]['baselineMissing'] and
+                             t['nativeSurfaces'][1]['installedRevision'] == t['nativeSurfaces'][1]['pixelRevision'] and
+                             t['nativeSurfaces'][1]['pixelRevision'] > before['nativeSurfaces'][1]['pixelRevision'] and
                              state_of(t, 5)['pose'] == state_of(before, 5)['pose'])
         after_image = self.screenshot('16-native-after-resync', regions=[content_region(refreshed, 5)])
         if changed_pixels(before_image.crop(region), after_image.crop(region)) > .02:

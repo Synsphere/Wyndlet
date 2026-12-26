@@ -151,3 +151,9 @@ Run the native preview with recording enabled. Capture focused Minesweeper with 
 - [ ] Run the lightweight native-protocol job and display-free smoke; verify Resync returns the exact last published raster at both densities, including interleaved timed events and auxiliary surfaces, without invoking app input or changing metadata.
 - [ ] Exercise a missing local pixel baseline and confirm subsequent deltas are suppressed until a full frame arrives. Malformed or out-of-order IPC must still terminate that connection.
 - [ ] Use F10 on focused Minesweeper with a changed board; verify the same PID/epoch, geometry and game pixels. In the isolated native preview, crash Xeyes, focus its failed shell and use Shift+F10. Verify a fresh PID and epoch without moving the primary window or restarting Minesweeper. Retain actual PNGs, recording, trace, commit and backend. See [M3.8](m3-recovery.md).
+
+### M3.9 decoded surface boundary
+
+- [ ] Run the shared lifecycle and raster tests with distinct backend/source/epoch/incarnation keys, parent retirement, arbitrary bounded extents, malformed damage and missing revisions.
+- [ ] Run the viewer texture ingress tests for an arbitrary non-native size and full refresh after a revision gap.
+- [ ] Rerun the real native preview and confirm that autonomous animation and F10 full refresh advance installed pixel revisions without PID changes or game reset. Preserve actual screenshots, MP4 and trace. See [M3.9](m3-surface-interface.md).

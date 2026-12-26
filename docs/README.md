@@ -38,3 +38,5 @@ Historical plans reconstruct the initial design discussion and its assumptions, 
 - [M3.7 asynchronous native events](m3-async-events.md) — app-owned timers, ordered event/reply streams, backpressure, validation and qualification.
 
 - [M3.8 surface refresh and recovery](m3-recovery.md) — full-baseline resync, epoch-safe restart, lightweight native-protocol CI and evidence requirements.
+
+- [M3.9 decoded surface boundary](m3-surface-interface.md) — transport-neutral lifecycle validation, decoded raster dimensions/revisions, common texture installation and adapter integration limits.

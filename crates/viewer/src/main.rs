@@ -11,6 +11,7 @@ mod pointer;
 mod presentation;
 mod session_layout;
 mod spatial_guides;
+mod surface_scene;
 mod theme;
 
 use bevy::{

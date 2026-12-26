@@ -5,6 +5,7 @@ use std::io::{self, Read, Write};
 
 pub mod multiplex;
 pub mod metadata;
+pub mod scene;
 
 pub const WIDTH: u32 = 480;
 pub const HEIGHT: u32 = 280;
@@ -35,6 +36,9 @@ impl Resolution {
     }
     pub const fn byte_len(self) -> usize {
         self.width() as usize * self.height() as usize * 4
+    }
+    pub fn raster_size(self) -> scene::RasterSize {
+        scene::RasterSize::new(self.width(), self.height()).expect("fixed native resolution")
     }
     fn from_dimensions(width: u32, height: u32) -> io::Result<Self> {
         for resolution in [Self::Standard, Self::Double] {
@@ -192,20 +196,7 @@ impl DamageRect {
         }
     }
     fn byte_len(self, size: Resolution) -> io::Result<usize> {
-        if self.width == 0
-            || self.height == 0
-            || self
-                .x
-                .checked_add(self.width)
-                .is_none_or(|x| x > size.width())
-            || self
-                .y
-                .checked_add(self.height)
-                .is_none_or(|y| y > size.height())
-        {
-            return Err(invalid("damage outside negotiated surface"));
-        }
-        Ok(self.width as usize * self.height as usize * 4)
+        size.raster_size().damage_len(self)
     }
 }
 
@@ -239,17 +230,7 @@ impl Frame {
         pixels: &[u8],
         dest: &mut [u8],
     ) -> io::Result<()> {
-        let length = rect.byte_len(size)?;
-        if pixels.len() != length || dest.len() != size.byte_len() {
-            return Err(invalid("damage buffer length mismatch"));
-        }
-        let stride = size.width() as usize * 4;
-        let row_bytes = rect.width as usize * 4;
-        for (row, patch) in pixels.chunks_exact(row_bytes).enumerate() {
-            let offset = (rect.y as usize + row) * stride + rect.x as usize * 4;
-            dest[offset..offset + row_bytes].copy_from_slice(patch);
-        }
-        Ok(())
+        size.raster_size().apply_damage(rect, pixels, dest)
     }
 
     /// Enforce stream semantics beyond message-level bounds. A Configure is

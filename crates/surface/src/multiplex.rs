@@ -6,6 +6,7 @@
 use super::{Frame, Input, Resolution, Update, difference, invalid, read_frame, read_input, write_frame, write_input};
 use std::{collections::BTreeMap, io::{self, Read, Write}};
 use crate::metadata::{Metadata, read_metadata, write_metadata};
+use crate::scene::{BackendKind, ConnectionKey, SurfaceKey, SurfaceTree};
 
 const MAGIC: [u8; 4] = *b"WYM7";
 const EVENT_MAGIC: [u8; 4] = *b"WYE7";
@@ -99,26 +100,47 @@ pub fn read_reply(reader: impl Read) -> io::Result<Reply> {
 /// Supervisor-side connection state. Validation is transactional: an invalid
 /// message cannot introduce a new surface or advance any surface baseline.
 pub struct SurfaceBook {
-    live: BTreeMap<SurfaceId, Option<Resolution>>,
-    highest: SurfaceId,
-    parents: BTreeMap<SurfaceId, SurfaceId>,
-    metadata: BTreeMap<SurfaceId, Metadata>,
-    allow_auxiliary: bool,
+    connection: ConnectionKey,
+    live: SurfaceTree<WireSurface>,
     next_event: u32,
 }
 
+#[derive(Default)]
+struct WireSurface {
+    resolution: Option<Resolution>,
+    metadata: Option<Metadata>,
+}
+
 impl SurfaceBook {
+    /// Standalone protocol verifier; actual supervisors use for_connection
+    /// with a host-assigned identity and epoch.
     pub fn new(allow_auxiliary: bool) -> Self {
-        Self { live: BTreeMap::from([(PRIMARY, None)]), highest: PRIMARY, parents: BTreeMap::new(), metadata: BTreeMap::new(), allow_auxiliary, next_event: 1 }
+        Self::for_connection(ConnectionKey { backend: BackendKind::LocalProcess, source: 1, epoch: 1 }, allow_auxiliary)
+            .expect("fixed standalone connection")
+    }
+
+    pub fn for_connection(connection: ConnectionKey, allow_auxiliary: bool) -> io::Result<Self> {
+        if connection.backend != BackendKind::LocalProcess {
+            return Err(invalid("native wire requires a local process connection"));
+        }
+        let capacity = if allow_auxiliary { MAX_AUXILIARY + 1 } else { 1 };
+        let mut live = SurfaceTree::new(connection, capacity)?;
+        live.open(connection.surface(u64::from(PRIMARY), u64::from(PRIMARY)), None, WireSurface::default())?;
+        Ok(Self { connection, live, next_event: 1 })
+    }
+
+    fn key(&self, id: SurfaceId) -> SurfaceKey {
+        self.connection.surface(u64::from(id), u64::from(id))
     }
 
     pub fn check_request(&self, request: Request) -> io::Result<()> {
-        let previous = self.live.get(&request.surface).ok_or_else(|| invalid("unknown or retired surface"))?;
+        let key = self.key(request.surface);
+        let previous = self.live.get(key).ok_or_else(|| invalid("unknown or retired surface"))?;
         match request.input {
             Input::CloseSurface if request.surface == PRIMARY => Err(invalid("cannot close primary via surface command")),
-            Input::CloseSurface if self.parents.values().any(|&parent| parent == request.surface) => Err(invalid("retire descendants first")),
-            Input::Configure(_) | Input::CloseSurface => Ok(()),
-            _ if previous.is_none() => Err(invalid("Configure required before surface input")),
+            Input::CloseSurface => self.live.check_retire(key),
+            Input::Configure(_) => Ok(()),
+            _ if previous.resolution.is_none() => Err(invalid("Configure required before surface input")),
             _ => Ok(()),
         }
     }
@@ -128,22 +150,21 @@ impl SurfaceBook {
         if reply.surface != request.surface || reply.frame.seq != seq {
             return Err(invalid("reply addressed to wrong surface or sequence"));
         }
-        let previous = self.live[&request.surface];
+        let key = self.key(request.surface);
+        let previous = self.live.get(key).expect("checked request");
         if request.input == Input::CloseSurface {
             if reply.metadata.is_some() || reply.opened.is_some() || !matches!(&reply.frame.update, Update::Unchanged)
-                || reply.frame.size != previous.unwrap_or_default() {
+                || reply.frame.size != previous.resolution.unwrap_or_default() {
                 return Err(invalid("invalid surface close acknowledgement"));
             }
-            self.live.remove(&request.surface);
-            self.parents.remove(&request.surface);
-            self.metadata.remove(&request.surface);
+            self.live.retire(key)?;
             return Ok(());
         }
-        reply.frame.validate_reply(seq, request.input, previous)?;
+        reply.frame.validate_reply(seq, request.input, previous.resolution)?;
         match (&reply.metadata, request.input) {
             (Some(metadata), Input::Configure(_)) => {
                 metadata.validate()?;
-                if self.metadata.get(&request.surface).is_some_and(|old| old != metadata) {
+                if previous.metadata.as_ref().is_some_and(|old| old != metadata) {
                     return Err(invalid("metadata changed during surface lifetime"));
                 }
             }
@@ -152,17 +173,19 @@ impl SurfaceBook {
             (None, _) => {}
         }
         if let Some(id) = reply.opened {
-            if !self.allow_auxiliary || self.live.len() > MAX_AUXILIARY
-                || id <= self.highest || !matches!(request.input, Input::Left(..) | Input::Right(..) | Input::Text(_) | Input::Key { pressed: true, .. }) {
+            if !matches!(request.input, Input::Left(..) | Input::Right(..) | Input::Text(_) | Input::Key { pressed: true, .. }) {
                 return Err(invalid("invalid auxiliary announcement"));
             }
+            self.live.check_open(self.key(id), Some(key))?;
         }
-        if let Some(metadata) = &reply.metadata { self.metadata.insert(request.surface, metadata.clone()); }
-        self.live.insert(request.surface, Some(reply.frame.size));
+        // All fallible message checks precede mutations. The directory's
+        // parent/capacity/incarnation checks are shared with other adapters.
+        let state = self.live.get_mut(key).expect("checked request");
+        if let Some(metadata) = &reply.metadata { state.metadata = Some(metadata.clone()); }
+        state.resolution = Some(reply.frame.size);
         if let Some(id) = reply.opened {
-            self.live.insert(id, None);
-            self.parents.insert(id, request.surface);
-            self.highest = id;
+            let child = self.key(id);
+            self.live.open(child, Some(key), WireSurface::default()).expect("checked announcement");
         }
         Ok(())
     }
@@ -173,27 +196,25 @@ impl SurfaceBook {
         if event.frame.seq != self.next_event || event.metadata.is_some() {
             return Err(invalid("invalid event sequence or metadata"));
         }
-        if self.live.get(&event.surface).copied().flatten() != Some(event.frame.size) {
+        let key = self.key(event.surface);
+        if self.live.get(key).and_then(|state| state.resolution) != Some(event.frame.size) {
             return Err(invalid("event for unknown, unconfigured or retired surface"));
         }
         if event.opened.is_none() && matches!(&event.frame.update, Update::Unchanged) {
             return Err(invalid("empty unsolicited event"));
         }
         if let Some(id) = event.opened {
-            if event.surface != PRIMARY || !self.allow_auxiliary || self.live.len() > MAX_AUXILIARY || id <= self.highest {
-                return Err(invalid("invalid unsolicited auxiliary announcement"));
-            }
+            if event.surface != PRIMARY { return Err(invalid("invalid unsolicited auxiliary announcement")); }
+            self.live.check_open(self.key(id), Some(key))?;
         }
         let next = self.next_event.checked_add(1).ok_or_else(|| invalid("event sequence exhausted"))?;
         if let Some(id) = event.opened {
-            self.live.insert(id, None);
-            self.parents.insert(id, event.surface);
-            self.highest = id;
+            let child = self.key(id);
+            self.live.open(child, Some(key), WireSurface::default()).expect("checked announcement");
         }
         self.next_event = next;
         Ok(())
     }
-
 }
 
 #[derive(Default)]
