@@ -114,6 +114,22 @@ fn xeyes_resumes_autonomous_updates_after_reconnect() {
     app.finish();
 }
 
+// A preview worker can finish between two reads, including while the
+// viewer is detached. Compare fully settled scenes, not transient status.
+fn settle_mediaslide_previews(stream: &mut TcpStream, mut current: scene::Scene) -> scene::Scene {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while let Some(status) = current.nodes.iter().find(|node| node.id == scene::POLL_NODE) {
+        assert!(!status.actionable && status.label.starts_with("PREVIEWS - "), "unexpected autonomous state: {}", status.label);
+        assert!(Instant::now() < deadline, "MediaSlide preview worker did not settle");
+        thread::sleep(Duration::from_millis(25));
+        let revision = current.revision;
+        scene::write_command(&mut *stream, scene::Command { revision, node: scene::POLL_NODE }).unwrap();
+        current = scene::read_scene(&mut *stream).unwrap();
+        assert_eq!(current.revision, revision + 1);
+    }
+    current
+}
+
 #[test]
 fn mediaslide_reconnect_retains_selected_view_and_directory() {
     let directory = temporary();
@@ -131,6 +147,7 @@ fn mediaslide_reconnect_retains_selected_view_and_directory() {
         scene::write_command(&mut first, command).unwrap();
         current = scene::read_scene(&mut first).unwrap();
     }
+    current = settle_mediaslide_previews(&mut first, current);
     assert!(current.nodes.iter().any(|node| node.label.to_ascii_uppercase().contains("CHILD")));
     assert!(current.groups.iter().any(|group| group.id == 1000 && group.angles == [0,12,0]));
     detach(first);
@@ -138,6 +155,7 @@ fn mediaslide_reconnect_retains_selected_view_and_directory() {
     scene::write_command(&mut second, scene::Command::INITIAL).unwrap();
     let restored = scene::read_scene(&mut second).unwrap();
     assert_eq!(restored.revision, 1);
+    let restored = settle_mediaslide_previews(&mut second, restored);
     assert_eq!(restored.nodes, current.nodes);
     assert_eq!(restored.groups, current.groups);
     detach(second);

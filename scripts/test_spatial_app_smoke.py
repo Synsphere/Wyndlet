@@ -3,7 +3,7 @@ import struct
 import tempfile
 import unittest
 from pathlib import Path
-from spatial_app_smoke import HEAD, NODE, NODE2, GROUP, decode, fixture, placed_corners
+from spatial_app_smoke import HEAD, NODE, NODE2, GROUP, POLL_NODE, decode, fixture, placed_corners, settle_previews
 
 
 def valid_node(id_=1, *, w=100, yaw=0, elevation=0, iw=0, ih=0):
@@ -25,6 +25,31 @@ def scene2(groups,nodes):
 
 
 class SpatialWireTests(unittest.TestCase):
+    def test_preview_poll_waits_for_advertised_completion(self):
+        pending = {POLL_NODE: {'label': 'PREVIEWS - PAGE 1/1', 'action': False}}
+        ready = {101: {'image': (1, 1, b'\x01\x02\x03\xff')}}
+        calls = []
+
+        def exchange(revision, node):
+            calls.append((revision, node))
+            return revision + 1, pending if revision == 1 else ready, {}
+
+        result = settle_previews((1, pending, {}), exchange, delay=0)
+        self.assertEqual(calls, [(1, POLL_NODE), (2, POLL_NODE)])
+        self.assertEqual(result, (3, ready, {}))
+        self.assertEqual(settle_previews(result, exchange, delay=0), result)
+        self.assertEqual(len(calls), 2)
+
+    def test_preview_poll_rejects_timeout_actionable_and_stale(self):
+        pending = {POLL_NODE: {'label': 'PREVIEWS - PAGE 1/1', 'action': False}}
+        with self.assertRaisesRegex(RuntimeError, 'deadline'):
+            settle_previews((1, pending, {}), lambda *_: self.fail('expired poll'), timeout=0)
+        with self.assertRaisesRegex(RuntimeError, 'uncorrelated'):
+            settle_previews((1, pending, {}), lambda *_: (1, pending, {}), delay=0)
+        pending[POLL_NODE]['action'] = True
+        with self.assertRaisesRegex(RuntimeError, 'actionable'):
+            settle_previews((1, pending, {}), lambda *_: self.fail('invalid poll'), delay=0)
+
     def test_real_depth_and_preview(self):
         revision, nodes = decode(io.BytesIO(HEAD.pack(b'WYS1',4,1)+valid_node(iw=2,ih=3)))
         self.assertEqual(revision,4)

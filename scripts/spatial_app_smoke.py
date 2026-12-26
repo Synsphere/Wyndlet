@@ -4,9 +4,12 @@ import argparse
 import io
 import math
 import os
+import queue
 import struct
 import subprocess
 import tempfile
+import threading
+import time
 import zlib
 from pathlib import Path
 
@@ -130,23 +133,88 @@ def fixture(root):
         (root/f'file-{i}.txt').write_text('synthetic fixture', encoding='utf-8')
 
 
+POLL_NODE = 0xffffffff
+
+
+def settle_previews(snapshot, exchange, *, timeout=20, delay=0.025):
+    """Wait only for advertised asynchronous preview work, not arbitrary sleeps."""
+    deadline = time.monotonic() + timeout
+    while True:
+        revision, nodes, _ = snapshot
+        status = nodes.get(POLL_NODE)
+        if status is None or not status['label'].startswith('PREVIEWS - '):
+            return snapshot
+        if status['action']:
+            raise RuntimeError('preview polling sentinel must not be actionable')
+        if time.monotonic() >= deadline:
+            raise RuntimeError('preview worker did not settle before deadline')
+        time.sleep(delay)
+        snapshot = exchange(revision, POLL_NODE)
+        if snapshot[0] != revision + 1:
+            raise RuntimeError('uncorrelated preview poll revision')
+
+
 def run(binary, root):
     # Initial thumbs, select PNG, slide, list, details, page forward/back,
     # select Album, enter it, go up again. Request revisions are exact.
     ids = [0,101,4,1,2,7,6,100,8,5,4,12,100,12]
-    wire = b''.join(command(i, node) for i, node in enumerate(ids))
-    proc = subprocess.run([str(binary), '--root', str(root)], input=wire, capture_output=True, timeout=40, check=True)
-    stream = io.BytesIO(proc.stdout)
     scenes = []
     hierarchies = []
-    for expected in range(1,len(ids)+1):
-        revision, nodes, groups = decode(stream,with_groups=True)
-        if revision != expected:
+    # Do not batch commands: the preview worker is asynchronous, and the
+    # next request must refer to the actual most recently received scene.
+    proc = subprocess.Popen([str(binary), '--root', str(root)],
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    replies = queue.Queue(maxsize=2)
+
+    def read_replies():
+        try:
+            while proc.stdout.peek(1):
+                replies.put(decode(proc.stdout, with_groups=True))
+            replies.put(None)
+        except Exception as exc:
+            replies.put(exc)
+
+    threading.Thread(target=read_replies, daemon=True).start()
+
+    def reply(timeout=8):
+        try:
+            result = replies.get(timeout=timeout)
+        except queue.Empty as exc:
+            raise RuntimeError('spatial child response timed out') from exc
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    def exchange(revision, node):
+        proc.stdin.write(command(revision, node))
+        proc.stdin.flush()
+        result = reply()
+        if result is None or result[0] != revision + 1:
             raise RuntimeError('uncorrelated scene revision')
-        scenes.append(nodes)
-        hierarchies.append(groups)
-    if stream.read(1):
-        raise RuntimeError('unexpected trailing spatial bytes')
+        return result
+
+    try:
+        revision = 0
+        for node in ids:
+            snapshot = exchange(revision, node)
+            snapshot = settle_previews(snapshot, exchange)
+            revision, nodes, groups = snapshot
+            scenes.append(nodes)
+            hierarchies.append(groups)
+        proc.stdin.close()
+        if reply() is not None:
+            raise RuntimeError('unexpected trailing spatial bytes')
+        if proc.wait(timeout=8) != 0:
+            raise RuntimeError('spatial child exited unsuccessfully')
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=8)
+        if not proc.stdin.closed:
+            proc.stdin.close()
+        proc.stdout.close()
+    # Require actual PNG pixels after settling; a placeholder or absent
+    # image is still a hard failure, not an accepted asynchronous state.
     if not scenes[0][101]['image'][2] or not scenes[2][21]['image'][2]:
         raise RuntimeError('missing real PNG previews')
     if not any(n['yaw'] for n in scenes[2].values()):
