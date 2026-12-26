@@ -114,7 +114,8 @@ impl Kind {
         }
     }
 }
-#[derive(Clone, Debug, serde::Serialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Event { start: f64, end: f64, title: String, detail: String, kind: Kind, transferable: bool }
 #[derive(Clone,Copy,Debug,PartialEq,Eq,serde::Serialize)]
 enum TrackRole { Fixed, Midi, Audio, Video }
@@ -337,7 +338,7 @@ type ItemKey = (usize,usize);
 type TimeRange = (f64,f64);
 // Source timestamps, parameter values and provenance remain immutable.
 // Store timing, value and destination overrides in atomic history records.
-#[derive(Clone,Debug)]
+#[derive(Clone,Debug,serde::Serialize,serde::Deserialize)]
 enum Undo { CueLane(usize,Vec<Event>), Item(ItemKey,Option<TimeRange>,Option<Kind>), Track(ItemKey,Option<usize>), Group(Vec<Undo>) }
 const GROUP_TOGGLE:u32=17;
 const OVERLAP_TOGGLE:u32=18;

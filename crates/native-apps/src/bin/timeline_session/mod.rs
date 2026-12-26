@@ -1,11 +1,14 @@
 //! Source-projection-bound recovery for explicitly selected local edit sessions.
-//! Only committed state is persisted; transient drag state and history are not.
+//! Committed state and bounded Undo/Redo history are persisted; transient interaction state is not.
 use super::*;
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 
 const SCHEMA: &str = "wyndlet.timeline-session.v1";
 const SLOTS: [&str; 2] = ["snapshot-a.json", "snapshot-b.json"];
+const MAX_HISTORY: usize = 32;
+const MAX_HISTORY_RECORDS: usize = 16_448;
+const MAX_HISTORY_DEPTH: usize = 16;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -18,6 +21,10 @@ struct Snapshot {
     values: Vec<(ItemKey, Kind)>,
     lanes: Vec<(ItemKey, usize)>,
     cues: Option<Vec<f64>>,
+    #[serde(default)]
+    undo: Vec<Undo>,
+    #[serde(default)]
+    redo: Vec<Undo>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -55,6 +62,68 @@ fn decode(path: &Path) -> io::Result<Snapshot> {
     serde_json::from_str(&envelope.payload).map_err(json_error)
 }
 
+fn valid_history_kind(original: Kind, candidate: Kind) -> bool {
+    match (original,candidate) {
+        (Kind::Note(_),Kind::Note(p)) => p<=127,
+        (Kind::Gain(_),Kind::Gain(v)) => (-96. ..=12.).contains(&v),
+        (Kind::Balance(_),Kind::Balance(v)) => (-1. ..=1.).contains(&v),
+        (Kind::Zoom(_),Kind::Zoom(v)) => (2f64.powi(-8)..=2f64.powi(24)).contains(&v),
+        _ => false,
+    }
+}
+
+// History is executable state: validate every key and inverse before making
+// it available to Undo/Redo. Bound recursion and total records independently
+// of the enclosing snapshot byte limit.
+fn validate_history(change: &Undo, browser: &Browser, depth: usize, records: &mut usize) -> io::Result<()> {
+    if depth>MAX_HISTORY_DEPTH { return Err(bad("Session history nesting limit")); }
+    *records=(*records).checked_add(1).ok_or_else(||bad("Session history count overflow"))?;
+    if *records>MAX_HISTORY_RECORDS { return Err(bad("Session history record limit")); }
+    match change {
+        Undo::CueLane(lane,events) => {
+            if Some(*lane)!=browser.cues || events.len()>256 || events.iter().any(|e|
+                e.kind!=Kind::Point || !e.start.is_finite() || e.start<0. ||
+                e.start!=e.end || e.end>browser.timeline.duration ||
+                e.title.len()>4096 || e.detail.len()>4096) {
+                return Err(bad("Invalid scratch-cue undo state"));
+            }
+        }
+        Undo::Item(key,times,kind) => {
+            let original=browser.timeline.lanes.get(key.0).and_then(|l|l.events.get(key.1))
+                .ok_or_else(||bad("Unknown session history item"))?.kind;
+            if matches!(original,Kind::Wave(_)) { return Err(bad("Derived waveform cannot appear in edit history")); }
+            if let Some((a,b))=times {
+                if !a.is_finite() || !b.is_finite() || *a<0. || *b<*a ||
+                    *b>browser.timeline.duration+1e-7 {
+                    return Err(bad("Invalid session history timing"));
+                }
+            }
+            if let Some(candidate)=kind {
+                if !valid_history_kind(original,*candidate) {
+                    return Err(bad("Invalid session history value"));
+                }
+            }
+        }
+        Undo::Track(key,lane) => {
+            let original=browser.timeline.lanes.get(key.0).and_then(|l|l.events.get(key.1))
+                .ok_or_else(||bad("Unknown session history track item"))?.kind;
+            if matches!(original,Kind::Wave(_)) { return Err(bad("Derived waveform cannot appear in edit history")); }
+            if let Some(destination)=lane {
+                if !browser.compatible_lane(*key,*destination) {
+                    return Err(bad("Invalid session history destination"));
+                }
+            }
+        }
+        Undo::Group(changes) => {
+            if changes.is_empty() || changes.len()>MAX_GROUP_ITEMS {
+                return Err(bad("Invalid session history group"));
+            }
+            for child in changes { validate_history(child,browser,depth+1,records)?; }
+        }
+    }
+    Ok(())
+}
+
 impl Snapshot {
     fn capture(browser: &Browser, source: String, sequence: u64) -> Self {
         Self {
@@ -64,6 +133,8 @@ impl Snapshot {
             values: browser.local_values.iter().map(|(&k,&v)|(k,v)).collect(),
             lanes: browser.local_lanes.iter().map(|(&k,&v)|(k,v)).collect(),
             cues: browser.cues.map(|l| browser.timeline.lanes[l].events.iter().map(|e|e.start).collect()),
+            undo: browser.undo.clone(),
+            redo: browser.redo.clone(),
         }
     }
 
@@ -133,6 +204,15 @@ impl Snapshot {
             // Keep insertion order: scratch cue indices are not sorted by time.
             browser.timeline.lanes.push(Lane {title:"Scratch cues".into(),events,role:TrackRole::Fixed});
         }
+        if self.undo.len()>MAX_HISTORY || self.redo.len()>MAX_HISTORY {
+            return Err(bad("Session undo/redo history limit"));
+        }
+        let mut records=0;
+        for change in self.undo.iter().chain(self.redo.iter()) {
+            validate_history(change,browser,0,&mut records)?;
+        }
+        browser.undo=self.undo;
+        browser.redo=self.redo;
         Ok(())
     }
 }
@@ -267,9 +347,59 @@ mod tests {
         assert_eq!(reopened.event_lane((0,1)),1);
         assert_eq!(reopened.event_kind((2,0)),Kind::Note(64));
         assert_eq!(reopened.timeline.lanes[reopened.cues.unwrap()].events.len(),1);
-        assert!(reopened.undo.is_empty());reopened.scene(1).validate().unwrap();
+        assert_eq!(reopened.undo.len(),2);assert!(reopened.redo.is_empty());
+        reopened.undo_edit();
+        assert!(reopened.timeline.lanes[reopened.cues.unwrap()].events.is_empty());
+        reopened.redo_edit();
+        assert_eq!(reopened.timeline.lanes[reopened.cues.unwrap()].events.len(),1);
+        reopened.undo_edit();reopened.undo_edit();
+        assert!(!reopened.event_visible((0,1)));
+        reopened.redo_edit();
+        assert!(reopened.event_visible((0,1)));
+        reopened.scene(1).validate().unwrap();
         drop(recovered);
         assert!(Session::open(&root,"different adapter",&mut fresh()).is_err());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn persists_redo_after_restart_and_restores_fragment_visibility() {
+        let root=std::env::temp_dir().join(format!("wyndlet-history-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let mut b=fresh();
+        let mut session=Session::open(&root,"test",&mut b).unwrap();
+        session.save(&b).unwrap();
+        b.selected=Some(Select::Event(0,0));b.range=Some((3.,5.));b.split_selected();
+        session.save(&b).unwrap();
+        b.undo_edit();session.save(&b).unwrap();
+        drop(session);
+        let mut reopened=fresh();
+        let recovered=Session::open(&root,"test",&mut reopened).unwrap();
+        assert!(reopened.undo.is_empty());
+        assert_eq!(reopened.redo.len(),1);
+        assert!(!reopened.event_visible((0,1)));
+        reopened.redo_edit();
+        assert!(reopened.event_visible((0,1)));
+        reopened.undo_edit();
+        assert!(!reopened.event_visible((0,1)));
+        drop(recovered);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rejects_history_that_references_unknown_items() {
+        let mut browser=fresh();
+        let mut snapshot=Snapshot::capture(&browser,"test".into(),1);
+        snapshot.undo.push(Undo::Item((99,0),None,None));
+        assert!(snapshot.restore(&mut browser).is_err());
+    }
+
+    #[test]
+    fn accepts_legacy_v1_snapshots_without_history_fields() {
+        let value=serde_json::json!({
+            "schema":SCHEMA,"source":"test","sequence":1,
+            "fragments":[],"times":[],"values":[],"lanes":[],"cues":null
+        });
+        let snapshot:Snapshot=serde_json::from_value(value).unwrap();
+        assert!(snapshot.undo.is_empty()&&snapshot.redo.is_empty());
     }
 }
