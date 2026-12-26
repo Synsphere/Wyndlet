@@ -6,12 +6,12 @@ use bevy::{
     light::{NotShadowCaster, NotShadowReceiver},
     prelude::*,
 };
-use wyndlet_core::AppId;
+use wyndlet_core::{APP_COUNT, AppId};
 
 #[derive(Resource)]
 pub(crate) struct MarkerMaterials {
     selection: Handle<StandardMaterial>,
-    groups: [Handle<StandardMaterial>; 4],
+    groups: [Handle<StandardMaterial>; APP_COUNT],
 }
 
 impl MarkerMaterials {
@@ -30,6 +30,8 @@ impl MarkerMaterials {
                 [0.72, 0.55, 1.0],
                 [1.0, 0.46, 0.62],
                 [0.43, 0.75, 1.0],
+                [0.98, 0.63, 0.32],
+                [0.56, 0.89, 0.42],
             ]
             .map(unlit),
         }

@@ -6,9 +6,9 @@
 
 Wyndlet is a standalone native Rust windowing environment for the [Synsphere](https://github.com/Synsphere) ecosystem. Its desktop is a genuine three-dimensional scene: a window is a solid spatial object, not a flat desktop screenshot with a visual transform applied. Its title, controls, body and content are independently modelled and rendered.
 
-The long-term goal is an extensible spatial desktop for local and remote Potbot applications via Xpra. The current priority is **getting the independent desktop working with built-in static applications**, before any external backend is introduced.
+The long-term goal is an extensible spatial desktop for local and remote Potbot applications via Xpra. The current priority is **building and qualifying the independent desktop with process-backed native applications**, before the optional Xpra backend is introduced.
 
-> **Status:** milestone 1 source candidate, not a production release. The initial commit compiled on Linux and Windows in provisional CI. The reviewed CI-generated Cargo.lock is retained; exact-head locked builds, software-rendered smoke, physical-GPU graphical acceptance and performance measurements remain separate qualification gates. No Potbot, Xpra or Syn service is needed to run the static prototype. Building requires a Rust toolchain and dependencies.
+> **Status:** M3.1 source candidate, not a production release. The initial commit compiled on Linux and Windows in provisional CI. The reviewed CI-generated Cargo.lock is retained; exact-head locked builds, software-rendered smoke, physical-GPU graphical acceptance and performance measurements remain separate qualification gates. No Potbot, Xpra or Syn service is needed to run the desktop or its two native apps. Building requires a Rust toolchain and dependencies.
 
 ## Features in the current source
 
@@ -20,8 +20,20 @@ The long-term goal is an extensible spatial desktop for local and remote Potbot 
 - Local versioned theme manifests: separate nine-slice body/title textures, palette, geometry, materials, lights and motion (M2.4 candidate).
 - Unlit application textures, separate from material lighting.
 - A GPU-independent Rust core for state, transforms and hit-testing.
+- Independent native Xeyes and Minesweeper processes, with private bounded surface/input IPC.
 
-The four initial built-in applications are **static demo surfaces**:
+### Native applications (M3.1)
+
+| App | Behaviour |
+| --- | --- |
+| Xeyes (`wyndlet-xeyes`) | Two pupils follow the pointer within the spatial desktop, including when it is over another window. |
+| Minesweeper (`wyndlet-minesweeper`) | Playable 9×9 board, ten mines, safe first reveal, flood fill, right-click flags, win/loss and New Game. |
+
+Each runs in its own native child process and draws its own pixels; the compositor owns only its local window geometry, input routing and texture. Minimise preserves the child and app state, Close stops the owned child, and reopening launches a fresh one. These original implementations need no X11 application server or Xpra. Fresh desktops open the two native apps. Press 5 or 6 to launch them from an existing layout. See [native app architecture and acceptance](docs/m3-native-apps.md).
+
+### Static regression fixtures
+
+The four initial built-in applications remain available as **static demo surfaces** (`--static-demo` or dock/keys 1–4):
 
 | App | Demonstrates |
 | --- | --- |
@@ -30,7 +42,7 @@ The four initial built-in applications are **static demo surfaces**:
 | Monitor | Graphs and dashboard layout |
 | Notes | Document-like content and legibility |
 
-Their embedded PNG pixels are illustrative. They do not execute shell commands, read the filesystem, report real telemetry or edit notes. No external application processes are launched.
+Their embedded PNG pixels are illustrative. They do not execute shell commands, read the filesystem, report real telemetry or edit notes. These four fixtures launch no child processes.
 
 ## Architecture
 
@@ -41,12 +53,14 @@ Wyndlet desktop (Bevy / wgpu)
   │   ├─ body and bezel meshes
   │   ├─ title-bar and extruded title meshes
   │   ├─ close / minimise / maximise meshes
-  │   ├─ app surface mesh + embedded texture
+  │   ├─ app surface mesh + owned texture (embedded fixture or child frame)
   │   └─ resize handle mesh
-  └─ wyndlet-core (pure Rust window state / input policy)
+  ├─ wyndlet-core (pure Rust window state / input policy)
+  ├─ supervisor ↔ private pipes ↔ wyndlet-xeyes (own process)
+  └─ supervisor ↔ private pipes ↔ wyndlet-minesweeper (own process)
 ```
 
-Analytic ray-box picking compares hits in world-ray distance even with scaled objects. The viewer has constrained native perspective/orthographic camera modes, a fixed-size demo registry and in-memory state. Maximise is a temporary presentation pose; normal pose is retained. Closing and minimising change local visibility only. The initial title font is restricted bitmap-derived extruded geometry, not a general Unicode text engine.
+Analytic ray-box picking compares hits in world-ray distance even with scaled objects. The viewer has constrained native perspective/orthographic camera modes, a fixed-size demo registry and in-memory state. Maximise is a temporary presentation pose; normal pose is retained. For static fixtures, closing and minimising only change local visibility; for the two owned native children, close stops that child while minimise retains it. Future remote window close remains a local detach. The initial title font is restricted bitmap-derived extruded geometry, not a general Unicode text engine.
 
 | Layer | Technology |
 | --- | --- |
@@ -54,7 +68,9 @@ Analytic ray-box picking compares hits in world-ray distance even with scaled ob
 | Scene and rendering | Bevy 0.20.1 / wgpu (repository pin) |
 | Local policy | wyndlet-core |
 | Desktop executable | wyndlet |
-| Future live surfaces | Backend-neutral events and commands |
+| Native app surfaces | wyndlet-surface v1 (bounded full frames, input) |
+| Native apps | Independent Rust executable targets in wyndlet-native-apps |
+| Future live surfaces | Dynamic identities, damage and backend-neutral events/commands |
 | Future Potbot adapter | Existing scoped Xpra decoder/transport, later native Rust |
 | Future remote workspaces | Existing Syn routes and admission controls |
 
@@ -76,7 +92,7 @@ Linux:
 bash scripts/run.sh
 ```
 
-The launchers locate the checkout relative to the script, require its committed Cargo.lock and automatically prepare the build environment. They reuse existing Rustup installations, including Cargo's standard directory when PATH is stale; install Rustup from the official Rust distribution with its SHA-256 checksum if absent; and select the exact Rust pin from `rust-toolchain.toml`. They do not switch an existing global default toolchain. Windows tests a real Rust/MSVC link and installs missing Visual Studio C++ Build Tools and Windows SDK using Microsoft's signed installer (approve UAC if prompted). Linux checks native development libraries and installs missing prerequisites using apt, dnf, pacman or zypper. An existing working environment skips package installation. The first build needs network access and sufficient storage; the resulting static desktop runs offline.
+The launchers locate the checkout relative to the script, require its committed Cargo.lock and automatically prepare the build environment. They reuse existing Rustup installations, including Cargo's standard directory when PATH is stale; install Rustup from the official Rust distribution with its SHA-256 checksum if absent; and select the exact Rust pin from `rust-toolchain.toml`. They do not switch an existing global default toolchain. Windows tests a real Rust/MSVC link and installs missing Visual Studio C++ Build Tools and Windows SDK using Microsoft's signed installer (approve UAC if prompted). Linux checks native development libraries and installs missing prerequisites using apt, dnf, pacman or zypper. An existing working environment skips package installation. The first build needs network access and sufficient storage; the resulting desktop and native apps run offline.
 
 Supported bootstrap targets are native 64-bit Windows and glibc Linux (x86-64/ARM64; ARM64 remains unqualified). Linux requires Bash, a supported package manager or existing prerequisites, an active X11/Wayland display, and a working graphics driver. Other distributions, headless systems and managed machines with restricted installation policies may require manual setup. GPU drivers are not replaced. A pending OS restart, failed installation or invalid checksum stops the launcher explicitly.
 
@@ -90,7 +106,8 @@ cd Wyndlet
 rustup show
 cargo test -p wyndlet-core --locked
 cargo check --workspace --all-targets --locked
-cargo run --release --locked
+cargo build --workspace --release --locked
+cargo run -p wyndlet --release --locked
 ```
 
 Run the bootstrap first if necessary. If the current Windows terminal has not inherited Rustup's new user PATH, start a new terminal or prepend `$env:USERPROFILE\.cargo\bin` (or `$env:CARGO_HOME\bin`). The launcher refreshes its own PATH automatically. See [M1 evidence](docs/m1-qualification.md) for lockfile provenance. Python 3.10+ is optional for development scripts; demo texture generation may require Pillow. Neither is a runtime dependency.
@@ -131,7 +148,9 @@ Studio adds warm/cool directional lighting, a shadow-receiving stage, adjustable
 | Minimise button or M | Minimise |
 | Square button or F | Maximise / restore |
 | X button or Delete | Close local view |
-| Dock entry or 1–4 | Reopen / restore / focus |
+| Dock entry or 1–6 | Reopen / restore / focus |
+| Minesweeper content left / right click | Reveal / flag cell |
+| Native app title right drag | Rotate shell |
 | Tab / Shift + Tab | Cycle visible windows forward / backward |
 | Alt + arrow | Move focused window (or linked selection) in bounded steps |
 | Alt + Shift + arrow | Resize focused window, independently on each axis |
@@ -171,6 +190,8 @@ rust-toolchain.toml        Exact toolchain and components
 crates/core/               Window model, focus/depth policy, transforms, ray maths
 crates/viewer/             Bevy scene, chrome geometry, controls and input
 crates/viewer/assets/      Embedded static demo textures
+crates/surface/            Native app pixel/input protocol
+crates/native-apps/        Separate Xeyes and Minesweeper binaries
 themes/                    Example local theme manifests and PNG assets
 docs/                      Architecture, active/historical plans and acceptance
 scripts/                   Launchers, checks and sample asset generator
@@ -198,7 +219,7 @@ The [active v3 plan](docs/development-plan.md) owns milestone order:
 
 1. Qualify standalone static desktop on real hosts.
 2. Polish manipulation, transitions, resizing, materials, layout persistence and accessibility.
-3. Interactive built-ins and backend-neutral dynamic surfaces with synthetic damage tests.
+3. Independent native apps (Xeyes/Minesweeper first), dynamic identities and backend-neutral damage tests.
 4. Read-only Xpra integration using existing Potbot path.
 5. Authorised input, popup handling, reconnect and failure recovery.
 6. Compatible native Rust Xpra, efficient texture updates and measured performance.

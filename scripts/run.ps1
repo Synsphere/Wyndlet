@@ -8,7 +8,9 @@ try {
     }
     $runtime = Initialize-Wyndlet $root
     if ($env:WYNDLET_BOOTSTRAP_ONLY -eq '1') { Write-Host 'Wyndlet prerequisites verified.'; return }
-    & $runtime.Rustup run $runtime.Toolchain cargo run --release --locked -- @args
+    & $runtime.Rustup run $runtime.Toolchain cargo build --workspace --release --locked
+    if ($LASTEXITCODE -ne 0) { throw "Wyndlet workspace build failed (exit $LASTEXITCODE)" }
+    & $runtime.Rustup run $runtime.Toolchain cargo run -p wyndlet --release --locked -- @args
     $status = $LASTEXITCODE
     if ($status -ne 0) { throw "Wyndlet failed (exit $status)" }
 } finally {

@@ -11,5 +11,6 @@ description = "Synsphere’s native three-dimensional desktop environment"
 accesskit = "=0.24.1"
 bevy.workspace = true
 wyndlet-core.workspace = true
+wyndlet-surface.workspace = true
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.157"

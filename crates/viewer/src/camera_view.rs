@@ -298,7 +298,7 @@ pub(crate) fn controls(
     // The pointer handler runs first against the last presented camera. Keep
     // that camera and projection fixed while a drag or click owns input.
     // A mode key pressed during capture is ignored, not queued or replayed.
-    if interaction.grab.is_some() || interaction.press.held().is_some() {
+    if interaction.grab.is_some() || interaction.press.held().is_some() || interaction.surface_press.is_some() {
         return;
     }
     let dt = time.delta_secs().min(0.05);

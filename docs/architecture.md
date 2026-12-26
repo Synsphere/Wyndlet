@@ -4,7 +4,7 @@
 
 The root of each window is an ECS entity with a transform and visibility. Its independently named children are a body cuboid (0.26 world units thick), a screen bezel, a textured application plane, a title-bar cuboid, extruded text, button caps, extruded symbols, and a resize handle. Every child participates in normal 3D transform propagation. The content plane is unlit; the chrome uses PBR materials. A small shared cube mesh is instanced with different transforms. Glyphs are actual cuboid geometry batched into one mesh per label. The launcher is a separate physical object.
 
-The view is perspective, with limited camera orbit/zoom to keep the 3D UI navigable. The default desktop contains four distinct static windows; no screenshot of a desktop is used. All four application textures are embedded, so moving, rotating or resizing windows does not regenerate application pixels. No runtime shader or font downloads are needed.
+The view is perspective, with limited camera orbit/zoom to keep the 3D UI navigable. The original static desktop contains four distinct embedded fixture textures and remains available with `--static-demo`. M3.1 adds two independent native app processes and their owned dynamic textures; no desktop screenshot is used. Moving, rotating or resizing a shell does not itself regenerate fixture pixels. No runtime shader or font downloads are needed.
 
 ## State and input
 
@@ -19,6 +19,10 @@ The [motion contract](m2-motion.md) separates transient presentation from the mo
 ## Opt-in acceptance observation
 
 The viewer supports `--acceptance-trace` for disposable graphical test fixtures. In the `Last` schedule it reports changes to the fixed demo window modes, normal poses, focus/grab and button-capture state, animation state, and physical-pixel projections of actual mesh centres. Ordinary launches emit no trace. The test harness uses these projections to click the real controls through OS input events; there is no command channel that can mutate the model or grant privileges. The Linux CI fixture uses a software Vulkan adapter and Xvfb only to exercise Wyndlet's own host window; this is not an application-hosting backend.
+
+## Native application surface boundary (M3.1)
+
+See [M3.1 native apps](m3-native-apps.md) for the two process-backed applications, inherited pipe protocol, supervision, lifecycle semantics and evidence gates. The viewer links only the wire protocol, not the app implementations. Full-frame IPC is the initial adapter, not yet an arbitrary dynamic registry or Xpra stream.
 
 ## Future backend boundary (design only)
 

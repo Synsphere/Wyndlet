@@ -16,4 +16,5 @@ if [[ -z ${DISPLAY:-} && -z ${WAYLAND_DISPLAY:-} ]]; then
     printf '%s\n' 'Wyndlet requires an active graphical session (X11, Wayland or WSLg).' >&2
     exit 1
 fi
-exec "$WYNDLET_RUSTUP" run "$WYNDLET_TOOLCHAIN" cargo run --release --locked -- "$@"
+"$WYNDLET_RUSTUP" run "$WYNDLET_TOOLCHAIN" cargo build --workspace --release --locked
+exec "$WYNDLET_RUSTUP" run "$WYNDLET_TOOLCHAIN" cargo run -p wyndlet --release --locked -- "$@"

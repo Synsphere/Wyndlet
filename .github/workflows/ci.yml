@@ -96,6 +96,8 @@ jobs:
         run: python -B scripts/check.py --scope workspace
       - name: Optimised desktop build (no dependency updates)
         run: cargo build --workspace --release --locked
+      - name: Exercise independent native processes over bounded stdio (no display)
+        run: python -B scripts/native_apps_smoke.py --bin-dir target/release
       - name: Validate external theme manifests with the built application (no display)
         run: |
           cargo run --release --locked -- --check-theme themes/aurora.json
@@ -133,6 +135,7 @@ jobs:
           xvfb-run -a -s '-screen 0 1600x1000x24 -nolisten tcp' /usr/bin/python3 -B scripts/gui_smoke.py --disposable-display --binary target/release/wyndlet --out artifacts/gui-smoke/groups --group-preview --record || status=1
           xvfb-run -a -s '-screen 0 1600x1000x24 -nolisten tcp' /usr/bin/python3 -B scripts/gui_smoke.py --disposable-display --binary target/release/wyndlet --out artifacts/gui-smoke/layout --layout-preview --record || status=1
           xvfb-run -a -s '-screen 0 1600x1000x24 -nolisten tcp' /usr/bin/python3 -B scripts/gui_smoke.py --disposable-display --binary target/release/wyndlet --out artifacts/gui-smoke/keyboard --keyboard-preview --record || status=1
+          xvfb-run -a -s '-screen 0 1600x1000x24 -nolisten tcp' /usr/bin/python3 -B scripts/gui_smoke.py --disposable-display --binary target/release/wyndlet --out artifacts/gui-smoke/native-apps --native-preview --record || status=1
           exit "$status"
       - name: Retain rendered evidence and logs (including failed smoke)
         if: always() && runner.os == 'Linux'
@@ -146,4 +149,4 @@ jobs:
         if: always()
         shell: bash
         run: |
-          echo 'Locked source and optimised build checks. Linux software-rendered graphical smoke is a separate step; no physical GPU, live application or Xpra acceptance claimed.' >> "$GITHUB_STEP_SUMMARY"
+          echo 'Locked source and optimised build checks. Linux software-rendered graphical smoke is a separate step; no physical GPU or Xpra acceptance claimed; native application process evidence is distinct.' >> "$GITHUB_STEP_SUMMARY"

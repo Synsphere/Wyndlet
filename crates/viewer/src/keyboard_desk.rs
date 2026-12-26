@@ -375,7 +375,7 @@ pub(crate) fn controls(
     desk.consumed = false;
     let allowed = ready(&model.0, &presentation);
     let focused = window.single().is_ok_and(|window| window.focused);
-    let busy = interaction.grab.is_some() || interaction.press.held().is_some();
+    let busy = interaction.grab.is_some() || interaction.press.held().is_some() || interaction.surface_press.is_some();
     if !focused || busy {
         desk.armed = None;
         actions.read().for_each(drop);

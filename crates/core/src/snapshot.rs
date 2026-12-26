@@ -1,13 +1,13 @@
 //! Renderer-independent, validated desktop snapshots. No file or JSON dependency.
-use crate::{AppId, Desktop, Mode, Pose, WindowState, groups::WindowSet, spatial::DockSlot};
+use crate::{APP_COUNT, AppId, Desktop, Mode, Pose, WindowState, groups::WindowSet, spatial::DockSlot};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct DesktopSnapshot {
-    pub windows: [WindowState; 4],
-    pub order: [AppId; 4],
+    pub windows: [WindowState; APP_COUNT],
+    pub order: [AppId; APP_COUNT],
     pub focused: Option<AppId>,
-    pub docking: [Option<(DockSlot, Pose)>; 4],
-    pub groups: [WindowSet; 4],
+    pub docking: [Option<(DockSlot, Pose)>; APP_COUNT],
+    pub groups: [WindowSet; APP_COUNT],
 }
 
 impl Desktop {

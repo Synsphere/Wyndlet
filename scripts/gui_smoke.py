@@ -12,6 +12,7 @@ import json
 import math
 import os
 import shutil
+import signal
 import subprocess
 import time
 from pathlib import Path
@@ -64,7 +65,7 @@ def check_group_translation(before, after, members):
     """Assert rigid movement, unchanged shape/rotation, and no unrelated moves."""
     members = set(members)
     offsets = []
-    for app in range(4):
+    for app in range(len(before['windows'])):
         a, b = state_of(before, app), state_of(after, app)
         if app not in members:
             if a != b:
@@ -94,7 +95,7 @@ def check_tiling(trace, members):
 
 
 
-APP_KEYS = ('terminal', 'files', 'monitor', 'notes')
+APP_KEYS = ('terminal', 'files', 'monitor', 'notes', 'xeyes', 'minesweeper')
 
 
 def layout_signature(trace):
@@ -115,7 +116,9 @@ def saved_layout_matches(wire, trace):
     """Compare the durable file to native-input-observed state, allowing trace rounding."""
     def near(a, b):
         return len(a) == len(b) and all(abs(x - y) <= .00002 for x, y in zip(a, b))
-    if wire.get('profile') != 'wyndlet.layout/1':
+    count = len(trace['windows'])
+    profile = {4: 'wyndlet.layout/1', 6: 'wyndlet.layout/2'}.get(count)
+    if profile is None or wire.get('profile') != profile:
         return False
     if wire['focused'] != (APP_KEYS[trace['focused']] if trace['focused'] >= 0 else None):
         return False
@@ -124,7 +127,7 @@ def saved_layout_matches(wire, trace):
     groups = [sorted(APP_KEYS[i] for i in g) for g in trace['groups'] if g]
     if {tuple(sorted(g)) for g in wire['groups']} != {tuple(g) for g in groups}:
         return False
-    if len(wire['windows']) != 4:
+    if len(wire['windows']) != count:
         return False
     for saved, actual in zip(wire['windows'], trace['windows']):
         if saved['id'] != APP_KEYS[actual['id']] or saved['mode'] != actual['mode'] or not near(saved['pose'], actual['pose']):
@@ -185,7 +188,7 @@ def binary_sha256(path):
 
 
 class DesktopSmoke:
-    def __init__(self, binary: Path, out: Path, theme: Path | None = None, record=False, layout: Path | None = None):
+    def __init__(self, binary: Path, out: Path, theme: Path | None = None, record=False, layout: Path | None = None, native: bool = False):
         self.out = out
         self.binary = binary
         self.theme = theme
@@ -196,6 +199,8 @@ class DesktopSmoke:
         self.log = out / 'viewer.log'
         self.log_file = self.log.open('xb')
         command = [str(binary), '--acceptance-trace']
+        if not native:
+            command.append('--static-demo')
         if theme is not None:
             command += ['--theme', str(theme)]
         if layout is not None:
@@ -436,12 +441,14 @@ class DesktopSmoke:
     def reset(self):
         self.key('r')
         return self.wait('reset', lambda t: t['settled'] and t['focused'] == 3 and t['grabbed'] == -1 and
-                         all(w['mode'] == 'Normal' and w['presented'] for w in t['windows']))
+                         all(w['mode'] == 'Normal' and w['presented'] for w in t['windows'][:4]) and
+                         all(w['mode'] == 'Closed' for w in t['windows'][4:]))
 
     def initial_desktop(self):
         self.find_window()
         initial = self.wait('all four windows and dock', lambda t: t['windowFocused'] and
-                            all(w['presented'] for w in t['windows']) and
+                            all(w['presented'] for w in t['windows'][:4]) and
+                            all(w['mode'] == 'Closed' for w in t['windows'][4:]) and
                             all(f'{i}:{p}' in t['points'] for i in range(4) for p in
                                 ('Title', 'Surface', 'Minimise', 'Maximise', 'Close', 'Resize', 'Dock')))
         self.start_recording()
@@ -726,7 +733,7 @@ class DesktopSmoke:
                 self.command('keyup', 'Control_L')
         selected = self.screenshot('02-multi-selection', baseline, min_change=.0001)
         shortcut('g')
-        self.wait('linked group', lambda t: t['groups'] == [[0, 1], [0, 1], [], []])
+        self.wait('linked group', lambda t: t['groups'] == [[0, 1], [0, 1], [], [], [], []])
         linked = self.screenshot('03-group-badges', selected, min_change=.00003)
         self.key('Escape')
         self.wait('selection cleared, group retained', lambda t: t['selection'] == [] and
@@ -738,7 +745,7 @@ class DesktopSmoke:
         check_group_translation(before, moved, [0, 1])
         moved_screen = self.screenshot('04-rigid-group-drag', linked)
         shortcut('g', shift=True)
-        self.wait('group dissolved', lambda t: t['groups'] == [[], [], [], []])
+        self.wait('group dissolved', lambda t: t['groups'] == [[], [], [], [], [], []])
         self.screenshot('05-ungrouped', moved_screen, min_change=.00003)
         before = self.state()
         shortcut('t')
@@ -752,17 +759,17 @@ class DesktopSmoke:
         shortcut('a')
         self.wait('all normal windows selected', lambda t: t['selection'] == [0, 1, 2, 3])
         shortcut('t')
-        tiled = self.wait('tile four', lambda t: all(w['pose'][2:4] == [0., 0.] for w in t['windows']) and
-                          all(w['pose'][4] < 1.1 for w in t['windows']))
+        tiled = self.wait('tile four', lambda t: all(w['pose'][2:4] == [0., 0.] for w in t['windows'][:4]) and
+                          all(w['pose'][4] < 1.1 for w in t['windows'][:4]))
         check_tiling(tiled, range(4))
         tile_screen = self.screenshot('07-tiled-all')
         shortcut('t', shift=True)
-        cascade = self.wait('cascade four', lambda t: all(w['pose'][4:6] == [1., 1.] for w in t['windows']))
-        if len({tuple(w['pose'][:2]) for w in cascade['windows']}) != 4:
+        cascade = self.wait('cascade four', lambda t: all(w['pose'][4:6] == [1., 1.] for w in t['windows'][:4]))
+        if len({tuple(w['pose'][:2]) for w in cascade['windows'][:4]}) != 4:
             raise RuntimeError('Cascade did not offset every window')
         self.screenshot('08-cascaded-all', tile_screen)
         self.reset()
-        self.wait('reset cleared group and selection', lambda t: t['groups'] == [[], [], [], []] and
+        self.wait('reset cleared group and selection', lambda t: t['groups'] == [[], [], [], [], [], []] and
                   t['selection'] == [])
         self.screenshot('09-group-reset')
 
@@ -785,7 +792,7 @@ class DesktopSmoke:
         shortcut('a')
         self.wait('all windows selected', lambda t: t['selection'] == [0, 1, 2, 3])
         shortcut('g')
-        self.wait('group linked', lambda t: t['groups'] == [[0, 1, 2, 3]] * 4)
+        self.wait('group linked', lambda t: t['groups'] == [[0, 1, 2, 3]] * 4 + [[], []])
         self.key('Escape')
         shortcut('Left')
         self.wait('Notes docked left', lambda t: state_of(t, 3)['dockSlot'] == 'Left')
@@ -859,6 +866,79 @@ class DesktopSmoke:
             restored.close()
             self.restored_results = [dict(capture, capture='restored/' + capture['capture']) for capture in restored.results]
             self.restored_recording = restored.recording
+
+    def native_apps_preview(self):
+        self.find_window()
+        ready = self.wait('two independent child processes with initial pixels', lambda t:
+                          t['settled'] and all(w['presented'] for w in t['windows'][4:]) and
+                          all(p[0] is not None and p[1] >= 1 and not p[2] for p in t['nativeApps']))
+        eyes, mines = (p[0] for p in ready['nativeApps'])
+        if len({eyes, mines, self.proc.pid}) != 3:
+            raise RuntimeError('Native apps do not have independent PIDs')
+        self.start_recording()
+        self.move(self.position(4, 'left-eye'))
+        self.wait('gaze frame delivered', lambda t: t['nativeApps'][0][1] > ready['nativeApps'][0][1])
+        a = self.screenshot('01-native-desktop')
+        eye_region = content_region(self.state(), 4)
+        before = self.state()['nativeApps'][0][1]
+        self.move(self.position(5, 'cell88'))
+        self.wait('eyes follow pointer outside their own window', lambda t: t['nativeApps'][0][1] > before)
+        b = self.screenshot('02-eyes-follow-other-app', a, compare_region=eye_region, min_change=.003)
+        board_region = content_region(self.state(), 5)
+
+        def app_click(part, button):
+            before = self.state()['nativeApps'][1][1]
+            self.move(self.position(5, part))
+            self.command('mousedown', button, 'mouseup', button)
+            return self.wait('minesweeper frame after native click', lambda t:
+                             t['nativeApps'][1][0] == mines and t['nativeApps'][1][1] > before)
+
+        app_click('cell88', 3)
+        c = self.screenshot('03-minesweeper-flag', b, compare_region=board_region, min_change=.0003)
+        app_click('cell00', 1)
+        d = self.screenshot('04-minesweeper-reveal', c, compare_region=board_region, min_change=.005)
+        self.click(5, 'Minimise')
+        self.wait('minimise leaves child alive', lambda t: t['settled'] and state_of(t, 5)['mode'] == 'Minimised' and
+                  t['nativeApps'][1][0] == mines)
+        self.screenshot('05-native-minimised')
+        self.click(5, 'Dock')
+        restored = self.wait('restore same game process', lambda t: t['settled'] and state_of(t, 5)['mode'] == 'Normal' and
+                             t['nativeApps'][1][0] == mines)
+        self.move((5, 5))
+        e = self.screenshot('06-native-restored')
+        if changed_pixels(d.crop(board_region), e.crop(board_region)) > .03:
+            raise RuntimeError('Minesweeper changed its content on minimise/restore')
+        # A right drag on the title rotates the shell; app right click does not.
+        self.burst_drag(5, 'Title', 3, 30, 9)
+        self.screenshot('07-native-rotated', e)
+        self.click(5, 'Close')
+        self.wait('close stops only Minesweeper', lambda t: t['settled'] and state_of(t, 5)['mode'] == 'Closed' and
+                  t['nativeApps'][1][0] is None and t['nativeApps'][0][0] == eyes)
+        # Linux CI can independently verify that the old child actually exited.
+        deadline = time.monotonic() + 8
+        while Path(f'/proc/{mines}').exists() and time.monotonic() < deadline:
+            time.sleep(.05)
+        if Path(f'/proc/{mines}').exists():
+            raise RuntimeError('Closed application process remained alive')
+        self.screenshot('08-native-closed')
+        self.click(5, 'Dock')
+        self.wait('reopen new child and leave eyes untouched', lambda t: t['settled'] and
+                  t['nativeApps'][0][0] == eyes and t['nativeApps'][1][0] not in (None, mines) and
+                  t['nativeApps'][1][1] >= 1 and not t['nativeApps'][1][2])
+        self.screenshot('09-native-reopened')
+        # Crash only the child we just verified; this is an isolated test display.
+        current = self.state()['nativeApps'][1][0]
+        os.kill(eyes, signal.SIGKILL)
+        self.wait('one crashed app does not stop its peer or the viewer', lambda t:
+                  t['nativeApps'][0][2] and t['nativeApps'][1][0] == current and not t['nativeApps'][1][2])
+        self.screenshot('10-native-crash-isolated')
+        self.click(4, 'Close')
+        self.wait('failed shell closed', lambda t: state_of(t, 4)['mode'] == 'Closed' and t['settled'])
+        self.click(4, 'Dock')
+        self.wait('eyes recovered with fresh child', lambda t: t['settled'] and
+                  t['nativeApps'][0][0] not in (None, eyes) and t['nativeApps'][0][1] >= 1 and
+                  not t['nativeApps'][0][2] and t['nativeApps'][1][0] == current)
+        self.screenshot('11-native-recovered')
 
     def keyboard_preview(self):
         initial, regions = self.initial_desktop()
@@ -983,12 +1063,13 @@ def main():
     previews.add_argument('--spatial-preview', action='store_true', help='Exercise alignment guides and docking on an isolated desktop')
     previews.add_argument('--group-preview', action='store_true', help='Exercise native multi-selection, grouping and arrangements')
     previews.add_argument('--layout-preview', action='store_true', help='Save and restore a private desktop across two real processes')
+    previews.add_argument('--native-preview', action='store_true', help='Exercise independent native Xeyes and Minesweeper processes')
     previews.add_argument('--keyboard-preview', action='store_true', help='Exercise the real keyboard desk and direct keyboard controls')
     args = parser.parse_args()
     if args.lighting_preview:
         if not args.theme or args.preview_baseline:
             parser.error('--lighting-preview requires --theme and forbids --preview-baseline')
-    elif args.camera_preview or args.spatial_preview or args.group_preview or args.layout_preview or args.keyboard_preview:
+    elif args.camera_preview or args.spatial_preview or args.group_preview or args.layout_preview or args.keyboard_preview or args.native_preview:
         if args.preview_baseline:
             parser.error('Camera/spatial/group/layout/keyboard previews forbid --preview-baseline')
     elif bool(args.theme) != bool(args.preview_baseline):
@@ -1001,7 +1082,7 @@ def main():
     binary = args.binary.resolve(strict=True)
     digest = binary_sha256(binary)
     layout = args.out.resolve() / 'layout.json' if args.layout_preview else None
-    run = DesktopSmoke(binary, args.out, theme, args.record, layout)
+    run = DesktopSmoke(binary, args.out, theme, args.record, layout, native=args.native_preview)
     passed = False
     try:
         if args.lighting_preview:
@@ -1014,6 +1095,8 @@ def main():
             run.group_preview()
         elif args.layout_preview:
             run.layout_preview()
+        elif args.native_preview:
+            run.native_apps_preview()
         elif args.keyboard_preview:
             run.keyboard_preview()
         elif theme is not None:
@@ -1034,6 +1117,7 @@ def main():
             'groupPreview': args.group_preview,
             'layoutPreview': args.layout_preview,
             'keyboardPreview': args.keyboard_preview,
+            'nativePreview': args.native_preview,
             'restoredRecording': run.restored_recording,
             'cameraTransitionsObserved': sorted(run.camera_motion_seen),
             'ciSourceCommit': os.environ.get('GITHUB_SHA'),

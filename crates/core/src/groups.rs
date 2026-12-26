@@ -1,7 +1,7 @@
 //! Bounded local selection, group membership and desk arrangements.
 //! Membership is independent of focus, visibility and renderer resources.
 use crate::spatial::Bounds;
-use crate::{AppId, Desktop, Mode, Pose, WINDOW_HEIGHT, WINDOW_WIDTH};
+use crate::{APP_COUNT, AppId, Desktop, Mode, Pose, WINDOW_HEIGHT, WINDOW_WIDTH};
 use crate::{MAX_SCALE, MIN_HEIGHT_SCALE, MIN_WIDTH_SCALE};
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -51,12 +51,12 @@ impl WindowSet {
 /// never from previously clamped output or a changing group membership.
 #[derive(Debug, Clone, Copy)]
 pub struct MoveSet {
-    origins: [Option<Pose>; 4],
+    origins: [Option<Pose>; APP_COUNT],
 }
 
 impl MoveSet {
     pub fn single(id: AppId, pose: Pose) -> Self {
-        let mut origins = [None; 4];
+        let mut origins = [None; APP_COUNT];
         origins[id.index()] = Some(pose.constrained());
         Self { origins }
     }
@@ -212,7 +212,7 @@ impl Desktop {
         if !selected.contains(leader) {
             return MoveSet::single(leader, self.window(leader).pose);
         }
-        let mut origins = [None; 4];
+        let mut origins = [None; APP_COUNT];
         for id in selected.iter() {
             origins[id.index()] = Some(self.window(id).pose);
         }
@@ -330,8 +330,9 @@ mod tests {
 
     #[test]
     fn tile_fits_every_selection_size_and_never_overlaps() {
-        for count in 1..=4 {
+        for count in 1..=APP_COUNT {
             let mut d = Desktop::default();
+            for id in AppId::NATIVE { d.dispatch(id, Action::Restore); }
             let selected = WindowSet::from_filter(|id| id.index() < count);
             d.select_all(selected);
             d.arrange_selection(Arrangement::Tile, all());

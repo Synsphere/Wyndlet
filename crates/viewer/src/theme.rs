@@ -554,7 +554,7 @@ impl LoadedTheme {
 }
 
 pub(crate) enum Launch {
-    Run(Option<PathBuf>, crate::session_layout::LayoutChoice),
+    Run(Option<PathBuf>, crate::session_layout::LayoutChoice, bool),
     Check(PathBuf),
     Help,
 }
@@ -566,9 +566,12 @@ pub(crate) fn arguments(args: impl IntoIterator<Item = OsString>) -> Result<Laun
     let mut check = false;
     let mut layout = LayoutChoice::Default;
     let mut trace = false;
+    let mut static_demo = false;
     while let Some(arg) = args.next() {
         if arg == "--acceptance-trace" {
             trace = true;
+        } else if arg == "--static-demo" {
+            static_demo = true;
         } else if arg == "--help" || arg == "-h" {
             return Ok(Launch::Help);
         } else if arg == "--theme" || arg == "--check-theme" {
@@ -599,16 +602,16 @@ pub(crate) fn arguments(args: impl IntoIterator<Item = OsString>) -> Result<Laun
         }
     }
     if check {
-        if trace || layout != LayoutChoice::Default {
+        if trace || static_demo || layout != LayoutChoice::Default {
             return Err("Layout and trace options require a running desktop".into());
         }
         return Ok(Launch::Check(theme.expect("theme check requires path")));
     }
     // Ordinary smoke tests never access a user's persistent desktop.
-    if trace && layout == LayoutChoice::Default {
+    if (trace || static_demo) && layout == LayoutChoice::Default {
         layout = LayoutChoice::Disabled;
     }
-    Ok(Launch::Run(theme, layout))
+    Ok(Launch::Run(theme, layout, static_demo))
 }
 
 #[cfg(test)]
@@ -736,7 +739,7 @@ mod tests {
         let parse = |args: &[&str]| arguments(args.iter().map(|arg| OsString::from(*arg)));
         assert!(matches!(
             parse(&["--theme", "test.json"]).unwrap(),
-            Launch::Run(Some(_), _)
+            Launch::Run(Some(_), _, false)
         ));
         assert!(matches!(
             parse(&["--check-theme", "test.json"]).unwrap(),
@@ -746,8 +749,8 @@ mod tests {
         assert!(parse(&["--theme", "a", "--theme", "b"]).is_err());
         assert!(parse(&["--check-theme", "a", "--acceptance-trace"]).is_err());
         use crate::session_layout::LayoutChoice;
-        assert!(matches!(parse(&["--acceptance-trace"]).unwrap(), Launch::Run(None, LayoutChoice::Disabled)));
-        assert!(matches!(parse(&["--acceptance-trace", "--layout", "demo.json"]).unwrap(), Launch::Run(None, LayoutChoice::Explicit(_))));
+        assert!(matches!(parse(&["--acceptance-trace"]).unwrap(), Launch::Run(None, LayoutChoice::Disabled, false)));
+        assert!(matches!(parse(&["--acceptance-trace", "--layout", "demo.json"]).unwrap(), Launch::Run(None, LayoutChoice::Explicit(_), false)));
         assert!(parse(&["--layout"]).is_err());
         assert!(parse(&["--layout", "a", "--no-layout"]).is_err());
         assert!(parse(&["--check-theme", "a", "--layout", "b"]).is_err());

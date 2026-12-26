@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/core", "crates/viewer"]
+members = ["crates/core", "crates/viewer", "crates/surface", "crates/native-apps"]
 default-members = ["crates/viewer"]
 resolver = "3"
 
@@ -13,6 +13,7 @@ repository = "https://github.com/Synsphere/Wyndlet"
 [workspace.dependencies]
 bevy = { version = "=0.20.1", default-features = false, features = ["3d", "png", "bevy_ui", "bevy_ui_render", "bevy_input_focus"] }
 wyndlet-core = { path = "crates/core" }
+wyndlet-surface = { path = "crates/surface" }
 
 [profile.dev]
 opt-level = 1

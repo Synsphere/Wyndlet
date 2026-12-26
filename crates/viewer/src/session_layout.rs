@@ -13,11 +13,12 @@ use std::{
     time::{Duration, Instant},
 };
 use wyndlet_core::{
-    AppId, Desktop, Mode, Pose, WindowState, groups::WindowSet, snapshot::DesktopSnapshot,
+    APP_COUNT, AppId, Desktop, Mode, Pose, WindowState, groups::WindowSet, snapshot::DesktopSnapshot,
     spatial::DockSlot,
 };
 
-const PROFILE: &str = "wyndlet.layout/1";
+const PROFILE: &str = "wyndlet.layout/2";
+const LEGACY_PROFILE: &str = "wyndlet.layout/1";
 const LIMIT: u64 = 64 * 1024;
 const DEBOUNCE: Duration = Duration::from_millis(500);
 
@@ -58,8 +59,8 @@ impl Snapshot {
 #[serde(deny_unknown_fields)]
 struct Wire {
     profile: String,
-    windows: [SavedWindow; 4],
-    back_to_front: [String; 4],
+    windows: Vec<SavedWindow>,
+    back_to_front: Vec<String>,
     focused: Option<String>,
     groups: Vec<Vec<String>>,
     camera: SavedCamera,
@@ -96,6 +97,8 @@ fn id_name(id: AppId) -> String {
         AppId::Files => "files",
         AppId::Monitor => "monitor",
         AppId::Notes => "notes",
+        AppId::Xeyes => "xeyes",
+        AppId::Minesweeper => "minesweeper",
     }.to_owned()
 }
 
@@ -141,7 +144,7 @@ impl Wire {
         }).collect();
         Self {
             profile: PROFILE.into(),
-            windows: AppId::ALL.map(|id| {
+            windows: AppId::ALL.into_iter().map(|id| {
                 let state = desktop.windows[id.index()];
                 SavedWindow {
                     id: id_name(id),
@@ -152,8 +155,8 @@ impl Wire {
                         floating_pose: pose_array(pose),
                     }),
                 }
-            }),
-            back_to_front: desktop.order.map(id_name),
+            }).collect(),
+            back_to_front: desktop.order.into_iter().map(id_name).collect(),
             focused: desktop.focused.map(id_name),
             groups,
             camera: SavedCamera {
@@ -166,13 +169,23 @@ impl Wire {
     }
 
     fn decode(self) -> Result<Snapshot, String> {
-        if self.profile != PROFILE {
+        let legacy = self.profile == LEGACY_PROFILE;
+        if !legacy && self.profile != PROFILE {
             return Err(format!("unsupported layout profile: {}", self.profile));
         }
+        let count = if legacy { AppId::STATIC.len() } else { APP_COUNT };
+        if self.windows.len() != count || self.back_to_front.len() != count {
+            return Err("layout window count does not match profile".into());
+        }
+        let parse = |name: &str| -> Result<AppId, String> {
+            let id = parse_id(name)?;
+            if legacy && id.is_native() { return Err("native app in legacy layout".into()); }
+            Ok(id)
+        };
         let mut desktop = Desktop::default().snapshot();
         let mut seen = WindowSet::default();
         for window in self.windows {
-            let id = parse_id(&window.id)?;
+            let id = parse(&window.id)?;
             if seen.contains(id) {
                 return Err("duplicate window id".into());
             }
@@ -187,20 +200,20 @@ impl Wire {
             };
         }
         for (index, name) in self.back_to_front.iter().enumerate() {
-            desktop.order[index] = parse_id(name)?;
+            desktop.order[index + if legacy { 2 } else { 0 }] = parse(name)?;
         }
-        desktop.focused = self.focused.as_deref().map(parse_id).transpose()?;
-        if self.groups.len() > 2 {
+        desktop.focused = self.focused.as_deref().map(parse).transpose()?;
+        if self.groups.len() > count / 2 {
             return Err("too many window groups".into());
         }
         let mut grouped = WindowSet::default();
         for names in self.groups {
-            if !(2..=4).contains(&names.len()) {
+            if !(2..=count).contains(&names.len()) {
                 return Err("invalid group size".into());
             }
             let mut members = WindowSet::default();
             for name in names {
-                let id = parse_id(&name)?;
+                let id = parse(&name)?;
                 if grouped.contains(id) {
                     return Err("duplicate or overlapping group membership".into());
                 }
@@ -325,8 +338,12 @@ pub(crate) struct LayoutStore {
 }
 
 impl LayoutStore {
+    #[cfg(test)]
     pub(crate) fn open(choice: LayoutChoice) -> (Desktop, View, Self) {
-        let desktop = Desktop::default();
+        Self::open_with_default(choice, Desktop::default())
+    }
+
+    pub(crate) fn open_with_default(choice: LayoutChoice, desktop: Desktop) -> (Desktop, View, Self) {
         let view = View::default();
         let mut store = Self {
             writer: None,
@@ -439,6 +456,7 @@ pub(crate) fn observe(
     if store.writer.is_none() { return; }
     let busy = interaction.grab.is_some()
         || interaction.press.held().is_some()
+        || interaction.surface_press.is_some()
         || view.transitioning()
         || AppId::ALL.into_iter().any(|id| presentation.window(id).animating());
     store.observe(Snapshot::capture(&model.0, &view), busy);
@@ -474,10 +492,25 @@ mod tests {
     }
 
     #[test]
+    fn legacy_layout_keeps_four_windows_and_appends_closed_native_slots() {
+        let old = Desktop::default();
+        let snapshot = Snapshot::capture(&old, &View::default());
+        let mut wire = Wire::from_snapshot(&snapshot);
+        wire.profile = LEGACY_PROFILE.into();
+        wire.windows.retain(|w| !parse_id(&w.id).unwrap().is_native());
+        wire.back_to_front.retain(|id| !parse_id(id).unwrap().is_native());
+        let migrated = wire.decode().unwrap();
+        assert_eq!(migrated, snapshot);
+        let mut invalid = Wire::from_snapshot(&snapshot);
+        invalid.profile = LEGACY_PROFILE.into();
+        assert!(invalid.decode().is_err());
+    }
+
+    #[test]
     fn rejects_unknown_schema_duplicate_ids_and_invalid_camera() {
         let snapshot = Snapshot::capture(&Desktop::default(), &View::default());
         let mut wire = Wire::from_snapshot(&snapshot);
-        wire.profile = "wyndlet.layout/2".into();
+        wire.profile = "wyndlet.layout/999".into();
         assert!(wire.decode().is_err());
         let mut wire = Wire::from_snapshot(&snapshot);
         wire.windows[0].id = wire.windows[1].id.clone();

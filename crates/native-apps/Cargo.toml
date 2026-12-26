@@ -1,0 +1,11 @@
+[package]
+name = "wyndlet-native-apps"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+description = "Independent native Wyndlet application executables"
+
+[dependencies]
+wyndlet-surface.workspace = true

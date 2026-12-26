@@ -1,10 +1,11 @@
-//! Wyndlet standalone desktop prototype. All application pixels are embedded
-//! synthetic assets. There are no external processes, sockets or Potbot calls.
+//! Wyndlet native desktop. Static regression fixtures and independent local
+//! native applications share the same window geometry. No Potbot/Xpra calls.
 mod acceptance;
 mod camera_view;
 mod geometry;
 mod group_markers;
 mod keyboard_desk;
+mod native_apps;
 mod pointer;
 mod presentation;
 mod session_layout;
@@ -29,10 +30,19 @@ use wyndlet_core::groups::{Arrangement, MoveSet, WindowSet};
 use wyndlet_core::motion::ClickCapture;
 use wyndlet_core::nine_slice::NineSlice;
 use wyndlet_core::spatial::{self, DockSlot, Guides};
-use wyndlet_core::{Action, AppId, Desktop, Mode, Pose, WindowLayout, ray_box};
+use wyndlet_core::{APP_COUNT, Action, AppId, Desktop, Mode, Pose, WindowLayout, ray_box};
 
 #[derive(Resource, Default)]
 struct Model(Desktop);
+#[derive(Resource)]
+struct DemoMode { static_demo: bool }
+impl DemoMode {
+    fn initial(&self) -> Desktop {
+        if self.static_demo { Desktop::default() } else { Desktop::native_demo() }
+    }
+}
+
+fn dock_x(id: AppId) -> f32 { (id.index() as f32 - (APP_COUNT as f32 - 1.0) / 2.0) * 1.75 }
 #[derive(Component)]
 struct WindowRoot(AppId);
 #[derive(Clone, Copy)]
@@ -134,6 +144,7 @@ struct Interaction {
     hovered: Option<Hit>,
     press: ClickCapture<Hit>,
     pointer: PointerTimeline,
+    surface_press: Option<native_apps::SurfacePress>,
     guides: Guides,
 }
 impl Interaction {
@@ -141,13 +152,14 @@ impl Interaction {
         self.grab = None;
         self.hovered = None;
         self.press.cancel();
+        self.surface_press = None;
         self.guides = Guides::default();
     }
 }
 #[derive(Resource)]
 struct Theme {
-    title_active: [Handle<StandardMaterial>; 4],
-    title_idle: [Handle<StandardMaterial>; 4],
+    title_active: [Handle<StandardMaterial>; APP_COUNT],
+    title_idle: [Handle<StandardMaterial>; APP_COUNT],
     dock_active: Handle<StandardMaterial>,
     dock_idle: Handle<StandardMaterial>,
     dock_hidden: Handle<StandardMaterial>,
@@ -168,15 +180,15 @@ fn main() {
             std::process::exit(2);
         }
     };
-    let (path, check_only, layout) = match launch {
+    let (path, check_only, layout, static_demo) = match launch {
         theme::Launch::Help => {
             println!(
-                "Wyndlet [--theme <manifest.json>] [--layout <file.json> | --no-layout] [--acceptance-trace]\nWyndlet --check-theme <manifest.json>"
+                "Wyndlet [--theme <manifest.json>] [--layout <file.json> | --no-layout] [--static-demo] [--acceptance-trace]\nWyndlet --check-theme <manifest.json>"
             );
             return;
         }
-        theme::Launch::Run(path, layout) => (path, false, layout),
-        theme::Launch::Check(path) => (Some(path), true, session_layout::LayoutChoice::Disabled),
+        theme::Launch::Run(path, layout, static_demo) => (path, false, layout, static_demo),
+        theme::Launch::Check(path) => (Some(path), true, session_layout::LayoutChoice::Disabled, false),
     };
     let loaded = match theme::LoadedTheme::load(path.as_deref()) {
         Ok(loaded) => loaded,
@@ -190,13 +202,14 @@ fn main() {
         return;
     }
     let settings = loaded.config;
-    let (desktop, view, layout_store) = session_layout::LayoutStore::open(layout);
+    let demo = DemoMode { static_demo };
+    let (desktop, view, layout_store) = session_layout::LayoutStore::open_with_default(layout, demo.initial());
     let presentation = Presentation::new(&desktop);
     App::new()
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {
                 title: format!(
-                    "Wyndlet | {} | {:?} | Drag title • Right-drag rotate • 1–4 restore • R reset • F7 camera • F8 shadows • Shift align • Ctrl+arrows dock • Ctrl+click select • Ctrl+G group • Ctrl+T tile • F1 keyboard desk",
+                    "Wyndlet | {} | {:?} | Drag title • Right-drag rotate • 1–6 restore • R reset • F7 camera • F8 shadows • Shift align • Ctrl+arrows dock • Ctrl+click select • Ctrl+G group • Ctrl+T tile • F1 keyboard desk",
                     settings.name, view.target()
                 ),
                 resolution: WindowResolution::new(1440, 900),
@@ -217,6 +230,8 @@ fn main() {
         .insert_resource(settings)
         .insert_resource(loaded.chrome)
         .insert_resource(Model(desktop))
+        .insert_resource(demo)
+        .init_resource::<native_apps::NativeApps>()
         .init_resource::<Interaction>()
         .init_resource::<keyboard_desk::KeyboardDesk>()
         .insert_resource(view)
@@ -242,6 +257,7 @@ fn main() {
                 spatial_guides::sync,
                 group_markers::sync,
                 keyboard_desk::sync,
+                native_apps::update,
             )
                 .chain(),
         )
@@ -277,6 +293,7 @@ fn image_for(id: AppId) -> Image {
         AppId::Files => include_bytes!("../assets/files.png"),
         AppId::Monitor => include_bytes!("../assets/monitor.png"),
         AppId::Notes => include_bytes!("../assets/notes.png"),
+        AppId::Xeyes | AppId::Minesweeper => return native_apps::placeholder(false),
     };
     embedded_png(data)
 }
@@ -433,10 +450,15 @@ fn setup(
     let white = colour(&mut materials, p.lettering, true, surface_material);
     let button = colour(&mut materials, p.button, false, surface_material);
     let close = colour(&mut materials, p.close, false, surface_material);
-    let title_active = p
-        .accents
-        .map(|c| chrome_material(&mut materials, c, &title_image));
-    let title_idle = p.accents.map(|c| {
+    // Preserve the four existing theme accent slots; use distinct defaults for
+    // the two new application identities without invalidating theme manifests.
+    let accents: [[f32; 3]; APP_COUNT] = std::array::from_fn(|i| match i {
+        4 => [0.18, 0.65, 0.61],
+        5 => [0.68, 0.39, 0.19],
+        _ => p.accents[i],
+    });
+    let title_active = accents.map(|c| chrome_material(&mut materials, c, &title_image));
+    let title_idle = accents.map(|c| {
         chrome_material(
             &mut materials,
             c.map(|v| v * p.idle_title_factor),
@@ -557,8 +579,9 @@ fn setup(
             PieceKind::Bezel,
             geometry,
         );
+        let surface_image = images.add(image_for(id));
         let surface_mat = materials.add(StandardMaterial {
-            base_color_texture: Some(images.add(image_for(id))),
+            base_color_texture: Some(surface_image.clone()),
             unlit: true,
             ..default()
         });
@@ -581,6 +604,9 @@ fn setup(
             PieceKind::Content,
             geometry,
         );
+        if id.is_native() {
+            commands.entity(surface).insert(native_apps::NativeTexture(id, surface_image));
+        }
         let title = box_part(
             &mut commands,
             root,
@@ -609,7 +635,7 @@ fn setup(
             "Extruded title text",
             id.title(),
             Vec3::ZERO,
-            0.027,
+            if id == AppId::Minesweeper { 0.023 } else { 0.027 },
         );
         register_piece(
             &mut commands,
@@ -714,11 +740,11 @@ fn setup(
         &frame,
         "Dock housing",
         Vec3::ZERO,
-        Vec3::new(7.30, 0.60, 0.28),
+        Vec3::new(1.75 * APP_COUNT as f32 + 0.30, 0.60, 0.28),
         None,
     );
     for id in AppId::ALL {
-        let x = (id.index() as f32 - 1.5) * 1.75;
+        let x = dock_x(id);
         let entity = box_part(
             &mut commands,
             dock,
@@ -744,7 +770,7 @@ fn setup(
             "Dock label",
             id.title(),
             Vec3::new(x, 0., 0.28),
-            0.023,
+            if id == AppId::Minesweeper { 0.020 } else { 0.023 },
         );
         commands.entity(text).insert(DockPiece {
             app: id,
@@ -1182,6 +1208,8 @@ fn interact(
     mut model: ResMut<Model>,
     mut interaction: ResMut<Interaction>,
     mut presentation: ResMut<Presentation>,
+    demo: Res<DemoMode>,
+    mut apps: ResMut<native_apps::NativeApps>,
     buttons: Res<ButtonInput<MouseButton>>,
     keys: Res<ButtonInput<KeyCode>>,
     mut native_events: MessageReader<WindowEvent>,
@@ -1189,6 +1217,7 @@ fn interact(
     windows: Query<(Entity, &Window), With<PrimaryWindow>>,
     camera: Query<(&Camera, &GlobalTransform), With<DesktopCamera>>,
     hits: Query<(&Hit, &GlobalTransform)>,
+    content: Query<(&WindowPiece, &GlobalTransform)>,
 ) {
     // Consume the native batch even on a shortcut or focus-loss frame; never
     // replay stale presses or derive a press from the final cursor snapshot.
@@ -1209,7 +1238,8 @@ fn interact(
         return;
     }
     if keys.just_pressed(KeyCode::KeyR) {
-        model.0 = Desktop::default();
+        model.0 = demo.initial();
+        apps.reset();
         *presentation = Presentation::new(&model.0);
         interaction.cancel();
         interaction.pointer.reset(true, window.cursor_position());
@@ -1227,6 +1257,8 @@ fn interact(
         KeyCode::Digit2,
         KeyCode::Digit3,
         KeyCode::Digit4,
+        KeyCode::Digit5,
+        KeyCode::Digit6,
     ]) {
         if keys.just_pressed(key) {
             model.0.dispatch(id, Action::Restore);
@@ -1253,7 +1285,7 @@ fn interact(
     let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
     let align = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
     let allowed = WindowSet::from_filter(|id| presentation.window(id).interactive());
-    if interaction.grab.is_none() && interaction.press.held().is_none() {
+    if interaction.grab.is_none() && interaction.press.held().is_none() && interaction.surface_press.is_none() {
         let selection_command = if keys.just_pressed(KeyCode::Escape) {
             model.0.clear_selection();
             true
@@ -1281,7 +1313,7 @@ fn interact(
         }
     }
     // Dock shortcuts only affect a settled normal window; never steal capture.
-    if ctrl && interaction.grab.is_none() && interaction.press.held().is_none() {
+    if ctrl && interaction.grab.is_none() && interaction.press.held().is_none() && interaction.surface_press.is_none() {
         if let Some(id) = model
             .0
             .focused()
@@ -1337,7 +1369,7 @@ fn interact(
             PointerAction::Press(button, Some(cursor))
                 if matches!(button, MouseButton::Left | MouseButton::Right)
                     && interaction.grab.is_none()
-                    && interaction.press.held().is_none() =>
+                    && interaction.press.held().is_none() && interaction.surface_press.is_none() =>
             {
                 if let Some(hit) = hit_at(cursor, &model.0, &presentation, camera, &hits) {
                     if button == MouseButton::Left && hit.part.click_action().is_some() {
@@ -1349,6 +1381,18 @@ fn interact(
                         if model.0.selectable(hit.app) {
                             model.0.dispatch(hit.app, Action::Focus);
                             model.0.toggle_selection(hit.app);
+                        }
+                    } else if hit.app.is_native() && hit.part == Part::Surface
+                        && !keys.pressed(KeyCode::AltLeft) && !keys.pressed(KeyCode::AltRight)
+                    {
+                        // Map to the displayed content quad before raising the window.
+                        // The press position, not its later focused depth, owns the click.
+                        if let Some(pixel) = content.iter().find(|(piece, _)| piece.app == hit.app && matches!(piece.kind, PieceKind::Content))
+                            .and_then(|(_, transform)| native_apps::coords(camera, transform, cursor, true))
+                        {
+                            model.0.dispatch(hit.app, Action::Focus);
+                            model.0.clear_selection();
+                            interaction.surface_press = Some(native_apps::SurfacePress { app: hit.app, button, cursor, pixel });
                         }
                     } else {
                         let lock_aspect =
@@ -1362,7 +1406,19 @@ fn interact(
                 }
             }
             PointerAction::Release(button, cursor) => {
-                if let Some(grab) = interaction.grab.filter(|grab| grab.button == button) {
+                if let Some(press) = interaction.surface_press.filter(|press| press.button == button) {
+                    interaction.surface_press = None;
+                    // A click must release on the same unobscured content, with
+                    // a small motion tolerance. No drag or chrome action leaks.
+                    if let Some(cursor) = cursor.filter(|cursor| cursor.distance(press.cursor) <= 8.0) {
+                        if hit_at(cursor, &model.0, &presentation, camera, &hits) == Some(Hit { app: press.app, part: Part::Surface })
+                            && content.iter().find(|(piece, _)| piece.app == press.app && matches!(piece.kind, PieceKind::Content))
+                                .and_then(|(_, transform)| native_apps::coords(camera, transform, cursor, true)).is_some()
+                        {
+                            apps.click(press);
+                        }
+                    }
+                } else if let Some(grab) = interaction.grab.filter(|grab| grab.button == button) {
                     // Apply the final sample before relinquishing capture, even
                     // if down, motion and up all arrived in this update.
                     if let Some(cursor) = cursor {
@@ -1398,6 +1454,9 @@ fn interact(
         interaction.grab = None;
     }
     interaction.guides = Guides::default();
+    if interaction.surface_press.is_some_and(|press| !buttons.pressed(press.button)) {
+        interaction.surface_press = None;
+    }
     if !buttons.pressed(MouseButton::Left) {
         interaction.press.cancel();
     }
@@ -1420,6 +1479,7 @@ fn toggle_shadows(
         || !windows.single().is_ok_and(|window| window.focused)
         || interaction.grab.is_some()
         || interaction.press.held().is_some()
+        || interaction.surface_press.is_some()
     {
         return;
     }

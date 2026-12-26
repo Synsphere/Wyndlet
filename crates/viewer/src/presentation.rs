@@ -3,7 +3,7 @@ use super::{Hit, Interaction, Model, Part, pose_transform};
 use crate::theme::{MotionSettings, ThemeConfig};
 use bevy::prelude::*;
 use wyndlet_core::{
-    AppId, Desktop, Mode, WindowLayout,
+    APP_COUNT, AppId, Desktop, Mode, WindowLayout,
     motion::{Progress, approach, smoothstep},
 };
 
@@ -19,7 +19,7 @@ impl Sample {
         if !model.presented(app) {
             // Collapse into the corresponding physical dock button. The model
             // retains the full normal layout and pose, even after closing.
-            transform = Transform::from_xyz((app.index() as f32 - 1.5) * 1.75, -3.43, 1.68)
+            transform = Transform::from_xyz(super::dock_x(app), -3.43, 1.68)
                 .with_scale(Vec3::splat(0.12));
         }
         Self {
@@ -140,7 +140,7 @@ impl VisualWindow {
 }
 
 #[derive(Resource)]
-pub(crate) struct Presentation([VisualWindow; 4]);
+pub(crate) struct Presentation([VisualWindow; APP_COUNT]);
 
 impl Default for Presentation {
     fn default() -> Self {
@@ -189,7 +189,7 @@ impl ButtonFeedback {
 }
 
 #[derive(Resource, Default)]
-pub(crate) struct Feedback([[ButtonFeedback; 5]; 4]);
+pub(crate) struct Feedback([[ButtonFeedback; 5]; APP_COUNT]);
 
 impl Feedback {
     pub fn get(&self, hit: Hit) -> ButtonFeedback {

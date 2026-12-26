@@ -41,13 +41,13 @@ Gate: real GPU usability, predictable focus and restore, no orphaned grabs, safe
 
 ## M3 — Interactive built-ins and dynamic surface interface
 
-- Native deterministic demo state: mock terminal, files fixture, simulated monitor, editable notes. No unrestricted host command or filesystem access.
+- **26 December refinement:** start with Xeyes and Minesweeper as separate native processes. [M3.1 native apps](m3-native-apps.md) implements fixed sibling executables, a bounded local stdio pixel/input protocol and process ownership. Keep Terminal, Files, Monitor and Notes as static regression fixtures; later native implementations may follow. No unrestricted host command or filesystem access. Each future native app must run in its own independent process; no app logic in the desktop renderer.
 - Generalise fixed registry to stable dynamic window identities; built-ins use backend-neutral interface first.
 - Events for open/metadata/close/disconnect/full/damage; commands for visibility, refresh, focus, pointer/button/wheel/key/resize. Support child and popup semantics.
 - Synthetic damage generator: dimensions, crop bounds, byte counts, generations, ordered sequences, full refresh on gap/resize/restore/reconnect, bounded queues and allocations.
 - Persistent textures and partial uploads; measure cost compared with full copies. Ray-to-surface UV/pixel mapping through rotation/scaling.
 
-Gate: deterministic dynamic surfaces, resync, stale-ID rejection, transformed input and bounded memory/upload. No Xpra prerequisite.
+Gate: separate app processes and crash isolation, deterministic dynamic surfaces, resync, stale-ID rejection, transformed input and bounded memory/upload. Real screenshots and ideally video required. No Xpra prerequisite.
 
 ## M4 — Optional read-only Potbot Xpra adapter
 

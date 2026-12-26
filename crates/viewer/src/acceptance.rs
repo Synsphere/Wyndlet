@@ -35,6 +35,8 @@ pub(crate) fn trace_scene(
     camera: Query<(&Camera, &GlobalTransform, &Projection), With<DesktopCamera>>,
     view: Res<View>,
     desk: Res<crate::keyboard_desk::KeyboardDesk>,
+    apps: Res<crate::native_apps::NativeApps>,
+    content: Query<(&crate::WindowPiece, &GlobalTransform)>,
     hits: Query<(&Hit, &GlobalTransform)>,
     light: Query<&DirectionalLight, With<KeyLight>>,
 ) {
@@ -92,6 +94,23 @@ pub(crate) fn trace_scene(
             }
         }
     }
+    // Named points inside the real content mesh support native input tests.
+    for (piece, global) in &content {
+        if !piece.app.is_native() || !matches!(piece.kind, crate::PieceKind::Content)
+            || !presentation.window(piece.app).interactive() { continue; }
+        let samples: &[(&str, f32, f32)] = match piece.app {
+            AppId::Minesweeper => &[("cell00", 138.5, 56.5), ("cell88", 338.5, 256.5), ("new", 418.0, 25.0)],
+            AppId::Xeyes => &[("left-eye", 141.0, 142.0), ("right-eye", 339.0, 142.0)],
+            _ => &[],
+        };
+        for &(label, x, y) in samples {
+            let world = global.affine().transform_point3(Vec3::new(x / wyndlet_surface::WIDTH as f32 - 0.5, 0.5 - y / wyndlet_surface::HEIGHT as f32, 0.0));
+            if let Ok(point) = camera.world_to_viewport(transform, world) {
+                let point = point * window.scale_factor() as f32;
+                if point.is_finite() { points.push(format!("\"{}:{label}\":[{:.0},{:.0}]", piece.app.index(), point.x, point.y)); }
+            }
+        }
+    }
     if points.is_empty() {
         return;
     }
@@ -141,8 +160,9 @@ pub(crate) fn trace_scene(
     let desk_app = desk.target().index();
     let desk_page = desk.page_name();
     let desk_focus = serde_json::to_string(&desk.focused_label(&model.0)).expect("JSON string");
+    let native = serde_json::to_string(&apps.report()).expect("native process trace");
     let line = format!(
-        "{{\"deskOpen\":{desk_open},\"deskApp\":{desk_app},\"deskPage\":\"{desk_page}\",\"deskFocus\":{desk_focus},\"focused\":{focused},\"order\":{order:?},\"cameraOrbits\":{orbits:?},\"grabbed\":{grabbed},\"selection\":[{selection}],\"groups\":[{groups}],\"snapGuides\":[{guide_x},{guide_y}],\"pressed\":{pressed},\"hovered\":{hovered},\"depression\":{depression:.5},\"settled\":{settled},\"keyShadows\":{shadows},\"cameraMode\":\"{mode}\",\"cameraTarget\":\"{:?}\",\"cameraTransition\":{},\"cameraFlatten\":{:.5},\"cameraOrbit\":[{:.5},{:.5}],\"cameraZoom\":{:.5},\"windowFocused\":{},\"windows\":[{}],\"points\":{{{}}}}}",
+        "{{\"nativeApps\":{native},\"deskOpen\":{desk_open},\"deskApp\":{desk_app},\"deskPage\":\"{desk_page}\",\"deskFocus\":{desk_focus},\"focused\":{focused},\"order\":{order:?},\"cameraOrbits\":{orbits:?},\"grabbed\":{grabbed},\"selection\":[{selection}],\"groups\":[{groups}],\"snapGuides\":[{guide_x},{guide_y}],\"pressed\":{pressed},\"hovered\":{hovered},\"depression\":{depression:.5},\"settled\":{settled},\"keyShadows\":{shadows},\"cameraMode\":\"{mode}\",\"cameraTarget\":\"{:?}\",\"cameraTransition\":{},\"cameraFlatten\":{:.5},\"cameraOrbit\":[{:.5},{:.5}],\"cameraZoom\":{:.5},\"windowFocused\":{},\"windows\":[{}],\"points\":{{{}}}}}",
         view.target(),
         view.transitioning(),
         view.flatten(),

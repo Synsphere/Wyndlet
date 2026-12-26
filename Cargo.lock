@@ -6337,10 +6337,22 @@ dependencies = [
  "serde",
  "serde_json",
  "wyndlet-core",
+ "wyndlet-surface",
 ]
 
 [[package]]
 name = "wyndlet-core"
+version = "0.1.0"
+
+[[package]]
+name = "wyndlet-native-apps"
+version = "0.1.0"
+dependencies = [
+ "wyndlet-surface",
+]
+
+[[package]]
+name = "wyndlet-surface"
 version = "0.1.0"
 
 [[package]]
