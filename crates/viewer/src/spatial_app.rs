@@ -442,7 +442,7 @@ impl SpatialApp {
         }} else {match node {
             40..=45 => ScrollRegion::Tree,
             21 | 30..=35 | 1000..=100_000_059 => ScrollRegion::Gallery,
-            id if id==pointer::DRAG_CONTROL_BASE+16 => ScrollRegion::Gallery,
+            id if id==pointer::DRAG_CONTROL_BASE+16 || (pointer::DRAG_CONTROL_BASE+20..=pointer::DRAG_CONTROL_BASE+22).contains(&id) => ScrollRegion::Gallery,
             id if (pointer::DRAG_CONTROL_BASE+17..=pointer::DRAG_CONTROL_BASE+19).contains(&id) => ScrollRegion::Tree,
             _=>return false,
         }};

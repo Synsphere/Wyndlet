@@ -10,6 +10,10 @@ use wyndlet_surface::{spatial_ui::{self as wire, Command, Node, Preview, Scene},
 
 const SCRUB: u32 = pointer::DRAG_CONTROL_BASE + 16;
 const MOVE_ITEM: u32 = pointer::DRAG_CONTROL_BASE + 20;
+const TRIM_START: u32 = pointer::DRAG_CONTROL_BASE + 21;
+const TRIM_END: u32 = pointer::DRAG_CONTROL_BASE + 22;
+const REDO: u32 = 16;
+fn item_control(id:u32)->bool {matches!(id,MOVE_ITEM|TRIM_START|TRIM_END)}
 const MAX_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_EVENTS: usize = 100_000;
 const MAX_LANES: usize = 512;
@@ -289,9 +293,9 @@ type TimeRange = (f64,f64);
 #[derive(Clone,Debug)]
 enum Undo { CueLane(usize,Vec<Event>), Move(ItemKey,Option<TimeRange>) }
 #[derive(Clone,Copy,Debug)]
-struct ItemDrag { key:ItemKey, before:TimeRange, preview:TimeRange, press:f32, resume:bool }
+struct ItemDrag { target:u32, key:ItemKey, before:TimeRange, preview:TimeRange, press:f32, resume:bool }
 struct Browser { timeline: Timeline, first: f64, span: f64, cursor:f64, page:usize, selected:Option<Select>, actions:BTreeMap<u32,Select>, transport:Transport, cues:Option<usize>, undo:Vec<Undo>, scrub:Option<Scrub>, track_offset:f64, header_width:u16, track_height:u16, layout_drag:Option<LayoutDrag>,
-    local_times:BTreeMap<ItemKey,TimeRange>, item_drag:Option<ItemDrag>,
+    local_times:BTreeMap<ItemKey,TimeRange>, item_drag:Option<ItemDrag>, redo:Vec<Undo>,
     range:Option<(f64,f64)>, loop_enabled:bool, snap_enabled:bool, snap_points:Vec<f64>,
 }
 fn solid(id:u32,rect:[u16;4],title:&str,colour:[u8;3],actionable:bool,depth:u16,elevation:u16)->Node { Node {id,parent:0,rect,actionable,depth,elevation,yaw:0,colour,label:label(title),preview:None} }
@@ -328,7 +332,7 @@ impl Browser {
         }
         snap_points.sort_by(f64::total_cmp);snap_points.dedup();
         Self {timeline,first:0.,span,cursor:0.,page:0,selected:None,actions:BTreeMap::new(),transport:Transport::new(span),cues:None,undo:vec![],scrub:None,track_offset:0.,header_width:200,track_height:132,layout_drag:None,
-            range:None,loop_enabled:false,snap_enabled:true,snap_points,local_times:BTreeMap::new(),item_drag:None}
+            range:None,loop_enabled:false,snap_enabled:true,snap_points,local_times:BTreeMap::new(),item_drag:None,redo:vec![]}
     }
     fn clamp(&mut self) { self.span=self.span.clamp(self.timeline.duration.min(0.05),self.timeline.duration); self.first=self.first.clamp(0.,(self.timeline.duration-self.span).max(0.)); }
     fn track_pitch(&self)->u16 {self.track_height+TRACK_GAP}
@@ -413,21 +417,42 @@ impl Browser {
         }
         if e.kind==PointerKind::Up {self.finish_layout(false);}
     }
+    fn push_history(stack:&mut Vec<Undo>,change:Undo) {
+        if stack.len()==32 {stack.remove(0);}
+        stack.push(change);
+    }
     fn push_undo(&mut self, change:Undo) {
-        if self.undo.len()==32 {self.undo.remove(0);}
-        self.undo.push(change);
+        self.redo.clear();
+        Self::push_history(&mut self.undo,change);
     }
     fn remember(&mut self, lane:usize) {
         let old=self.timeline.lanes[lane].events.clone();
         self.push_undo(Undo::CueLane(lane,old));
     }
-    fn undo_edit(&mut self) {
-        match self.undo.pop() {
-            Some(Undo::CueLane(lane,old))=>self.timeline.lanes[lane].events=old,
-            Some(Undo::Move(key,Some(old)))=>{self.local_times.insert(key,old);},
-            Some(Undo::Move(key,None))=>{self.local_times.remove(&key);},
-            None=>return,
+    // Swapping a state with the current state produces its exact inverse.
+    // Redo must not clear the rest of its stack like a fresh edit does.
+    fn swap_history(&mut self,change:Undo)->Undo {
+        match change {
+            Undo::CueLane(lane,old)=>Undo::CueLane(lane,std::mem::replace(&mut self.timeline.lanes[lane].events,old)),
+            Undo::Move(key,old)=>{
+                let previous=match old {
+                    Some(times)=>self.local_times.insert(key,times),
+                    None=>self.local_times.remove(&key),
+                };
+                Undo::Move(key,previous)
+            }
         }
+    }
+    fn undo_edit(&mut self) {
+        let Some(change)=self.undo.pop() else {return;};
+        let inverse=self.swap_history(change);
+        Self::push_history(&mut self.redo,inverse);
+        self.selected=None;
+    }
+    fn redo_edit(&mut self) {
+        let Some(change)=self.redo.pop() else {return;};
+        let inverse=self.swap_history(change);
+        Self::push_history(&mut self.undo,inverse);
         self.selected=None;
     }
     fn selected_item(&self)->Option<ItemKey> {
@@ -439,6 +464,39 @@ impl Browser {
         if let Some(d)=self.item_drag.filter(|d|d.key==key) {return d.preview;}
         if let Some(&times)=self.local_times.get(&key) {return times;}
         let e=&self.timeline.lanes[key.0].events[key.1]; (e.start,e.end)
+    }
+    fn can_trim(&self,key:ItemKey)->bool {
+        let e=&self.timeline.lanes[key.0].events[key.1];
+        // Point markers, derived analysis values and scratch cues have no
+        // editable media length. Keep their source semantics unchanged.
+        matches!(e.kind,Kind::Block|Kind::Note(_)) && e.end>e.start
+    }
+    fn snap_in_bounds(&self,requested:f64,lo:f64,hi:f64)->f64 {
+        let requested=requested.clamp(lo,hi);
+        let mut at=self.quantize(requested).clamp(lo,hi);
+        if self.snap_enabled {
+            let first=self.snap_points.partition_point(|&t|t<lo);
+            let last=self.snap_points.partition_point(|&t|t<=hi);
+            let points=&self.snap_points[first..last];
+            let i=points.partition_point(|&t|t<requested);
+            let nearest=i.checked_sub(1).and_then(|j|points.get(j)).into_iter()
+                .chain(points.get(i)).copied()
+                .min_by(|a,b|(a-requested).abs().total_cmp(&(b-requested).abs()));
+            let radius=self.span*SNAP_RADIUS/f64::from(TIMELINE_RIGHT-self.header_width);
+            if let Some(t)=nearest.filter(|t|(t-requested).abs()<=radius) {at=t;}
+        }
+        at
+    }
+    fn trim_preview(&self,target:u32,before:TimeRange,delta:f32)->TimeRange {
+        if !delta.is_finite() || delta.abs()<0.5 {return before;}
+        let (start,end)=(before.0.clamp(0.,self.timeline.duration),before.1.clamp(0.,self.timeline.duration));
+        let minimum=self.timeline.edit_step.min(end-start).max(0.);
+        let dt=f64::from(delta)*self.span/f64::from(TIMELINE_RIGHT-self.header_width);
+        match target {
+            TRIM_START if dt>0.=>(self.snap_in_bounds(start+dt,start,(end-minimum).max(start)),end),
+            TRIM_END if dt<0.=>(start,self.snap_in_bounds(end+dt,(start+minimum).min(end),end)),
+            _=>before,
+        }
     }
     fn item_preview(&self,before:TimeRange,delta:f32)->TimeRange {
         if !delta.is_finite() || delta.abs()<0.5 {return before;}
@@ -479,14 +537,17 @@ impl Browser {
     }
     fn item_pointer(&mut self,frame:PointerFrame) {
         let e=frame.event;let sample=e.sample;
-        if e.target!=Target(MOVE_ITEM) || self.scrub.is_some() || self.layout_drag.is_some()
+        let target=e.target.0;
+        if !item_control(target) || self.scrub.is_some() || self.layout_drag.is_some()
             || sample.pointer_id!=1 || sample.pointer_type!=PointerType::Mouse || !sample.is_primary {return;}
+        if self.item_drag.is_some_and(|d|d.target!=target) {return;}
         match e.kind {
             PointerKind::Down if self.item_drag.is_none() && sample.button==0 && sample.buttons==1=>{
                 let Some((key,g))=self.selected_item().zip(frame.geometry) else {return;};
+                if target!=MOVE_ITEM && !self.can_trim(key) {return;}
                 let before=self.event_times(key);
                 let resume=self.transport.playing();self.transport.pause();
-                self.item_drag=Some(ItemDrag {key,before,preview:before,press:g.offset[0],resume});
+                self.item_drag=Some(ItemDrag {target,key,before,preview:before,press:g.offset[0],resume});
             }
             PointerKind::Move if self.item_drag.is_some() && sample.buttons==1=>{},
             PointerKind::Up if self.item_drag.is_some() && sample.button==0 && sample.buttons==0=>{},
@@ -494,7 +555,9 @@ impl Browser {
             _=>return,
         }
         if let (Some(g),Some(d))=(frame.geometry,self.item_drag) {
-            let preview=self.item_preview(d.before,g.offset[0]-d.press);
+            let delta=g.offset[0]-d.press;
+            let preview=if d.target==MOVE_ITEM {self.item_preview(d.before,delta)}
+                else {self.trim_preview(d.target,d.before,delta)};
             if let Some(active)=&mut self.item_drag {active.preview=preview;}
         }
         if e.kind==PointerKind::Up {self.finish_item_drag(false,true);}
@@ -584,7 +647,7 @@ impl Browser {
     }
     fn pointer(&mut self,frame:PointerFrame) {
         let e=frame.event;let s=e.sample;
-        if e.target==Target(MOVE_ITEM) {self.item_pointer(frame);return;}
+        if item_control(e.target.0) {self.item_pointer(frame);return;}
         if self.item_drag.is_some() {return;}
         if layout_control(e.target.0) {self.layout_pointer(frame);return;}
         if self.layout_drag.is_some() || e.target!=Target(SCRUB) || s.pointer_id!=1 || s.pointer_type!=PointerType::Mouse || !s.is_primary {return;}
@@ -663,6 +726,7 @@ impl Browser {
             }
             10|11=>if let (Some(l),Some(Select::Event(sl,i)))=(self.cues,self.selected.clone()) { if l==sl && i<self.timeline.lanes[l].events.len(){self.remember(l);let delta=if id==10{-self.timeline.edit_step}else{self.timeline.edit_step};let at=self.quantize(self.timeline.lanes[l].events[i].start+delta);let e=&mut self.timeline.lanes[l].events[i];e.start=at;e.end=at;e.detail=format!("Local cue {at:.6}s");self.transport.seek(at);self.cursor=at;} },
             12=>self.undo_edit(),
+            REDO=>self.redo_edit(),
             wire::POLL_NODE=>{},
             _=>if let Some(s)=self.actions.get(&id).cloned() { self.cursor=match &s {Select::Seek(t)=>*t,Select::Event(l,i)=>self.event_times((*l,*i)).0,Select::Bin(_,a,b,_)=> (a+b)/2.};self.transport.seek(self.cursor);self.selected=Some(s); },
         }
@@ -700,11 +764,14 @@ impl Browser {
         nodes.push(ruler);
         nodes.push(solid(21,[10,112,x-20,35],&format!("{:.3}s",self.cursor),GOLD,false,20,0));
         let rows=self.visible_tracks();
-        let can_move=self.selected_item().is_some();
-        // Reserve the footer, optional move handle, and all headers before
-        // allocating events. A captured handle never disappears on a move.
+        let selected_item=self.selected_item();
+        let can_move=selected_item.is_some();
+        let can_trim=selected_item.is_some_and(|key|self.can_trim(key));
+        let mut body_emitted=false;
+        // Reserve the footer including redo, both trim controls, and a
+        // fallback move handle even if the selected body moves offscreen.
         let slots=rows.len();
-        let available=wire::MAX_NODES.saturating_sub(nodes.len()+7+can_move as usize+slots);
+        let available=wire::MAX_NODES.saturating_sub(nodes.len()+8+can_move as usize+2*can_trim as usize+slots);
         let bins=(available/slots.max(1)).min(BINS);
         for (slot,(li,y)) in rows.into_iter().enumerate() {
             let lane=&self.timeline.lanes[li];
@@ -733,8 +800,11 @@ impl Browser {
                 }
             } else {
                 for (i,e,(start,end)) in vis {
-                    let id=1000+li as u32*MAX_EVENTS as u32+i as u32;
                     let chosen=matches!(&self.selected,Some(Select::Event(l,k)) if *l==li&&*k==i);
+                    // The selected body itself owns the stable capture ID.
+                    // Other bodies retain their ordinary activation IDs.
+                    let direct=selected_item==Some((li,i));
+                    let id=if direct {MOVE_ITEM}else{1000+li as u32*MAX_EVENTS as u32+i as u32};
                     let x1=((start-self.first)/self.span*f64::from(w)).clamp(0.,f64::from(w-10)) as u16;
                     let x2=((end-self.first)/self.span*f64::from(w)).clamp(0.,f64::from(w)) as u16;
                     let width=x2.saturating_sub(x1).max(10).min(w-x1);
@@ -747,6 +817,7 @@ impl Browser {
                     let offset=((u32::from(offset)*u32::from(h)/132) as u16).min(h-height);
                     if let Some(rect)=Self::clip_track(x+x1,y+i32::from(offset),width,height) {
                         self.actions.insert(id,Select::Event(li,i));
+                        body_emitted|=direct;
                         let moved=self.local_times.contains_key(&(li,i)) || self.item_drag.is_some_and(|d|d.key==(li,i)&&d.before!=d.preview);
                         nodes.push(solid(id,rect,&e.title,if chosen{GOLD}else if moved{[48,147,133]}else{color},true,depth,if chosen{18}else{0}));
                     }
@@ -767,20 +838,33 @@ impl Browser {
                 format!("RANGE {a:.6}-{b:.6}s | {:.6}s{}",b-a,if self.loop_enabled {" LOOP"}else{""})
             } else {format!("{} | {}",self.transport.label(),self.timeline.clock)},
         };
-        nodes.push(solid(22,[10,458,if can_move{750}else{980},42],&detail,DARK,false,10,0));
-        if can_move {
-            nodes.push(solid(MOVE_ITEM,[770,458,220,42],if self.item_drag.is_some(){"MOVING LOCAL ITEM"}else{"DRAG LOCAL MOVE"},
-                if self.item_drag.is_some(){GOLD}else{CONTROL},true,18,0));
+        let fallback=can_move && !body_emitted;
+        let detail_width=980-220*(fallback as u16)-260*(can_trim as u16);
+        nodes.push(solid(22,[10,458,detail_width,42],&detail,DARK,false,10,0));
+        let mut control_x=10+detail_width+10;
+        if fallback {
+            // Keep the same target alive even when dragging beyond the
+            // visible time window or into a dense aggregate bin.
+            let (l,i)=selected_item.expect("selected item");
+            self.actions.insert(MOVE_ITEM,Select::Event(l,i));
+            nodes.push(solid(MOVE_ITEM,[control_x,458,210,42],"DRAG LOCAL MOVE",CONTROL,true,18,0));
+            control_x+=220;
+        }
+        if can_trim {
+            for (i,(id,title)) in [(TRIM_START,"DRAG IN"),(TRIM_END,"DRAG OUT")].into_iter().enumerate() {
+                let active=self.item_drag.is_some_and(|d|d.target==id);
+                nodes.push(solid(id,[control_x+i as u16*130,458,120,42],title,if active{GOLD}else{CONTROL},true,18,0));
+            }
         }
         nodes.push(solid(23,[10,510,335,40],&format!("{:.2}-{:.2}s / track {} / page {}",self.first,last,self.track_offset as usize/usize::from(self.track_pitch())+1,self.page+1),DARK,false,8,0));
         let cue_selected=matches!((&self.selected,self.cues),(Some(Select::Event(l,_)),Some(c)) if *l==c);
-        for (i,title) in [if self.transport.playing(){"PAUSE"}else{"PLAY"},"ADD CUE","CUE -","CUE +","UNDO"].iter().enumerate(){
-            let enabled=match i{2|3=>cue_selected,4=>!self.undo.is_empty(),_=>true};
-            nodes.push(solid(8+i as u32,[350+i as u16*128,510,122,40],title,if enabled{CONTROL}else{DARK},enabled,18,0));
+        for (i,(id,title)) in [(8,if self.transport.playing(){"PAUSE"}else{"PLAY"}),(9,"ADD CUE"),(10,"CUE -"),(11,"CUE +"),(12,"UNDO"),(REDO,"REDO")].into_iter().enumerate(){
+            let enabled=match id{10|11=>cue_selected,12=>!self.undo.is_empty(),REDO=>!self.redo.is_empty(),_=>true};
+            nodes.push(solid(id,[350+i as u16*107,510,102,40],title,if enabled{CONTROL}else{DARK},enabled,18,0));
         }
         let capture=pointer::capture_marker(self.scrub.as_ref().map(|_|Target(SCRUB))
             .or_else(||self.layout_drag.map(|d|Target(d.target)))
-            .or_else(||self.item_drag.map(|_|Target(MOVE_ITEM)))).expect("stable timeline control");
+            .or_else(||self.item_drag.map(|d|Target(d.target)))).expect("stable timeline control");
         Scene {revision,groups:vec![capture],nodes}
     }
 }
@@ -797,7 +881,7 @@ fn serve(browser:&mut Browser,mut input:impl Read,mut output:impl io::Write)->io
                         browser.activate(command.node);
                     }
                     Request::Pointer(frame)=>{
-                        if !frame.admitted(scene) || (frame.event.target!=Target(SCRUB) && frame.event.target!=Target(MOVE_ITEM) && !layout_control(frame.event.target.0)) {return Err(bad("Invalid timeline pointer"));}
+                        if !frame.admitted(scene) || (frame.event.target!=Target(SCRUB) && !item_control(frame.event.target.0) && !layout_control(frame.event.target.0)) {return Err(bad("Invalid timeline pointer"));}
                         browser.pointer(frame);
                     }
                     Request::Input(frame)=>{
@@ -867,6 +951,48 @@ mod tests {
         assert!(b.local_times.is_empty());assert_eq!(b.event_times((0,0)),(2.,4.));
         assert_eq!(b.item_preview((2.,4.),10000.),(8.,10.));
         assert_eq!(b.item_preview((2.,4.),-10000.),(0.,2.));
+        b.activate(REDO);
+        assert!((b.event_times((0,0)).0-5.05).abs()<1e-9);
+        b.activate(12);
+        assert_eq!(b.event_times((0,0)),(2.,4.));
+    }
+
+    #[test]
+    fn trim_controls_are_transactional_and_redo_is_invalidated_by_new_edits() {
+        let mut t=Timeline::new("Trim".into(),"Seconds".into(),10.).unwrap();
+        t.edit_step=0.01;
+        t.lane("Clips",vec![event(2.,6.,"Clip","Source",Kind::Block)]).unwrap();
+        let mut b=Browser::new(t);b.snap_enabled=false;b.scene(1);b.activate(1000);
+        let scene=b.scene(2);scene.validate().unwrap();
+        assert!(scene.nodes.iter().any(|n|n.id==MOVE_ITEM && n.rect[1]>=TRACK_TOP && n.rect[1]<TRACK_BOTTOM));
+        let frame=|target,kind,button,buttons,offset|PointerFrame {revision:2,event:wyndlet_surface::spatial_pointer::Event {
+            kind,target:Target(target),related_target:None,sample:wyndlet_surface::spatial_pointer::Sample {pointer_id:1,pointer_type:PointerType::Mouse,is_primary:true,
+            client:[0.;2],canvas:[0.;2],button,buttons,pressure:if buttons==0 {0.}else{0.5},width:1.,height:1.,tilt_x:0,tilt_y:0,twist:0,modifiers:0,timestamp_ms:0.}},
+            geometry:Some(pointer::HitGeometry {offset:[offset,0.],position:[0.;3],normal:[0.,0.,1.]})};
+        let down=frame(TRIM_START,PointerKind::Down,0,1,10.);
+        assert!(down.admitted(&scene));b.pointer(down);
+        b.pointer(frame(TRIM_START,PointerKind::Move,-1,1,88.));
+        assert_eq!(b.event_times((0,0)),(3.,6.));assert!(b.local_times.is_empty());
+        assert_eq!(pointer::capture_intent(&b.scene(3)).unwrap(),pointer::CaptureIntent::Requested(Target(TRIM_START)));
+        // Unrelated lifecycle events cannot cancel another captured control.
+        b.pointer(frame(TRIM_END,PointerKind::Cancel,-1,0,88.));assert!(b.item_drag.is_some());
+        b.pointer(frame(TRIM_START,PointerKind::Cancel,-1,0,88.));
+        assert_eq!(b.event_times((0,0)),(2.,6.));assert!(b.undo.is_empty());
+        b.pointer(down);b.pointer(frame(TRIM_START,PointerKind::Up,0,0,88.));
+        assert_eq!(b.event_times((0,0)),(3.,6.));assert_eq!(b.undo.len(),1);
+        b.activate(12);assert_eq!(b.event_times((0,0)),(2.,6.));
+        b.activate(REDO);assert_eq!(b.event_times((0,0)),(3.,6.));
+        b.activate(12);assert_eq!(b.redo.len(),1);
+        b.scene(4);b.activate(1000);
+        b.pointer(frame(TRIM_END,PointerKind::Down,0,1,100.));
+        b.pointer(frame(TRIM_END,PointerKind::Up,0,0,22.));
+        assert_eq!(b.event_times((0,0)),(2.,5.));assert!(b.redo.is_empty());
+        assert_eq!(b.timeline.lanes[0].events[0].end,6.);
+        let (a,z)=b.trim_preview(TRIM_START,(2.,6.),1e6);
+        assert!(a>=2. && z==6. && z-a>=0.009999);
+        assert_eq!(b.trim_preview(TRIM_END,(2.,6.),10000.),(2.,6.));
+        b.first=8.;b.span=2.;let offscreen=b.scene(5);offscreen.validate().unwrap();
+        assert!(offscreen.nodes.iter().any(|n|n.id==MOVE_ITEM && n.rect[1]==458));
     }
 
     #[test]
@@ -1014,7 +1140,7 @@ mod tests {
         browser.activate(1001);
         let selected=browser.scene(2);
         selected.validate().unwrap();
-        assert!(selected.nodes.iter().any(|n| n.id==1001 && n.elevation==18));
+        assert!(selected.nodes.iter().any(|n| n.id==MOVE_ITEM && n.elevation==18));
         assert!(selected.nodes.iter().any(|n| n.id==22 && n.label.contains("sample 26400")));
     }
 
