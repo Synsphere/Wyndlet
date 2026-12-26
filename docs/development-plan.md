@@ -30,7 +30,7 @@ Gate: both platform source checks and actual device/input acceptance per [checkl
 
 ## M2 — Desktop polish and ergonomics
 
-- Independent width/height, min/max bounds, resize anchors and stable chrome thickness; local sizing does not imply application resolution changes.
+- Independent width/height, min/max bounds, resize anchors and stable chrome thickness; local sizing does not imply application resolution changes. First source increment implements bottom-right resizing, a fixed local top-left anchor and Shift ratio lock. See [M2 sizing](m2-sizing.md); exact-head graphical acceptance is outstanding.
 - Smooth focus/hover/press animations, physical button depression, minimise/maximise transitions; preserve grab ownership during motion.
 - Theme abstraction, replaceable geometry, materials, lighting, shadows, transparency and optional reflections. Improved title typography: compare extruded glyphs and shaped texture text.
 - Orthographic/perspective modes, keyboard navigation, reset/recovery, accessible non-spatial alternatives.

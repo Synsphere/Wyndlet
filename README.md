@@ -14,7 +14,7 @@ The long-term goal is an extensible spatial desktop for local and remote Potbot 
 
 - Solid 3D window bodies with real depth, separate ECS mesh children and PBR chrome.
 - Extruded title lettering and button symbols, independently pickable close, minimise, maximise and resize controls.
-- Focus, movement, rotation, proportional resizing, minimise, maximise, close and restore.
+- Focus, movement, rotation, independent width/height resizing, minimise, maximise, close and restore.
 - Physical 3D dock, perspective camera, orbit and zoom controls.
 - Unlit application textures, separate from material lighting.
 - A GPU-independent Rust core for state, transforms and hit-testing.
@@ -110,7 +110,8 @@ Wrappers locate the repository relative to their own location, require the lockf
 | Left-drag title bar | Move and focus |
 | Right-drag normal window | Rotate in 3D |
 | Left-click window | Focus |
-| Drag lower-right plus handle | Proportional resize |
+| Drag lower-right plus handle | Resize width and height independently |
+| Hold Shift at start of resize | Preserve starting shell aspect ratio |
 | Minimise button or M | Minimise |
 | Square button or F | Maximise / restore |
 | X button or Delete | Close local view |

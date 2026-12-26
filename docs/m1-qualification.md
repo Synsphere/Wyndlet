@@ -34,7 +34,7 @@ VK_DRIVER_FILES="$icd" VK_ICD_FILENAMES="$icd" WGPU_BACKEND=vulkan \
 
 The output directory must not already exist. Keep the screenshot and trace artifacts together with `result.json`, exact source commit and workflow URL. The smoke must fail if the process exits early, the window fails to appear, a real input transition does not occur, or the screenshots lack sufficient visual content/change. The harness owns only its launched viewer and the output it creates; the surrounding xvfb-run owns its temporary display. It does not terminate existing desktop applications.
 
-Expected screenshots: initial four windows; moved; rotated; resized; minimised; maximised; dock-only; reset. The runner also verifies restoring the original pose and reopening closed windows through the dock. Screenshot diversity and change thresholds are coarse smoke checks, not image-perfect comparisons or proof of text readability.
+Expected screenshots: initial four windows; moved; rotated; independently resized wide and tall; Shift-constrained resized; minimised; maximised; dock-only; reset. The runner also verifies restoring the original pose and reopening closed windows through the dock. Screenshot diversity and change thresholds are coarse smoke checks, not image-perfect comparisons or proof of text readability.
 
 ## Physical GPU acceptance still required
 

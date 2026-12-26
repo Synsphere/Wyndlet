@@ -4,39 +4,53 @@ use bevy::{asset::RenderAssetUsages, prelude::*, render::render_resource::Primit
 
 fn glyph(c: char) -> [u8; 7] {
     match c {
-        'A' => [14,17,17,31,17,17,17],
-        'E' => [31,16,16,30,16,16,31],
-        'F' => [31,16,16,30,16,16,16],
-        'I' => [31,4,4,4,4,4,31],
-        'L' => [16,16,16,16,16,16,31],
-        'M' => [17,27,21,21,17,17,17],
-        'N' => [17,25,21,19,17,17,17],
-        'O' => [14,17,17,17,17,17,14],
-        'R' => [30,17,17,30,20,18,17],
-        'S' => [15,16,16,14,1,1,30],
-        'T' => [31,4,4,4,4,4,4],
-        'X' => [17,17,10,4,10,17,17],
-        '-' => [0,0,0,31,0,0,0],
-        '+' => [0,4,4,31,4,4,0],
-        '#' => [0,31,17,17,17,31,0],
+        'A' => [14, 17, 17, 31, 17, 17, 17],
+        'E' => [31, 16, 16, 30, 16, 16, 31],
+        'F' => [31, 16, 16, 30, 16, 16, 16],
+        'I' => [31, 4, 4, 4, 4, 4, 31],
+        'L' => [16, 16, 16, 16, 16, 16, 31],
+        'M' => [17, 27, 21, 21, 17, 17, 17],
+        'N' => [17, 25, 21, 19, 17, 17, 17],
+        'O' => [14, 17, 17, 17, 17, 17, 14],
+        'R' => [30, 17, 17, 30, 20, 18, 17],
+        'S' => [15, 16, 16, 14, 1, 1, 30],
+        'T' => [31, 4, 4, 4, 4, 4, 4],
+        'X' => [17, 17, 10, 4, 10, 17, 17],
+        '-' => [0, 0, 0, 31, 0, 0, 0],
+        '+' => [0, 4, 4, 31, 4, 4, 0],
+        '#' => [0, 31, 17, 17, 17, 31, 0],
         _ => [0; 7],
     }
 }
 
 /// A face's tangent vectors have a cross product pointing outward. Emit two
 /// CCW triangles for each face, with flat normals and UVs.
-fn block(positions: &mut Vec<[f32;3]>, normals: &mut Vec<[f32;3]>, uvs: &mut Vec<[f32;2]>, center: Vec3, half: Vec3) {
+fn block(
+    positions: &mut Vec<[f32; 3]>,
+    normals: &mut Vec<[f32; 3]>,
+    uvs: &mut Vec<[f32; 2]>,
+    center: Vec3,
+    half: Vec3,
+) {
     let x = Vec3::X * half.x;
     let y = Vec3::Y * half.y;
     let z = Vec3::Z * half.z;
     for (offset, u, v, normal) in [
-        ( z, x, y, Vec3::Z), (-z, -x, y, Vec3::NEG_Z),
-        ( x, -z, y, Vec3::X), (-x, z, y, Vec3::NEG_X),
-        ( y, x, -z, Vec3::Y), (-y, x, z, Vec3::NEG_Y),
+        (z, x, y, Vec3::Z),
+        (-z, -x, y, Vec3::NEG_Z),
+        (x, -z, y, Vec3::X),
+        (-x, z, y, Vec3::NEG_X),
+        (y, x, -z, Vec3::Y),
+        (-y, x, z, Vec3::NEG_Y),
     ] {
-        let corners = [center+offset-u-v, center+offset+u-v, center+offset+u+v, center+offset-u+v];
-        let tex = [[0.,1.],[1.,1.],[1.,0.],[0.,0.]];
-        for index in [0,1,2,0,2,3] {
+        let corners = [
+            center + offset - u - v,
+            center + offset + u - v,
+            center + offset + u + v,
+            center + offset - u + v,
+        ];
+        let tex = [[0., 1.], [1., 1.], [1., 0.], [0., 0.]];
+        for index in [0, 1, 2, 0, 2, 3] {
             positions.push(corners[index].to_array());
             normals.push(normal.to_array());
             uvs.push(tex[index]);
@@ -53,15 +67,28 @@ pub fn lettering(text: &str, pixel: f32, depth: f32) -> Mesh {
     for (i, c) in text.chars().enumerate() {
         for (row, bits) in glyph(c.to_ascii_uppercase()).into_iter().enumerate() {
             for column in 0..5 {
-                if bits & (1 << (4 - column)) == 0 { continue; }
-                block(&mut positions, &mut normals, &mut uvs,
-                    Vec3::new(left + (i * 6 + column) as f32 * pixel + pixel / 2., (3. - row as f32) * pixel, 0.),
-                    Vec3::new(pixel * 0.47, pixel * 0.47, depth / 2.));
+                if bits & (1 << (4 - column)) == 0 {
+                    continue;
+                }
+                block(
+                    &mut positions,
+                    &mut normals,
+                    &mut uvs,
+                    Vec3::new(
+                        left + (i * 6 + column) as f32 * pixel + pixel / 2.,
+                        (3. - row as f32) * pixel,
+                        0.,
+                    ),
+                    Vec3::new(pixel * 0.47, pixel * 0.47, depth / 2.),
+                );
             }
         }
     }
-    Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
-        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
-        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
-        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs)
+    Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::default(),
+    )
+    .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
+    .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
+    .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs)
 }

@@ -194,9 +194,31 @@ class DesktopSmoke:
                   lambda t: abs(state_of(t, 0)['pose'][2] - before[2]) > .1)
         self.screenshot('03-rotated', moved_screen)
         base = self.reset()
-        self.drag(0, 'Resize', 1, 24, 24,
-                  lambda t: state_of(t, 0)['pose'][4] > state_of(base, 0)['pose'][4] + .06)
-        self.screenshot('04-resized', initial_screen)
+        initial_size = state_of(base, 0)['pose'][4:6]
+        wider = self.drag(0, 'Resize', 1, 32, 0,
+                          lambda t: state_of(t, 0)['pose'][4] > initial_size[0] + .035)
+        wider_size = state_of(wider, 0)['pose'][4:6]
+        if abs(wider_size[1] - initial_size[1]) > .035:
+            raise RuntimeError('Horizontal drag unexpectedly changed height')
+        self.screenshot('04-resized-wide', initial_screen)
+        base = self.reset()
+        taller = self.drag(0, 'Resize', 1, 0, 28,
+                           lambda t: state_of(t, 0)['pose'][5] > initial_size[1] + .035)
+        taller_size = state_of(taller, 0)['pose'][4:6]
+        if abs(taller_size[0] - initial_size[0]) > .035:
+            raise RuntimeError('Vertical drag unexpectedly changed width')
+        self.screenshot('04b-resized-tall', initial_screen)
+        self.reset()
+        self.command('keydown', 'Shift_L')
+        try:
+            locked = self.drag(0, 'Resize', 1, 24, 0,
+                               lambda t: state_of(t, 0)['pose'][4] > initial_size[0] + .035)
+        finally:
+            self.command('keyup', 'Shift_L')
+        locked_size = state_of(locked, 0)['pose'][4:6]
+        if abs(locked_size[0] / locked_size[1] - initial_size[0] / initial_size[1]) > .0002:
+            raise RuntimeError('Shift resize did not preserve shell aspect ratio')
+        self.screenshot('04c-resized-aspect-locked', initial_screen)
         base = self.reset()
         pose = state_of(base, 0)['pose']
         self.click(0, 'Minimise')

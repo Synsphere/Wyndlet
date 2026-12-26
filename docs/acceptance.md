@@ -17,7 +17,8 @@ Run source checks on Linux and Windows. Run the visual checklist on at least one
 - [ ] Launch on Windows/Linux; four distinct windows and the separate dock appear with readable embedded content.
 - [ ] Orbit the camera or right-drag a window: body has visible depth; chrome and contents stay attached.
 - [ ] Drag the title bar, verify focus and movement. Click close/minimise/maximise without accidentally moving the body.
-- [ ] Drag the lower-right resize handle; the body, controls, lettering and content resize together without distortion.
+- [ ] Drag the lower-right resize handle horizontally and vertically; width and height change independently, the local top-left anchor stays fixed, controls and title retain their sizes, and content retains its aspect ratio.
+- [ ] Shift-drag the handle to preserve the initial shell aspect ratio. Test while rotated, and at min/max size.
 - [ ] Minimise, reopen via dock; close, reopen via dock. Each preserves prior normal placement.
 - [ ] Maximise and restore; normal placement survives. Select another dock entry while maximised.
 - [ ] Overlap two rotated windows; click the nearest face and confirm the far window is not selected through it.
