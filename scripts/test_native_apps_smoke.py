@@ -5,10 +5,10 @@ import unittest
 from native_apps_smoke import ENVELOPE, HEADER, WIDTH, HEIGHT, command, configure, frames, pixel, metadata_bytes, DEFAULT_METADATA
 
 
-def packet(seq, kind, w, h, rect, data, surface=1, opened=0, metadata='auto'):
+def packet(seq, kind, w, h, rect, data, surface=1, opened=0, metadata='auto', event=False):
     if metadata == 'auto':
         metadata = DEFAULT_METADATA if kind == 128 else None
-    return ENVELOPE.pack(b'WYM5', surface, opened) + metadata_bytes(metadata) + HEADER.pack(b'WYAP', 3, kind, 0, seq, w, h, *rect, len(data)) + data
+    return ENVELOPE.pack(b'WYE6' if event else b'WYM6', surface, opened) + metadata_bytes(metadata) + HEADER.pack(b'WYAP', 3, kind, 0, seq, w, h, *rect, len(data)) + data
 
 
 class NativeSurfaceTests(unittest.TestCase):
@@ -128,6 +128,24 @@ class NativeSurfaceTests(unittest.TestCase):
             list(frames(wire + ack(6, 2), inputs + [command(6, 7, surface=2)]))
         decoded = list(frames(wire + ack(6, 3) + ack(7, 2), inputs + [command(6, 7, surface=3), command(7, 7, surface=2)]))
         self.assertTrue(decoded[-1][1]['closed'])
+
+    def test_events_have_independent_sequence_and_share_baseline(self):
+        delta = packet(1, 129, WIDTH, HEIGHT, (7, 8, 1, 1), bytes([1, 2, 3, 255]), event=True)
+        ack = packet(2, 130, WIDTH, HEIGHT, (0, 0, 0, 0), b'')
+        announced = packet(2, 130, WIDTH, HEIGHT, (0, 0, 0, 0), b'', opened=2, event=True)
+        configured = packet(3, 128, WIDTH, HEIGHT, (0, 0, WIDTH, HEIGHT), bytes(WIDTH * HEIGHT * 4), surface=2)
+        records = list(frames(self.full + delta + ack + announced + configured,
+                              [configure(1), command(2, 1), configure(3, surface=2)]))
+        self.assertTrue(records[1][1]['event'])
+        self.assertFalse(records[2][1]['event'])
+        self.assertEqual(pixel(records[2][0], 7, 8), (1, 2, 3, 255))
+        self.assertEqual(records[3][1]['opened'], 2)
+        for wire in [delta + self.full, self.full + delta + delta, self.full + announced,
+                     self.full + packet(1, 130, WIDTH, HEIGHT, (0, 0, 0, 0), b'', event=True),
+                     self.full + packet(1, 129, WIDTH, HEIGHT, (7, 8, 1, 1), bytes(4), surface=2, event=True)]:
+            with self.assertRaises(RuntimeError):
+                list(frames(wire, [configure(1)]))
+
 
 
 if __name__ == '__main__':

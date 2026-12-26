@@ -24,7 +24,7 @@ use std::{
 };
 use wyndlet_core::{APP_COUNT, AppId, Desktop, Mode, SizeLimits, groups::WindowSet, surface_pixel};
 use wyndlet_surface::metadata::Metadata;
-use wyndlet_surface::{Frame, HEIGHT, Input, Resolution, Update, WIDTH, multiplex::{PRIMARY, Reply as SurfaceReply, Request, SurfaceBook, SurfaceId, read_reply, write_request}};
+use wyndlet_surface::{Frame, HEIGHT, Input, Resolution, Update, WIDTH, multiplex::{PRIMARY, Reply as SurfaceReply, Request, SurfaceBook, SurfaceId, Message, read_message, write_request}};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 const POINTER_INTERVAL: Duration = Duration::from_millis(33);
@@ -144,6 +144,7 @@ impl Drop for ChildGuard {
 enum Reply {
     Started(u32),
     Frame(SurfaceReply),
+    Event(SurfaceReply),
     Failed(String),
 }
 
@@ -226,7 +227,7 @@ fn run_child(
         .name(format!("wyndlet-pixels-{pid}"))
         .spawn(move || {
             loop {
-                let frame = read_reply(&mut stdout);
+                let frame = read_message(&mut stdout);
                 let done = frame.is_err();
                 if frame_tx.send(frame).is_err() || done {
                     break;
@@ -239,61 +240,65 @@ fn run_child(
             .try_send(Reply::Started(pid))
             .map_err(|_| "viewer disconnected")?;
         let mut seq = 1_u32;
-        let mut request = Request { surface: PRIMARY, input: Input::Configure(Resolution::Standard) };
+        let initial = Request { surface: PRIMARY, input: Input::Configure(Resolution::Standard) };
         let mut book = SurfaceBook::new(allow_auxiliary);
+        let mut pending = Some((initial, Instant::now() + TIMEOUT));
+        write_request(&mut stdin, seq, initial).map_err(|e| e.to_string())?;
         loop {
-            if stop.load(Ordering::Acquire) {
-                return Ok(());
+            if stop.load(Ordering::Acquire) { return Ok(()); }
+            if pending.is_some_and(|(_, deadline)| Instant::now() >= deadline) {
+                return Err("application command timed out".into());
             }
-            book.check_request(request).map_err(|e| e.to_string())?;
-            write_request(&mut stdin, seq, request).map_err(|e| e.to_string())?;
-            let deadline = Instant::now() + TIMEOUT;
-            let frame = loop {
-                if stop.load(Ordering::Acquire) {
-                    return Ok(());
+            if pending.is_none() {
+                match commands.try_recv() {
+                    Ok(request) => {
+                        book.check_request(request).map_err(|e| e.to_string())?;
+                        write_request(&mut stdin, seq, request).map_err(|e| e.to_string())?;
+                        pending = Some((request, Instant::now() + TIMEOUT));
+                    }
+                    Err(TryRecvError::Empty) => {}
+                    Err(TryRecvError::Disconnected) => return Ok(()),
                 }
-                if Instant::now() >= deadline {
-                    return Err("application frame timed out".into());
+            }
+            // Drain the child even when no compositor command is outstanding.
+            // Event sequence numbers never consume or extend a command deadline.
+            let message = match frame_rx.recv_timeout(Duration::from_millis(10)) {
+                Ok(message) => message.map_err(|e| e.to_string())?,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if let Some(status) = child.0.try_wait().map_err(|e| e.to_string())? {
+                        return Err(format!("application exited: {status}"));
+                    }
+                    continue;
                 }
-                match frame_rx.recv_timeout(Duration::from_millis(20)) {
-                    Ok(frame) => break frame.map_err(|e| e.to_string())?,
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(_) => return Err("application output disconnected".into()),
+                Err(_) => return Err("application output disconnected".into()),
+            };
+            let mut reply = match message {
+                Message::Reply(frame) => {
+                    let (request, _) = pending.take().ok_or("unsolicited command acknowledgement")?;
+                    book.accept(seq, request, &frame).map_err(|e| e.to_string())?;
+                    seq = seq.checked_add(1).ok_or("application sequence exhausted")?;
+                    Reply::Frame(frame)
+                }
+                Message::Event(event) => {
+                    book.accept_event(&event).map_err(|e| e.to_string())?;
+                    Reply::Event(event)
                 }
             };
-            book.accept(seq, request, &frame).map_err(|e| e.to_string())?;
-            let mut reply = Reply::Frame(frame);
+            let deadline = Instant::now() + TIMEOUT;
             loop {
-                if stop.load(Ordering::Acquire) {
-                    return Ok(());
-                }
-                if Instant::now() >= deadline {
-                    return Err("viewer did not drain frame queue".into());
+                if stop.load(Ordering::Acquire) { return Ok(()); }
+                if Instant::now() >= deadline || pending.is_some_and(|(_, limit)| Instant::now() >= limit) {
+                    return Err("viewer did not drain frame queue before deadline".into());
                 }
                 match replies.try_send(reply) {
                     Ok(()) => break,
-                    Err(TrySendError::Full(pending)) => {
-                        reply = pending;
+                    Err(TrySendError::Full(pending_reply)) => {
+                        reply = pending_reply;
                         thread::sleep(Duration::from_millis(10));
                     }
                     Err(TrySendError::Disconnected(_)) => return Ok(()),
                 }
             }
-            seq = seq.checked_add(1).ok_or("application sequence exhausted")?;
-            request = loop {
-                if stop.load(Ordering::Acquire) {
-                    return Ok(());
-                }
-                match commands.recv_timeout(Duration::from_millis(20)) {
-                    Ok(input) => break input,
-                    Err(mpsc::RecvTimeoutError::Timeout) => {
-                        if let Some(status) = child.0.try_wait().map_err(|e| e.to_string())? {
-                            return Err(format!("application exited: {status}"));
-                        }
-                    }
-                    Err(_) => return Ok(()),
-                }
-            };
         }
     })();
     // Release the reader even if the child never completes its current frame.
@@ -315,6 +320,8 @@ enum ImageChange {
 struct SurfaceState {
     metadata: Option<Metadata>,
     seq: u32,
+    event_seq: u32,
+    event_updates: u64,
     clicks: VecDeque<Input>,
     pointer: Option<Input>,
     last_pointer: Option<Input>,
@@ -329,8 +336,11 @@ struct SurfaceState {
 }
 
 impl SurfaceState {
-    fn observe(&mut self, frame: Frame) -> Option<ImageChange> {
-        self.seq = frame.seq;
+    fn observe(&mut self, frame: Frame, event: bool) -> Option<ImageChange> {
+        if event {
+            self.event_seq = frame.seq;
+            self.event_updates = self.event_updates.saturating_add(1);
+        } else { self.seq = frame.seq; }
         self.resolution = frame.size;
         self.last_payload = frame.payload_len();
         self.total_payload = self.total_payload.saturating_add(self.last_payload as u64);
@@ -368,7 +378,7 @@ impl SurfaceState {
         SurfaceReport { width: self.resolution.width(), height: self.resolution.height(),
             last_payload: self.last_payload, full_updates: self.full_updates,
             damage_updates: self.damage_updates, unchanged_updates: self.unchanged_updates,
-            total_payload: self.total_payload }
+            total_payload: self.total_payload, event_seq: self.event_seq, event_updates: self.event_updates }
     }
 }
 
@@ -479,14 +489,21 @@ impl Slot {
             let reply = worker.rx.lock().expect("private frame receiver").try_recv();
             match reply {
                 Ok(Reply::Started(pid)) => self.pid = Some(pid),
-                Ok(Reply::Frame(reply)) => {
-                    let request = self.inflight.take();
-                    if request.is_none_or(|r| r.surface != reply.surface) {
-                        failure = Some("unexpected surface reply".into()); break;
-                    }
-                    if request.is_some_and(|r| r.input == Input::CloseSurface) {
-                        self.auxiliary.remove(&reply.surface);
-                        continue;
+                Ok(message @ (Reply::Frame(_) | Reply::Event(_))) => {
+                    let (reply, event) = match message {
+                        Reply::Frame(reply) => (reply, false),
+                        Reply::Event(event) => (event, true),
+                        _ => unreachable!(),
+                    };
+                    if !event {
+                        let request = self.inflight.take();
+                        if request.is_none_or(|r| r.surface != reply.surface) {
+                            failure = Some("unexpected surface reply".into()); break;
+                        }
+                        if request.is_some_and(|r| r.input == Input::CloseSurface) {
+                            self.auxiliary.remove(&reply.surface);
+                            continue;
+                        }
                     }
                     let target = if reply.surface == PRIMARY { Some(app) }
                         else { self.auxiliary.get(&reply.surface).and_then(|aux| aux.shell) };
@@ -506,7 +523,7 @@ impl Slot {
                             state.metadata = Some(metadata);
                         }
                     }
-                    if let Some(change) = state.observe(reply.frame) {
+                    if let Some(change) = state.observe(reply.frame, event) {
                         if let Some(target) = target { changes.push((target, change)); }
                     }
                     if let Some(id) = reply.opened {
@@ -719,6 +736,8 @@ pub(crate) struct SurfaceReport {
     damage_updates: u64,
     unchanged_updates: u64,
     total_payload: u64,
+    event_seq: u32,
+    event_updates: u64,
 }
 
 /// Use the longest projected horizontal and vertical edges, in physical
@@ -863,6 +882,20 @@ mod tests {
     use super::*;
     fn auxiliary(shell: AppId) -> Auxiliary {
         Auxiliary { parent: PRIMARY, shell: Some(shell), state: SurfaceState { seq: 3, ..default() } }
+    }
+
+    #[test]
+    fn unsolicited_frames_do_not_advance_the_command_counter() {
+        let mut state = SurfaceState::default();
+        let size = Resolution::Standard;
+        let _ = state.observe(Frame { seq: 7, size, update: Update::Full(vec![0; size.byte_len()]) }, false);
+        let _ = state.observe(Frame { seq: 1, size, update: Update::Full(vec![1; size.byte_len()]) }, true);
+        assert_eq!(state.seq, 7);
+        assert_eq!(state.event_seq, 1);
+        assert_eq!(state.report().event_updates, 1);
+        let _ = state.observe(Frame { seq: 8, size, update: Update::Unchanged }, false);
+        assert_eq!(state.seq, 8);
+        assert_eq!(state.event_seq, 1);
     }
 
     #[test]

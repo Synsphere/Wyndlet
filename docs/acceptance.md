@@ -140,3 +140,8 @@ Run the native preview with recording enabled. Capture focused Minesweeper with 
 
 - [ ] Confirm both native processes declare validated titles/icons and the correct per-window limits in WYM5 Configure replies. Verify mouse and keyboard resize, aspect lock, incompatible docking/arrangement rejection and maximised restore.
 - [ ] Open nested Xeyes About windows, close the intermediate parent, and confirm descendants retire leaf first without stopping either app. Retain real PNGs and MP4 from the native preview as specified in [M3.6](m3-window-metadata.md).
+
+### M3.7 asynchronous native events
+
+- [ ] Run the display-free process test and verify that Xeyes emits multiple WYE6 updates while the input pipe stays open with no commands, changes density without corrupting the baseline, and announces a delayed About on its own event sequence. Verify orderly EOF.
+- [ ] In the real native preview, toggle autonomous motion, keep the pointer stationary, and confirm that the event counter advances while the command acknowledgement counter is unchanged. Capture both animation phases and the timer-created About with the same PID. Close that window independently. Retain the PNGs, video, trace, exact commit and renderer backend. See [M3.7](m3-async-events.md).

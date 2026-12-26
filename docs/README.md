@@ -34,3 +34,5 @@ Historical plans reconstruct the initial design discussion and its assumptions, 
 - [M3.5 shared dynamic native shells](m3-dynamic-shells.md) — pooled allocation, process ownership, retirement, layout migration and acceptance.
 
 - [M3.6 native window metadata and hierarchy](m3-window-metadata.md) — bounded app-supplied chrome and size policy, nested child retirement, wire framing and visual qualification.
+
+- [M3.7 asynchronous native events](m3-async-events.md) — app-owned timers, ordered event/reply streams, backpressure, validation and qualification.

@@ -1120,6 +1120,41 @@ class DesktopSmoke:
                   t['nativeApps'][0][0] not in (None, eyes) and t['nativeApps'][0][1] >= 1 and
                   not t['nativeApps'][0][2] and t['nativeApps'][1][0] == current)
         self.screenshot('11-native-recovered')
+        # A stationary pointer and no commands are necessary to demonstrate
+        # autonomous child frames, not merely faster compositor polling.
+        focus_shell(4)
+        self.move(self.position(4, 'left-eye'))
+        before = self.state()['nativeApps'][0][1]
+        self.command('mousedown', '1', 'mouseup', '1')
+        self.wait('Xeyes animation enabled', lambda t:
+                  t['nativeApps'][0][1] > before and t['nativeSurfaces'][0]['eventUpdates'] >= 1)
+        # Allow focus/gaze commands already queued by the click to finish.
+        time.sleep(.5)
+        idle = self.state()
+        eye_pid = idle['nativeApps'][0][0]
+        ack = idle['nativeApps'][0][1]
+        events = idle['nativeSurfaces'][0]['eventUpdates']
+        self.screenshot('12-native-timed-animation', regions=[content_region(idle, 4)])
+        after = self.wait('autonomous pixels without new commands', lambda t:
+                          t['nativeApps'][0][0] == eye_pid and t['nativeApps'][0][1] == ack and
+                          t['nativeSurfaces'][0]['eventUpdates'] >= events + 3)
+        # The event counter, not a single screenshot, establishes input-free progress.
+        self.screenshot('13-native-timed-animation-later', regions=[content_region(after, 4)])
+        self.command('mousedown', '1', 'mouseup', '1')
+        self.wait('Xeyes animation toggled off', lambda t: t['nativeApps'][0][1] > ack)
+        self.move(self.position(4, 'delayed-about'))
+        prior = self.state()
+        self.command('mousedown', '1', 'mouseup', '1')
+        self.wait('timer scheduled', lambda t: t['nativeApps'][0][1] > prior['nativeApps'][0][1])
+        opened = self.wait('application timer announces new surface', lambda t:
+                           t['settled'] and len(t['nativeAuxiliaries']) == 1 and
+                           t['nativeAuxiliaries'][0][1] == 4 and t['nativeAuxiliaries'][0][3] == eye_pid and
+                           t['nativeAuxiliaries'][0][4] > 0 and
+                           t['nativeSurfaces'][0]['eventUpdates'] > prior['nativeSurfaces'][0]['eventUpdates'])
+        self.screenshot('14-native-timer-created-about', regions=[content_region(opened, opened['nativeAuxiliaries'][0][0])])
+        self.click(opened['nativeAuxiliaries'][0][0], 'Close')
+        self.wait('timer-created surface retired', lambda t: not t['nativeAuxiliaries'] and t['nativeApps'][0][0] == eye_pid)
+
 
     def keyboard_preview(self):
         initial, regions = self.initial_desktop()

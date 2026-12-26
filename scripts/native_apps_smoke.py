@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise actual independent Rust children using the WYM5/WYAP/3 wire protocol.
+"""Exercise actual independent Rust children using the WYM6/WYE6/WYAP/3 wire protocol.
 
 Display-free and cross-platform. Not graphical or physical-GPU evidence.
 """
@@ -9,6 +9,9 @@ import json
 import os
 import struct
 import subprocess
+import queue
+import threading
+import time
 from pathlib import Path
 
 WIDTH, HEIGHT = 480, 280
@@ -51,7 +54,7 @@ def decode_metadata(blob, offset):
 
 
 def command(seq, kind, x=0, y=0, surface=PRIMARY):
-    return ENVELOPE.pack(b'WYM5', surface, 0) + struct.pack('<4sBBHIii', b'WYAP', 3, kind, 0, seq, x, y)
+    return ENVELOPE.pack(b'WYM6', surface, 0) + struct.pack('<4sBBHIii', b'WYAP', 3, kind, 0, seq, x, y)
 
 
 def configure(seq, density=1, surface=PRIMARY):
@@ -64,22 +67,32 @@ def frames(blob, commands, allow_auxiliary=True):
     live = {PRIMARY: (None, None)}
     parents, descriptions = {}, {}
     highest = PRIMARY
-    for seq, cmd in enumerate(commands, 1):
+    seq, next_event = 1, 1
+    while offset < len(blob):
         if len(blob) - offset < ENVELOPE.size + 1 + HEADER.size:
             raise RuntimeError('Truncated native reply header')
         envelope, surface, opened = ENVELOPE.unpack_from(blob, offset)
-        cmd_magic, target, reserved = ENVELOPE.unpack_from(cmd)
-        if envelope != b'WYM5' or cmd_magic != b'WYM5' or reserved != 0 or surface != target or target not in live:
-            raise RuntimeError('Invalid or retired surface identity')
+        event = envelope == b'WYE6'
+        if event:
+            if surface not in live or live[surface][1] is None:
+                raise RuntimeError('Event for unknown or unconfigured surface')
+            cmd = None
+        else:
+            if seq > len(commands):
+                raise RuntimeError('Unexpected command acknowledgement')
+            cmd = commands[seq - 1]
+            cmd_magic, target, reserved = ENVELOPE.unpack_from(cmd)
+            if envelope != b'WYM6' or cmd_magic != b'WYM6' or reserved != 0 or surface != target or target not in live:
+                raise RuntimeError('Invalid or retired surface identity')
         offset += ENVELOPE.size
         metadata, offset = decode_metadata(blob, offset)
         if len(blob) - offset < HEADER.size:
             raise RuntimeError('Truncated frame header')
         magic, version, kind, reserved, reply_seq, w, h, x, y, rw, rh, length = HEADER.unpack_from(blob, offset)
-        if (magic, version, reserved, reply_seq) != (b'WYAP', 3, 0, seq) or (w, h) not in SIZES:
+        if (magic, version, reserved, reply_seq) != (b'WYAP', 3, 0, next_event if event else seq) or (w, h) not in SIZES:
             raise RuntimeError('Invalid reply header or dimensions')
         previous, size = live[surface]
-        op = cmd[ENVELOPE.size + 5]
+        op = None if event else cmd[ENVELOPE.size + 5]
         closing = op == 7
         parent = parents.get(surface)
         if (op == 6) != (metadata is not None):
@@ -97,7 +110,9 @@ def frames(blob, commands, allow_auxiliary=True):
                 raise RuntimeError('Missing full Configure baseline')
         elif size != (w, h) or previous is None:
             raise RuntimeError('Unexpected resolution or missing baseline')
-        may_open = op in (4, 5, 9) or (op == 8 and bool(struct.unpack_from('<i', cmd, ENVELOPE.size + 16)[0] & 1))
+        may_open = surface == PRIMARY if event else (op in (4, 5, 9) or (op == 8 and bool(struct.unpack_from('<i', cmd, ENVELOPE.size + 16)[0] & 1)))
+        if event and kind == 130 and not opened:
+            raise RuntimeError('Empty unsolicited event')
         if opened and (not allow_auxiliary or len(live) > MAX_AUXILIARY or opened <= highest or not may_open):
             raise RuntimeError('Invalid auxiliary announcement')
         if kind == 130:
@@ -136,15 +151,126 @@ def frames(blob, commands, allow_auxiliary=True):
             parents[opened] = surface
             highest = opened
         yield bytes(previous) if previous is not None and not closing else b'', {
-            'seq': seq, 'surface': surface, 'opened': opened or None,
+            'seq': reply_seq, 'event': event, 'surface': surface, 'opened': opened or None,
             'closed': closing, 'parent': parent, 'metadata': metadata, 'size': [w, h], 'kind': kind, 'payloadBytes': length}
-    if offset != len(blob):
-        raise RuntimeError('Unexpected extra native reply data')
+        if event:
+            next_event += 1
+        else:
+            seq += 1
+    if seq != len(commands) + 1:
+        raise RuntimeError('Missing command acknowledgement')
 
 
 def pixel(frame, x, y, density=1):
     offset = (y * density * WIDTH * density + x * density) * 4
     return tuple(frame[offset:offset + 4])
+
+
+def timed_smoke(directory):
+    """Read actual WYE6 events while leaving stdin open and sending no commands."""
+    suffix = '.exe' if os.name == 'nt' else ''
+    proc = subprocess.Popen([str(directory / ('wyndlet-xeyes' + suffix))],
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    packets = queue.Queue(maxsize=8)
+    history, inputs = [], []
+
+    def read_exact(length):
+        data = proc.stdout.read(length)
+        if len(data) != length:
+            raise RuntimeError('Truncated timed surface message')
+        return data
+
+    def read_packets():
+        try:
+            while True:
+                envelope = proc.stdout.read(ENVELOPE.size)
+                if not envelope:
+                    packets.put(None, timeout=10)
+                    return
+                if len(envelope) != ENVELOPE.size:
+                    raise RuntimeError('Truncated timed envelope')
+                marker = read_exact(1)
+                n = marker[0]
+                if n > MAX_TITLE:
+                    raise RuntimeError('Timed metadata too large')
+                meta = read_exact(n + 12) if n else b''
+                header = read_exact(HEADER.size)
+                length = HEADER.unpack(header)[-1]
+                if length > WIDTH * HEIGHT * 16:
+                    raise RuntimeError('Timed payload exceeds maximum')
+                packets.put(envelope + marker + meta + header + read_exact(length), timeout=10)
+        except Exception as error:
+            try:
+                packets.put(error, timeout=1)
+            except queue.Full:
+                pass
+
+    reader = threading.Thread(target=read_packets, daemon=True)
+    reader.start()
+
+    def receive(predicate, timeout=8):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                packet = packets.get(timeout=max(.01, deadline - time.monotonic()))
+            except queue.Empty:
+                break
+            if packet is None or isinstance(packet, Exception):
+                raise RuntimeError(f'Timed application stream stopped: {packet}')
+            history.append(packet)
+            magic, surface, opened = ENVELOPE.unpack_from(packet)
+            _, offset = decode_metadata(packet, ENVELOPE.size)
+            header = HEADER.unpack_from(packet, offset)
+            if predicate(magic, surface, opened, header):
+                return magic, surface, opened, header
+        raise RuntimeError('Timed application event did not arrive')
+
+    def send(cmd):
+        inputs.append(cmd)
+        proc.stdin.write(cmd)
+        proc.stdin.flush()
+        return receive(lambda magic, surface, opened, header: magic == b'WYM6' and header[4] == len(inputs))
+
+    try:
+        send(configure(1))
+        send(command(2, 4, 141, 142))
+        first = receive(lambda magic, surface, opened, header: magic == b'WYE6')
+        second = receive(lambda magic, surface, opened, header: magic == b'WYE6')
+        if second[3][4] != first[3][4] + 1 or first[3][-1] == 0 or second[3][-1] == 0:
+            raise RuntimeError('Expected consecutive autonomous pixel updates')
+        # An event may race the new Configure. Both must reconstruct in stream order.
+        send(configure(3, 2))
+        receive(lambda magic, surface, opened, header: magic == b'WYE6' and header[5:7] == (960, 560))
+        send(command(4, 4, 141, 142))  # disable animation
+        send(command(5, 4, 370, 261))  # schedule About
+        announcement = receive(lambda magic, surface, opened, header: magic == b'WYE6' and opened != 0)
+        child = announcement[2]
+        if announcement[1] != PRIMARY or child <= PRIMARY:
+            raise RuntimeError('Invalid timer-created child')
+        send(configure(6, surface=child))
+        send(command(7, 7, surface=child))
+        proc.stdin.close()
+        reader.join(timeout=8)
+        if reader.is_alive() or proc.wait(timeout=8) != 0:
+            raise RuntimeError('Timed application did not exit cleanly on EOF')
+        while not packets.empty():
+            packet = packets.get_nowait()
+            if isinstance(packet, Exception):
+                raise packet
+            if packet is not None:
+                history.append(packet)
+        decoded = list(frames(b''.join(history), inputs))
+        events = [meta for _, meta in decoded if meta['event']]
+        return {'pid': proc.pid, 'events': events, 'timerOpenedSurface': child,
+                'commandAcknowledgements': len(inputs), 'cleanEofExit': True}
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+        if not proc.stdin.closed:
+            proc.stdin.close()
+        proc.stdout.close()
+        proc.stderr.close()
 
 
 def smoke(directory):
@@ -248,7 +374,8 @@ def smoke(directory):
             raise RuntimeError('Focus loss failed to clear keyboard mode or ignored input')
         return {'viewerIndependent': True, 'childPids': [eyes.pid, mines.pid],
                 'frameHashes': [[hashlib.sha256(f).hexdigest() for f in fs] for fs in results],
-                'wireUpdates': metrics, 'protocolVersion': 3, 'surfaceProtocolVersion': 5,
+                'wireUpdates': metrics, 'protocolVersion': 3, 'surfaceProtocolVersion': 6,
+                'timedEvents': timed_smoke(directory),
                 'cleanEofExit': True, 'renderedDesktopQualified': False}
     finally:
         for proc in (eyes, mines):

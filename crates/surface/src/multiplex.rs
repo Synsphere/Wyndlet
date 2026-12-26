@@ -1,12 +1,14 @@
-//! WYM5 envelope around bounded WYAP/3 pixel messages. Surface IDs belong to
+//! WYM6 reply and WYE6 event envelopes around bounded WYAP/3 pixel messages. Surface IDs belong to
 //! one process connection; a fresh connection starts at PRIMARY. IDs are
 //! never recycled within that connection. Each process can own four auxiliary
 //! surfaces; every live configured surface may request another via user input.
+//! The primary may also announce a child on its independent event sequence.
 use super::{Frame, Input, Resolution, Update, difference, invalid, read_frame, read_input, write_frame, write_input};
 use std::{collections::BTreeMap, io::{self, Read, Write}};
 use crate::metadata::{Metadata, read_metadata, write_metadata};
 
-const MAGIC: [u8; 4] = *b"WYM5";
+const MAGIC: [u8; 4] = *b"WYM6";
+const EVENT_MAGIC: [u8; 4] = *b"WYE6";
 pub type SurfaceId = u32;
 pub const PRIMARY: SurfaceId = 1;
 pub const MAX_AUXILIARY: usize = 4;
@@ -25,45 +27,73 @@ pub struct Reply {
     pub frame: Frame,
 }
 
-fn envelope(mut writer: impl Write, surface: SurfaceId, opened: SurfaceId) -> io::Result<()> {
+fn envelope(mut writer: impl Write, magic: [u8; 4], surface: SurfaceId, opened: SurfaceId) -> io::Result<()> {
     if surface == 0 { return Err(invalid("zero surface id")); }
-    writer.write_all(&MAGIC)?;
+    writer.write_all(&magic)?;
     writer.write_all(&surface.to_le_bytes())?;
     writer.write_all(&opened.to_le_bytes())
 }
 
-fn read_envelope(mut reader: impl Read) -> io::Result<Option<(SurfaceId, SurfaceId)>> {
+fn read_envelope(mut reader: impl Read) -> io::Result<Option<([u8; 4], SurfaceId, SurfaceId)>> {
     let mut bytes = [0; 12];
     if reader.read(&mut bytes[..1])? == 0 { return Ok(None); }
     reader.read_exact(&mut bytes[1..])?;
-    if bytes[..4] != MAGIC { return Err(invalid("invalid multiplex header; rebuild all executables")); }
+    let magic: [u8; 4] = bytes[..4].try_into().unwrap();
+    if magic != MAGIC && magic != EVENT_MAGIC { return Err(invalid("invalid multiplex header; rebuild all executables")); }
     let surface = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
     let opened = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
     if surface == 0 { return Err(invalid("zero surface id")); }
-    Ok(Some((surface, opened)))
+    Ok(Some((magic, surface, opened)))
 }
 
 pub fn write_request(mut writer: impl Write, seq: u32, request: Request) -> io::Result<()> {
-    envelope(&mut writer, request.surface, 0)?;
+    envelope(&mut writer, MAGIC, request.surface, 0)?;
     write_input(writer, seq, request.input)
 }
 
 pub fn read_request(mut reader: impl Read) -> io::Result<Option<(u32, Request)>> {
-    let Some((surface, reserved)) = read_envelope(&mut reader)? else { return Ok(None); };
-    if reserved != 0 { return Err(invalid("request cannot announce surface")); }
+    let Some((magic, surface, reserved)) = read_envelope(&mut reader)? else { return Ok(None); };
+    if magic != MAGIC || reserved != 0 { return Err(invalid("request cannot announce surface")); }
     let (seq, input) = read_input(reader)?.ok_or_else(|| invalid("missing multiplex command"))?;
     Ok(Some((seq, Request { surface, input })))
 }
 
-pub fn write_reply(mut writer: impl Write, reply: &Reply) -> io::Result<()> {
-    envelope(&mut writer, reply.surface, reply.opened.unwrap_or(0))?;
+/// Replies acknowledge commands; events have their own connection-wide sequence.
+/// Both travel on the same ordered stream and use the same raster baseline.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Message {
+    Reply(Reply),
+    Event(Reply),
+}
+
+fn write_message(mut writer: impl Write, magic: [u8; 4], reply: &Reply) -> io::Result<()> {
+    envelope(&mut writer, magic, reply.surface, reply.opened.unwrap_or(0))?;
     write_metadata(&mut writer, reply.metadata.as_ref())?;
     write_frame(writer, &reply.frame)
 }
 
-pub fn read_reply(mut reader: impl Read) -> io::Result<Reply> {
-    let (surface, opened) = read_envelope(&mut reader)?.ok_or_else(|| invalid("missing multiplex reply"))?;
-    Ok(Reply { surface, opened: (opened != 0).then_some(opened), metadata: read_metadata(&mut reader)?, frame: read_frame(reader)? })
+pub fn write_reply(writer: impl Write, reply: &Reply) -> io::Result<()> {
+    write_message(writer, MAGIC, reply)
+}
+
+pub fn write_event(writer: impl Write, event: &Reply) -> io::Result<()> {
+    if event.metadata.is_some() || (event.opened.is_none() && matches!(&event.frame.update, Update::Unchanged)) {
+        return Err(invalid("invalid unsolicited surface event"));
+    }
+    write_message(writer, EVENT_MAGIC, event)
+}
+
+pub fn read_message(mut reader: impl Read) -> io::Result<Message> {
+    let (magic, surface, opened) = read_envelope(&mut reader)?.ok_or_else(|| invalid("missing multiplex message"))?;
+    let message = Reply { surface, opened: (opened != 0).then_some(opened), metadata: read_metadata(&mut reader)?, frame: read_frame(reader)? };
+    Ok(if magic == MAGIC { Message::Reply(message) } else { Message::Event(message) })
+}
+
+pub fn read_reply(reader: impl Read) -> io::Result<Reply> {
+    match read_message(reader)? {
+        Message::Reply(reply) => Ok(reply),
+        Message::Event(_) => Err(invalid("expected command reply, received event")),
+    }
 }
 
 /// Supervisor-side connection state. Validation is transactional: an invalid
@@ -74,11 +104,12 @@ pub struct SurfaceBook {
     parents: BTreeMap<SurfaceId, SurfaceId>,
     metadata: BTreeMap<SurfaceId, Metadata>,
     allow_auxiliary: bool,
+    next_event: u32,
 }
 
 impl SurfaceBook {
     pub fn new(allow_auxiliary: bool) -> Self {
-        Self { live: BTreeMap::from([(PRIMARY, None)]), highest: PRIMARY, parents: BTreeMap::new(), metadata: BTreeMap::new(), allow_auxiliary }
+        Self { live: BTreeMap::from([(PRIMARY, None)]), highest: PRIMARY, parents: BTreeMap::new(), metadata: BTreeMap::new(), allow_auxiliary, next_event: 1 }
     }
 
     pub fn check_request(&self, request: Request) -> io::Result<()> {
@@ -135,6 +166,34 @@ impl SurfaceBook {
         }
         Ok(())
     }
+
+    /// An event cannot acknowledge a command, configure or revive a surface.
+    /// Check the global event sequence and live baseline before changing state.
+    pub fn accept_event(&mut self, event: &Reply) -> io::Result<()> {
+        if event.frame.seq != self.next_event || event.metadata.is_some() {
+            return Err(invalid("invalid event sequence or metadata"));
+        }
+        if self.live.get(&event.surface).copied().flatten() != Some(event.frame.size) {
+            return Err(invalid("event for unknown, unconfigured or retired surface"));
+        }
+        if event.opened.is_none() && matches!(&event.frame.update, Update::Unchanged) {
+            return Err(invalid("empty unsolicited event"));
+        }
+        if let Some(id) = event.opened {
+            if event.surface != PRIMARY || !self.allow_auxiliary || self.live.len() > MAX_AUXILIARY || id <= self.highest {
+                return Err(invalid("invalid unsolicited auxiliary announcement"));
+            }
+        }
+        let next = self.next_event.checked_add(1).ok_or_else(|| invalid("event sequence exhausted"))?;
+        if let Some(id) = event.opened {
+            self.live.insert(id, None);
+            self.parents.insert(id, event.surface);
+            self.highest = id;
+        }
+        self.next_event = next;
+        Ok(())
+    }
+
 }
 
 #[derive(Default)]
@@ -145,27 +204,40 @@ struct Raster {
     pixels: Vec<u8>,
 }
 
-/// Return true from a draw callback to request an auxiliary window.
-/// Only the application decides when to make this request. The compositor
-/// supplies its own shell, routes by ID, and may decline when capacity is full.
-pub fn serve_multi(metadata: impl Fn(SurfaceId) -> Metadata, draw: impl FnMut(SurfaceId, Input, Resolution, &mut [u8]) -> bool) -> io::Result<()> {
-    serve_stream(io::stdin().lock(), io::stdout().lock(), metadata, draw)
+/// One serial owner of all raster baselines, IDs and event sequence numbers.
+struct Server {
+    surfaces: BTreeMap<SurfaceId, Raster>,
+    expected: u32,
+    highest: SurfaceId,
+    next_event: u32,
 }
 
-fn serve_stream(mut reader: impl Read, mut writer: impl Write, metadata: impl Fn(SurfaceId) -> Metadata, mut draw: impl FnMut(SurfaceId, Input, Resolution, &mut [u8]) -> bool) -> io::Result<()> {
-    let mut surfaces = BTreeMap::from([(PRIMARY, Raster::default())]);
-    let mut expected = 1_u32;
-    let mut highest = PRIMARY;
-    while let Some((seq, request)) = read_request(&mut reader)? {
-        if seq != expected { return Err(invalid("unexpected multiplex command sequence")); }
-        if request.input == Input::CloseSurface && surfaces.values().any(|r| r.parent == Some(request.surface)) {
+impl Default for Server {
+    fn default() -> Self {
+        Self { surfaces: BTreeMap::from([(PRIMARY, Raster::default())]), expected: 1, highest: PRIMARY, next_event: 1 }
+    }
+}
+
+impl Server {
+    fn open(&mut self, parent: SurfaceId, requested: bool) -> io::Result<Option<SurfaceId>> {
+        if !requested || self.surfaces.len() > MAX_AUXILIARY { return Ok(None); }
+        self.highest = self.highest.checked_add(1).ok_or_else(|| invalid("surface id exhausted"))?;
+        self.surfaces.insert(self.highest, Raster { parent: Some(parent), ..Raster::default() });
+        Ok(Some(self.highest))
+    }
+
+    fn respond(&mut self, seq: u32, request: Request, metadata: &impl Fn(SurfaceId) -> Metadata,
+        draw: &mut impl FnMut(SurfaceId, Option<Input>, Resolution, &mut [u8]) -> Option<bool>) -> io::Result<Reply> {
+        if seq != self.expected { return Err(invalid("unexpected multiplex command sequence")); }
+        let next = self.expected.checked_add(1).ok_or_else(|| invalid("sequence exhausted"))?;
+        if request.input == Input::CloseSurface && self.surfaces.values().any(|r| r.parent == Some(request.surface)) {
             return Err(invalid("retire descendants first"));
         }
-        let raster = surfaces.get_mut(&request.surface).ok_or_else(|| invalid("unknown or retired surface"))?;
+        let raster = self.surfaces.get_mut(&request.surface).ok_or_else(|| invalid("unknown or retired surface"))?;
         let reply = if request.input == Input::CloseSurface {
             if request.surface == PRIMARY { return Err(invalid("cannot close primary via surface command")); }
             let size = raster.size.unwrap_or_default();
-            surfaces.remove(&request.surface);
+            self.surfaces.remove(&request.surface);
             Reply { surface: request.surface, opened: None, metadata: None, frame: Frame { seq, size, update: Update::Unchanged } }
         } else {
             let configured = if let Input::Configure(size) = request.input {
@@ -174,27 +246,163 @@ fn serve_stream(mut reader: impl Read, mut writer: impl Write, metadata: impl Fn
                 true
             } else { false };
             let size = raster.size.ok_or_else(|| invalid("Configure required before surface input"))?;
-            let open = draw(request.surface, request.input, size, &mut raster.pixels);
+            let open = draw(request.surface, Some(request.input), size, &mut raster.pixels)
+                .ok_or_else(|| invalid("application must draw a command reply"))?;
             let update = if configured { Update::Full(raster.pixels.clone()) } else { difference(size, &raster.previous, &raster.pixels) };
             std::mem::swap(&mut raster.previous, &mut raster.pixels);
             raster.pixels.resize(size.byte_len(), 0);
-            let opened = if open && surfaces.len() <= MAX_AUXILIARY
-                && matches!(request.input, Input::Left(..) | Input::Right(..) | Input::Text(_) | Input::Key { pressed: true, .. }) {
-                highest = highest.checked_add(1).ok_or_else(|| invalid("surface id exhausted"))?;
-                surfaces.insert(highest, Raster { parent: Some(request.surface), ..Raster::default() });
-                Some(highest)
-            } else { None };
+            let opened = self.open(request.surface, open && matches!(request.input, Input::Left(..) | Input::Right(..) | Input::Text(_) | Input::Key { pressed: true, .. }))?;
             Reply { surface: request.surface, opened, metadata: configured.then(|| metadata(request.surface)), frame: Frame { seq, size, update } }
         };
-        write_reply(&mut writer, &reply)?;
-        expected = expected.checked_add(1).ok_or_else(|| invalid("sequence exhausted"))?;
+        self.expected = next;
+        Ok(reply)
+    }
+
+    fn tick(&mut self, mut writer: impl Write,
+        draw: &mut impl FnMut(SurfaceId, Option<Input>, Resolution, &mut [u8]) -> Option<bool>) -> io::Result<()> {
+        // Snapshot only configured surfaces; newly announced surfaces must
+        // receive Configure before they can publish anything.
+        let ids: Vec<_> = self.surfaces.keys().copied().collect();
+        for id in ids {
+            let raster = self.surfaces.get_mut(&id).expect("live raster");
+            let Some(size) = raster.size else { continue; };
+            let Some(open) = draw(id, None, size, &mut raster.pixels) else { continue; };
+            let update = difference(size, &raster.previous, &raster.pixels);
+            std::mem::swap(&mut raster.previous, &mut raster.pixels);
+            raster.pixels.resize(size.byte_len(), 0);
+            // Timer-created windows belong to the primary. This avoids a
+            // new descendant racing an in-flight CloseSurface on an auxiliary.
+            let opened = self.open(id, open && id == PRIMARY)?;
+            if opened.is_none() && matches!(&update, Update::Unchanged) { continue; }
+            let seq = self.next_event;
+            self.next_event = seq.checked_add(1).ok_or_else(|| invalid("event sequence exhausted"))?;
+            write_event(&mut writer, &Reply { surface: id, opened, metadata: None, frame: Frame { seq, size, update } })?;
+        }
+        Ok(())
+    }
+}
+
+/// Input-driven applications need no timer or extra reader thread.
+pub fn serve_multi(metadata: impl Fn(SurfaceId) -> Metadata, draw: impl FnMut(SurfaceId, Input, Resolution, &mut [u8]) -> bool) -> io::Result<()> {
+    serve_stream(io::stdin().lock(), io::stdout().lock(), metadata, draw)
+}
+
+fn serve_stream(mut reader: impl Read, mut writer: impl Write, metadata: impl Fn(SurfaceId) -> Metadata, mut draw: impl FnMut(SurfaceId, Input, Resolution, &mut [u8]) -> bool) -> io::Result<()> {
+    let mut server = Server::default();
+    let mut adapt = |id, input: Option<Input>, size, pixels: &mut [u8]| input.map(|input| draw(id, input, size, pixels));
+    while let Some((seq, request)) = read_request(&mut reader)? {
+        write_reply(&mut writer, &server.respond(seq, request, &metadata, &mut adapt)?)?;
     }
     Ok(())
+}
+
+/// Opt-in app-owned timer. `Some(input)` always draws a reply. `None` is
+/// a timer tick: return None to skip drawing, or Some(open_child) after
+/// repainting the entire scratch raster. No fake input or polling required.
+/// One writer serializes events and replies; a bounded reader queue provides
+/// backpressure. Missed ticks are skipped, never replayed as a burst.
+pub fn serve_multi_timed(interval: std::time::Duration, metadata: impl Fn(SurfaceId) -> Metadata,
+    mut draw: impl FnMut(SurfaceId, Option<Input>, Resolution, &mut [u8]) -> Option<bool>) -> io::Result<()> {
+    use std::{sync::mpsc, thread, time::{Duration, Instant}};
+    if !(Duration::from_millis(33)..=Duration::from_secs(60)).contains(&interval) {
+        return Err(invalid("timer interval outside supported range"));
+    }
+    let (tx, rx) = mpsc::sync_channel(1);
+    // This function owns the child process's stdin for its lifetime. On an
+    // output/protocol error the caller exits, so do not join a blocked reader.
+    let _reader = thread::Builder::new().name("wyndlet-command-reader".into()).spawn(move || {
+        let mut input = io::stdin().lock();
+        loop {
+            let request = read_request(&mut input);
+            let terminal = !matches!(&request, Ok(Some(_)));
+            if tx.send(request).is_err() || terminal { break; }
+        }
+    })?;
+    let mut writer = io::stdout().lock();
+    let mut server = Server::default();
+    let mut deadline = Instant::now() + interval;
+    loop {
+        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(Ok(Some((seq, request)))) => write_reply(&mut writer, &server.respond(seq, request, &metadata, &mut draw)?)?,
+            Ok(Ok(None)) | Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+            Ok(Err(error)) => return Err(error),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        if Instant::now() >= deadline {
+            server.tick(&mut writer, &mut draw)?;
+            deadline = Instant::now() + interval;
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timer_updates_share_baseline_and_do_not_consume_command_sequence() {
+        let mut server = Server::default();
+        let mut book = SurfaceBook::new(true);
+        let mut colour = 0_u8;
+        let mut draw = |id, input: Option<Input>, _: Resolution, pixels: &mut [u8]| {
+            if input.is_none() && id != PRIMARY { return None; }
+            if input.is_none() { colour += 1; }
+            pixels.fill(colour);
+            Some(input.is_none() && colour == 2)
+        };
+        let configure = Request { surface: PRIMARY, input: Input::Configure(Resolution::Standard) };
+        let reply = server.respond(1, configure, &|_| Metadata::default(), &mut draw).unwrap();
+        book.accept(1, configure, &reply).unwrap();
+        let mut events = Vec::new();
+        server.tick(&mut events, &mut draw).unwrap();
+        server.tick(&mut events, &mut draw).unwrap();
+        let mut stream = events.as_slice();
+        for seq in 1..=2 {
+            let Message::Event(event) = read_message(&mut stream).unwrap() else { panic!("expected timer event"); };
+            assert_eq!(event.frame.seq, seq);
+            assert_eq!(event.opened, (seq == 2).then_some(2));
+            book.accept_event(&event).unwrap();
+            assert!(book.accept_event(&event).is_err());
+        }
+        assert!(stream.is_empty());
+        let render = Request { surface: PRIMARY, input: Input::Render };
+        let reply = server.respond(2, render, &|_| Metadata::default(), &mut draw).unwrap();
+        assert_eq!(reply.frame.update, Update::Unchanged);
+        book.accept(2, render, &reply).unwrap();
+        let configure = Request { surface: 2, input: Input::Configure(Resolution::Double) };
+        let reply = server.respond(3, configure, &|_| Metadata::default(), &mut draw).unwrap();
+        book.accept(3, configure, &reply).unwrap();
+        let close = Request { surface: 2, input: Input::CloseSurface };
+        let reply = server.respond(4, close, &|_| Metadata::default(), &mut draw).unwrap();
+        book.accept(4, close, &reply).unwrap();
+        let stale = Reply { surface: 2, opened: None, metadata: None, frame: Frame {
+            seq: 3, size: Resolution::Double, update: Update::Full(vec![3; Resolution::Double.byte_len()]) } };
+        assert!(book.accept_event(&stale).is_err());
+    }
+
+    #[test]
+    fn timer_event_validation_rejects_missing_baseline_and_child_announcements() {
+        let mut book = SurfaceBook::new(true);
+        let size = Resolution::Standard;
+        let event = Reply { surface: PRIMARY, opened: Some(2), metadata: None,
+            frame: Frame { seq: 1, size, update: Update::Unchanged } };
+        assert!(book.accept_event(&event).is_err());
+        let request = Request { surface: PRIMARY, input: Input::Configure(size) };
+        let reply = Reply { surface: PRIMARY, opened: None, metadata: Some(Metadata::default()),
+            frame: Frame { seq: 1, size, update: Update::Full(vec![0; size.byte_len()]) } };
+        book.accept(1, request, &reply).unwrap();
+        book.accept_event(&event).unwrap();
+        let request = Request { surface: 2, input: Input::Configure(size) };
+        let reply = Reply { surface: 2, opened: None, metadata: Some(Metadata::default()),
+            frame: Frame { seq: 2, size, update: Update::Full(vec![0; size.byte_len()]) } };
+        book.accept(2, request, &reply).unwrap();
+        let nested = Reply { surface: 2, opened: Some(3), metadata: None,
+            frame: Frame { seq: 2, size, update: Update::Unchanged } };
+        assert!(book.accept_event(&nested).is_err());
+        let valid = Reply { surface: 2, opened: None, metadata: None,
+            frame: Frame { seq: 2, size, update: Update::Full(vec![1; size.byte_len()]) } };
+        book.accept_event(&valid).unwrap();
+    }
 
     #[test]
     fn independent_baselines_and_monotonic_reopen() {

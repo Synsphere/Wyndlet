@@ -113,7 +113,7 @@ pub(crate) fn trace_scene(
                 ("new", 418.0, 25.0),
                 ("help", 418.0, 249.0),
             ],
-            AppId::Xeyes => &[("left-eye", 141.0, 142.0), ("right-eye", 339.0, 142.0)],
+            AppId::Xeyes => &[("left-eye", 141.0, 142.0), ("right-eye", 339.0, 142.0), ("delayed-about", 370.0, 261.0)],
             _ => &[],
         };
         for &(label, x, y) in samples {

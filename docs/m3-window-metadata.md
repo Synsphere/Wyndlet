@@ -9,7 +9,7 @@ Source candidate targeting main `8fe8c22`. The compositor continues to launch on
 - An announced auxiliary is a **nonmodal** child of the surface whose input request created it. Right-click an Xeyes About surface to open a nested About. Child surfaces have independent placement and visibility using the existing shared shell pool. Closing a parent closes its descendant branch, with leaf-first retirement on the connection. Closing a leaf leaves siblings and parent alive. Minimising a parent does not minimise its children. Closing/crashing the whole process removes all its owned surfaces; the other app keeps running. This is a lifetime hierarchy, not a modal menu/popup placement or always-on-top policy.
 - Metadata is scoped to one connection and surface lifetime, not persisted; old titles/icons cannot determine routing for a reused shell. Layout format remains 4. Existing stable layouts are retained; transient shells are still removed before persistence. If a new size contract contradicts a restored dock slot, the slot is released and the normal pose is clamped.
 
-## WYM5 envelope
+## WYM5 envelope (historical; superseded by [WYM6/WYE6](m3-async-events.md))
 
 Rebuild the viewer and both app executables together. Requests retain the 12-byte little-endian envelope (`WYM5`, u32 target surface, u32 zero) and existing WYAP/3 input. Replies retain `WYM5`, u32 target, u32 newly announced surface (zero if none), followed by:
 
