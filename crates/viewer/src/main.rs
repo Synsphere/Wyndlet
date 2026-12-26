@@ -180,6 +180,7 @@ struct Interaction {
     press: ClickCapture<Hit>,
     pointer: PointerTimeline,
     surface_press: Option<native_apps::SurfacePress>,
+    spatial_wheel: bool,
     guides: Guides,
 }
 impl Interaction {
@@ -1317,23 +1318,28 @@ fn interact(
 ) {
     // Consume the native batch even on a shortcut or focus-loss frame; never
     // replay stale presses or derive a press from the final cursor snapshot.
+    interaction.spatial_wheel = false;
     let events: Vec<_> = native_events.read().collect();
     let Ok((primary, window)) = windows.single() else {
+        spatial.clear_input();
         interaction.cancel();
         interaction.pointer.reset(false, None);
         return;
     };
     if !window.focused {
+        spatial.clear_input();
         interaction.cancel();
         interaction.pointer.reset(false, window.cursor_position());
         return;
     }
     if desk.blocks_scene() {
+        spatial.clear_input();
         interaction.cancel();
         interaction.pointer.reset(true, window.cursor_position());
         return;
     }
     let shortcuts = !capture.blocks_shortcuts();
+    if !shortcuts { spatial.clear_input(); }
     if shortcuts && keys.just_pressed(KeyCode::F10)
         && interaction.grab.is_none() && interaction.press.held().is_none()
         && interaction.surface_press.is_none() && buttons.get_pressed().next().is_none()
@@ -1486,11 +1492,57 @@ fn interact(
         interaction.pointer.seed_cursor(window.cursor_position());
     }
     for event in events {
+        // Native raster keyboard capture and window gestures retain priority.
+        // Only an explicitly focused Cog receives keys; wheel follows the ray.
+        if shortcuts && interaction.grab.is_none() && interaction.press.held().is_none()
+            && interaction.surface_press.is_none() {
+            use wyndlet_surface::spatial_pointer_wire::{DeltaMode, NavigationKey};
+            let modifiers = spatial_drag::modifiers(&keys);
+            if modifiers & 14 == 0 {
+                match event {
+                    WindowEvent::MouseWheel(e) if e.window == primary => {
+                        use bevy::input::mouse::MouseScrollUnit;
+                        if let Some(cursor) = interaction.pointer.cursor() {
+                            if let Some(hit) = hit_at(cursor, &model.0, &presentation, camera, &hits) {
+                                let mode = match e.unit { MouseScrollUnit::Line => DeltaMode::Line, MouseScrollUnit::Pixel => DeltaMode::Pixel };
+                                // Bevy is positive up/right; DOM deltas denote
+                                // content scrolling in the opposite direction.
+                                interaction.spatial_wheel |= spatial.wheel_input(hit, mode, [-e.x, -e.y], cursor.to_array(), modifiers);
+                            }
+                        }
+                    }
+                    WindowEvent::KeyboardInput(e) if e.window == primary => {
+                        let key = match e.key_code {
+                            KeyCode::ArrowLeft => Some(NavigationKey::ArrowLeft),
+                            KeyCode::ArrowRight => Some(NavigationKey::ArrowRight),
+                            KeyCode::ArrowUp => Some(NavigationKey::ArrowUp),
+                            KeyCode::ArrowDown => Some(NavigationKey::ArrowDown),
+                            KeyCode::PageUp => Some(NavigationKey::PageUp),
+                            KeyCode::PageDown => Some(NavigationKey::PageDown),
+                            KeyCode::Home => Some(NavigationKey::Home),
+                            KeyCode::End => Some(NavigationKey::End),
+                            KeyCode::Enter => Some(NavigationKey::Enter),
+                            KeyCode::Space => Some(NavigationKey::Space),
+                            KeyCode::Backspace => Some(NavigationKey::Backspace),
+                            _ => None,
+                        };
+                        if let (Some(key), Some(id)) = (key, model.0.focused()) {
+                            if model.0.presented(id) && presentation.window(id).interactive() {
+                                let down = e.state == bevy::input::ButtonState::Pressed;
+                                spatial.key_input(id, key, down, down && e.repeat, modifiers);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
         let Some(action) = interaction.pointer.observe(primary, event) else {
             continue;
         };
         match action {
             PointerAction::Cancel => {
+                spatial.clear_input();
                 if let Some(hit) = interaction.press.held() { spatial.cancel_pointer(hit); }
                 interaction.cancel();
             }

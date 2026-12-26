@@ -2,9 +2,9 @@
 //! scene protocol is not a webview, shader upload or executable plugin API.
 use crate::{Hit, Model, Part, WindowRoot, presentation::Presentation, app_connection::{Link, Profile}};
 use bevy::{asset::RenderAssetUsages, light::{NotShadowCaster, NotShadowReceiver}, prelude::*, render::render_resource::{Extent3d, TextureDimension, TextureFormat}};
-use std::{collections::{BTreeMap, BTreeSet}, path::PathBuf, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}, mpsc::{self, Receiver, SyncSender, TryRecvError}}, thread::{self, JoinHandle}, time::{Duration, Instant}};
+use std::{collections::{BTreeMap, BTreeSet, VecDeque}, path::PathBuf, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}, mpsc::{self, Receiver, SyncSender, TryRecvError}}, thread::{self, JoinHandle}, time::{Duration, Instant}};
 use wyndlet_core::{AppId, Mode, WindowLayout, motion::{Progress, smoothstep}};
-use wyndlet_surface::{spatial_graph::Rigid, spatial_motion::{Pose, SceneMotion}, spatial_ui::{self as wire, Command, Node, Preview, Scene}, spatial_pointer_wire::{self as pointer, Request}};
+use wyndlet_surface::{spatial_graph::Rigid, spatial_motion::{Pose, SceneMotion}, spatial_ui::{self as wire, Command, Node, Preview, Scene}, spatial_pointer_wire::{self as pointer, Request, InputFrame, RootInput, ScrollRegion, DeltaMode, NavigationKey}};
 use crate::spatial_drag::Drag;
 
 pub(crate) fn descriptors() -> serde_json::Value {
@@ -107,6 +107,7 @@ impl Drop for Worker {
     }
 }
 fn run_child(exe: PathBuf, source: Source, endpoint: String, stop: &AtomicBool, terminate: &AtomicBool, commands: Receiver<Request>, replies: &SyncSender<Reply>, profile: Option<Arc<Profile>>) -> Result<(), String> {
+    let root_input = source.cog == Cog::MediaSlide;
     let mut args = vec![source.cog.argument().into(), source.path.into_os_string()];
     if let Some(audio) = source.audio { args.extend(["--audio".into(), audio.into_os_string()]); }
     let (mut link, mut input, mut output) = Link::open(&exe, &args, profile, &endpoint, false)
@@ -137,7 +138,10 @@ fn run_child(exe: PathBuf, source: Source, endpoint: String, stop: &AtomicBool, 
                 }
             };
             if scene.revision != expected { return Err("uncorrelated spatial revision".into()); }
-            let current = scene.nodes.iter().filter(|node| node.actionable || (node.id == wire::POLL_NODE && !node.actionable)).map(|node| node.id).collect::<Vec<_>>();
+            let current = scene.nodes.iter().filter(|node| {
+                if node.id == pointer::ROOT_INPUT_NODE { root_input && !node.actionable }
+                else { node.actionable || (node.id == wire::POLL_NODE && !node.actionable) }
+            }).map(|node| node.id).collect::<Vec<_>>();
             let revision = scene.revision;
             replies.try_send(Reply::Scene(scene)).map_err(|_| "spatial response backpressure")?;
             next = loop {
@@ -145,7 +149,8 @@ fn run_child(exe: PathBuf, source: Source, endpoint: String, stop: &AtomicBool, 
                 if link.exited().map_err(|e| e.to_string())? { return Err("spatial process exited".into()); }
                 if !matches!(receive.try_recv(), Err(TryRecvError::Empty)) { return Err("unsolicited spatial scene".into()); }
                 match commands.recv_timeout(Duration::from_millis(15)) {
-                    Ok(request) if request.admitted(revision, &current) => break request,
+                    Ok(request) if request.admitted(revision, &current)
+                        && (!matches!(request, Request::Input(_)) || root_input) => break request,
                     Ok(_) => return Err("stale spatial action".into()),
                     Err(mpsc::RecvTimeoutError::Timeout) => {},
                     Err(_) => return Ok(()),
@@ -165,10 +170,12 @@ struct Instance {
     root: Source, endpoint: String, profile: Option<Arc<Profile>>, worker: Option<Worker>, scene: Option<Arc<Scene>>, epoch: u64,
     pid: Option<u32>, busy: bool, failed: bool, last_poll: Instant, displayed: Option<(u64, u64, bool)>, retained: RetainedScene,
     drag: Option<Drag>,
+    input: VecDeque<RootInput>,
+    input_reply: Option<u64>,
 }
 impl Instance {
     fn new(root: Source, endpoint: String, profile: Option<Arc<Profile>>) -> Self {
-        Self { root, endpoint, profile, worker: None, scene: None, epoch: 0, pid: None, busy: false, failed: false, last_poll: Instant::now(), displayed: None, retained: RetainedScene::default(), drag: None }
+        Self { root, endpoint, profile, worker: None, scene: None, epoch: 0, pid: None, busy: false, failed: false, last_poll: Instant::now(), displayed: None, retained: RetainedScene::default(), drag: None, input: VecDeque::new(), input_reply: None }
     }
     pub(crate) fn reset(&mut self) { self.clear(true); }
     fn clear(&mut self, terminate: bool) {
@@ -177,6 +184,8 @@ impl Instance {
         self.scene = None; self.pid = None; self.busy = false; self.failed = false;
         self.retained.motion = None;
         self.drag = None;
+        self.input.clear();
+        self.input_reply = None;
     }
     pub(crate) fn retry(&mut self) -> bool {
         if self.failed { self.failed = false; true } else { false }
@@ -185,7 +194,29 @@ impl Instance {
         let command = Command { revision, node };
         if self.drag.is_some() || self.busy || self.retained.motion.is_some() || self.failed || self.epoch != epoch
             || self.displayed != Some((epoch, revision, false)) || !self.scene.as_ref().is_some_and(|scene| scene.actionable(command)) { return false; }
+        self.input.clear(); // A discrete click supersedes queued scrolling.
         if self.worker.as_ref().is_some_and(|worker| worker.tx.try_send(Request::Activation(command)).is_ok()) { self.busy = true; true } else { false }
+    }
+    fn accepts_root_input(&self) -> bool {
+        self.root.cog == Cog::MediaSlide && self.scene.as_ref().is_some_and(|scene| {
+            scene.nodes.iter().any(|n| n.id == pointer::ROOT_INPUT_NODE && !n.actionable)
+        })
+    }
+    fn queue_input(&mut self, event: RootInput) {
+        if !event.valid() || !self.accepts_root_input() { return; }
+        // Combine only adjacent wheel samples from the same region, mode and
+        // modifiers. Preserve key order; there is no held-key state in the Cog.
+        if let RootInput::Wheel { region, mode, delta, client, modifiers } = event {
+            if let Some(RootInput::Wheel { region: r, mode: m, delta: d, client: c, modifiers: mods }) = self.input.back_mut() {
+                if *r == region && *m == mode && *mods == modifiers
+                    && (0..2).all(|i| d[i] == 0. || delta[i] == 0. || d[i].signum() == delta[i].signum()) {
+                    for i in 0..2 { d[i] = (d[i] + delta[i]).clamp(-16_384., 16_384.); }
+                    *c = client;
+                    return;
+                }
+            }
+        }
+        if self.input.len() < 32 { self.input.push_back(event); }
     }
     pub(crate) fn node_trace(&self) -> Vec<(u32,u16,u16,i8,bool,bool)> {
         self.scene.as_ref().map_or_else(Vec::new, |scene| scene.nodes.iter().map(|n| (n.id,n.depth,n.elevation,n.yaw,n.preview.is_some(),n.actionable)).collect())
@@ -239,6 +270,7 @@ impl SpatialApp {
         if app.drag.is_some() || app.busy || app.failed || app.retained.motion.is_some()
             || app.epoch != epoch || app.displayed != Some((epoch,revision,false)) { return false; }
         let Some(scene) = &app.scene else { return false; };
+        app.input.clear();
         app.drag = Drag::begin(hit, scene, solid, camera, cursor, modifiers);
         app.drag.is_some()
     }
@@ -261,6 +293,34 @@ impl SpatialApp {
     }
     pub(crate) fn cancel_pointer(&mut self, hit: Hit) {
         if let Some(drag) = self.captured(hit) { drag.cancel(); }
+    }
+    /// Only the rebuilt MediaSlide Cog opts in. Old timeline children retain
+    /// their activation-only transport. Wheel targets are resolved from the
+    /// actual ray hit, not from an arbitrary focused window.
+    pub(crate) fn wheel_input(&mut self, hit: Hit, mode: DeltaMode, delta: [f32; 2], client: [f32; 2], modifiers: u8) -> bool {
+        let Part::Spatial { epoch, revision, node } = hit.part else { return false; };
+        let Some(app) = self.get_mut(hit.app) else { return false; };
+        if !app.accepts_root_input() || app.epoch != epoch || app.failed || app.drag.is_some()
+            || app.displayed != Some((epoch, revision, false)) { return false; }
+        let region = match node {
+            200..=206 | 220..=226 | 240..=242 => ScrollRegion::Tree,
+            21 | 100..=107 => ScrollRegion::Gallery,
+            _ => return false,
+        };
+        app.queue_input(RootInput::Wheel { region, mode, delta, client, modifiers });
+        true
+    }
+    pub(crate) fn root_input_enabled(&self, id: AppId) -> bool {
+        self.get(id).is_some_and(|app| !app.failed && app.accepts_root_input())
+    }
+    pub(crate) fn key_input(&mut self, id: AppId, key: NavigationKey, down: bool, repeat: bool, modifiers: u8) {
+        let Some(app) = self.get_mut(id) else { return; };
+        if app.root.cog != Cog::MediaSlide || app.failed || app.drag.is_some()
+            || !app.displayed.is_some_and(|(epoch, revision, failed)| epoch == app.epoch && revision > 0 && !failed) { return; }
+        app.queue_input(RootInput::Key { key, down, repeat, modifiers });
+    }
+    pub(crate) fn clear_input(&mut self) {
+        for app in self.instances.iter_mut().flatten() { app.input.clear(); }
     }
     // Keep the original Files trace for single-Cog acceptance tools.
     pub(crate) fn trace(&self) -> (Option<u32>,u64,u64,usize,bool,bool) { self.get(AppId::Files).map_or((None,0,0,0,false,false), Instance::trace) }
@@ -285,6 +345,8 @@ pub(crate) fn update(mut apps: ResMut<SpatialApp>, model: Res<Model>, interactio
     let quiet = interaction.grab.is_none() && interaction.press.held().is_none() && interaction.surface_press.is_none() && !desk.blocks_scene();
     for id in COG_SHELLS {
         if let Some(app) = apps.get_mut(id) {
+            if !model.0.presented(id) || desk.blocks_scene() { app.input.clear(); }
+            else if model.0.focused() != Some(id) { app.input.retain(|e| !matches!(e, RootInput::Key { .. })); }
             if let Some(drag) = app.drag.as_mut() {
                 // Early shortcut/focus-loss returns and lost releases clear
                 // desktop capture. Never leave the child in a held state.
@@ -339,6 +401,23 @@ fn update_instance(app: &mut Instance, closed: bool, quiet: bool) {
             } else { discard = true; }
         }
         if discard { app.drag = None; }
+        return;
+    }
+    // An older reattached process never receives the new packet format.
+    if !app.accepts_root_input() { app.input.clear(); }
+    // Root input shares the existing single-in-flight request/revision rule.
+    // Do not interleave it with a captured drag or legacy activation.
+    if !app.input.is_empty() {
+        if quiet && !app.busy && !app.failed {
+            if let (Some(scene), Some(&event)) = (&app.scene, app.input.front()) {
+                let frame = InputFrame { revision: scene.revision, event };
+                if app.worker.as_ref().is_some_and(|w| w.tx.try_send(Request::Input(frame)).is_ok()) {
+                    app.input.pop_front();
+                    app.input_reply = scene.revision.checked_add(1);
+                    app.busy = true;
+                }
+            }
+        }
         return;
     }
     // Only an opt-in Cog advertises the non-actionable polling sentinel.
@@ -611,7 +690,8 @@ pub(crate) fn sync(mut commands: Commands, mut apps: ResMut<SpatialApp>, present
         }
         // Track the slider directly while the pointer is captured; repeatedly
         // restarting an easing animation would lag behind the physical hand.
-        let seconds = if app.drag.is_some() { 0. } else { settings.motion.transition_seconds };
+        let seconds = if app.drag.is_some() || app.input_reply.is_some() { 0. } else { settings.motion.transition_seconds };
+        if app.input_reply == Some(revision) { app.input_reply = None; }
         app.retained.install(&mut commands,root,id,target,app.scene.clone(),layout,seconds,&mut meshes,&mut materials,&mut images);
         app.displayed = Some(target);
     }

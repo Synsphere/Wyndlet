@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, ffi::OsString, fs, io::{self, Cursor, Read}, pa
 use wyndlet_surface::{
     spatial_ui::{self as wire, Command, Group, Node, Preview, Scene},
     spatial_pointer::{Kind, PointerType},
-    spatial_pointer_wire::{self as pointer, PointerFrame, Request},
+    spatial_pointer_wire::{self as pointer, PointerFrame, Request, RootInput, ScrollRegion, DeltaMode, NavigationKey},
 };
 
 const MAX_ENTRIES: usize = 4096;
@@ -400,6 +400,53 @@ impl Browser {
             _ => {}
         }
     }
+    fn move_selection(&mut self, steps: i32) {
+        if self.entries.is_empty() || steps == 0 { return; }
+        let selected = self.selected.unwrap_or(0);
+        let next = selected.saturating_add_signed(steps as isize).min(self.entries.len() - 1);
+        self.slideshow = None;
+        self.select(next);
+    }
+    fn root_input(&mut self, event: RootInput, wheel: &mut WheelRemainder, scene: &Scene) {
+        match event {
+            RootInput::Wheel { region, mode, delta, modifiers, .. } => {
+                if modifiers & 14 != 0 { return; }
+                // The viewer may have queued this region before the next scene
+                // arrived. Never scroll a hidden tree or a full-stage gallery.
+                if region == ScrollRegion::Tree && !scene.nodes.iter().any(|n| n.id == 242) { return; }
+                if region == ScrollRegion::Gallery && !scene.nodes.iter().any(|n| matches!(n.id, 21 | 100..=107)) { return; }
+                let steps = wheel.steps(region, mode, delta);
+                if region == ScrollRegion::Tree {
+                    if steps != 0 {
+                        let (flat, _) = self.tree.flatten(&self.root);
+                        self.tree.reveal_pending = false;
+                        self.tree.offset = self.tree.offset.saturating_add_signed(steps as isize)
+                            .min(flat.len().saturating_sub(self.tree.rows.max(1)));
+                    }
+                } else { self.move_selection(steps); }
+            }
+            RootInput::Key { key, down: true, repeat, modifiers } if modifiers & 14 == 0 => {
+                let columns = if self.mode == Mode::Thumbnails || (self.mode == Mode::Slide && self.view.stage_hidden) {
+                    (self.page_len() / 2) as i32
+                } else { 1 };
+                match key {
+                    NavigationKey::ArrowLeft => self.move_selection(-1),
+                    NavigationKey::ArrowRight => self.move_selection(1),
+                    NavigationKey::ArrowUp => self.move_selection(-columns),
+                    NavigationKey::ArrowDown => self.move_selection(columns),
+                    NavigationKey::PageUp => self.move_selection(-(self.page_len() as i32)),
+                    NavigationKey::PageDown => self.move_selection(self.page_len() as i32),
+                    NavigationKey::Home => self.activate(29),
+                    NavigationKey::End => self.activate(30),
+                    NavigationKey::Enter if !repeat => self.activate(8),
+                    NavigationKey::Backspace if !repeat => self.activate(5),
+                    NavigationKey::Space if !repeat && self.mode == Mode::Slide && !self.view.stage_hidden => self.activate(31),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
     fn pointer_event(&mut self, frame: PointerFrame, scene: &Scene, held: &mut Option<(u32,u32)>) {
         let e=frame.event;
         let s=e.sample;
@@ -543,7 +590,8 @@ impl Browser {
         let path_y = 14+nav_height;
         let rel = self.directory.strip_prefix(&self.root).unwrap_or(Path::new(""));
         let location = if rel.as_os_str().is_empty() { "ROOT".to_string() } else { format!("ROOT / {}", rel.display()) };
-        nodes.push(node(20,[10,path_y,980,32],&location,DARK,false,8));
+        nodes.push(node(20,[10,path_y,848,32],&location,DARK,false,8));
+        nodes.push(node(pointer::ROOT_INPUT_NODE,[866,path_y,124,32],"WHEEL / KEYS",DARK,false,8));
         let top = path_y+40;
         let bottom = 486u16;
         let left = if tree_visible {252u16} else {10};
@@ -690,11 +738,29 @@ fn main() -> io::Result<()> {
     }
 }
 
+/// Fractional wheel deltas are retained per region and reset on a new
+/// connection or explicit activation. Pixels map to a 40-unit logical row.
+/// This scrolls the existing bounded row/card window; it is not pixel animation.
+#[derive(Default)]
+struct WheelRemainder { tree: f32, gallery: f32 }
+impl WheelRemainder {
+    fn steps(&mut self, region: ScrollRegion, mode: DeltaMode, delta: [f32; 2]) -> i32 {
+        let raw = if region == ScrollRegion::Tree || delta[1].abs() >= delta[0].abs() { delta[1] } else { delta[0] };
+        let amount = match mode { DeltaMode::Pixel => raw / 40., DeltaMode::Line => raw, DeltaMode::Page => raw * 6. };
+        let slot = if region == ScrollRegion::Tree { &mut self.tree } else { &mut self.gallery };
+        *slot = (*slot + amount).clamp(-32., 32.);
+        let steps = slot.trunc() as i32;
+        *slot -= steps as f32;
+        steps
+    }
+}
+
 fn serve_connection(browser: &mut Browser, mut input: impl io::Read, mut output: impl io::Write) -> io::Result<()> {
     // Scene revisions are scoped to the connection; directory, selection and
     // presentation mode remain owned by the persistent application process.
     let mut current: Option<Scene> = None;
     let mut held=None;
+    let mut wheel = WheelRemainder::default();
     while let Some(request) = pointer::read_request(&mut input)? {
         let revision = if let Some(scene) = &current {
             match request {
@@ -703,6 +769,7 @@ fn serve_connection(browser: &mut Browser, mut input: impl io::Read, mut output:
                         scene.nodes.iter().any(|n|n.id==wire::POLL_NODE && !n.actionable);
                     if !scene.actionable(command) && !poll { return Err(invalid("stale or disabled spatial action")); }
                     held=None;
+                    if !poll { wheel = WheelRemainder::default(); }
                     browser.activate(command.node);
                 }
                 Request::Pointer(frame) => {
@@ -710,6 +777,13 @@ fn serve_connection(browser: &mut Browser, mut input: impl io::Read, mut output:
                         return Err(invalid("stale or unsupported pointer target"));
                     }
                     browser.pointer_event(frame,scene,&mut held);
+                }
+                Request::Input(frame) => {
+                    if !frame.valid() || frame.revision != scene.revision || held.is_some()
+                        || !scene.nodes.iter().any(|n| n.id == pointer::ROOT_INPUT_NODE && !n.actionable) {
+                        return Err(invalid("stale or conflicting root input"));
+                    }
+                    browser.root_input(frame.event, &mut wheel, scene);
                 }
             }
             scene.revision.checked_add(1).ok_or_else(|| invalid("scene revision exhausted"))?
@@ -767,6 +841,58 @@ mod tests {
         }
     }
     impl Drop for Fixture { fn drop(&mut self) { let _=fs::remove_dir_all(&self.0); } }
+    #[test]
+    fn root_input_wire_roundtrip_updates_scene() {
+        let fixture = Fixture::new();
+        for i in 0..20 { fs::write(fixture.0.join(format!("file-{i:02}.txt")), b"x").unwrap(); }
+        let mut browser = Browser::new(fixture.0.clone()).unwrap();
+        let mut requests = Vec::new();
+        pointer::write_request(&mut requests, Request::Activation(Command::INITIAL)).unwrap();
+        for (revision, event) in [
+            (1, RootInput::Wheel { region: ScrollRegion::Gallery, mode: DeltaMode::Line,
+                delta: [0., 7.], client: [50., 50.], modifiers: 0 }),
+            (2, RootInput::Key { key: NavigationKey::ArrowRight, down: true, repeat: false, modifiers: 0 }),
+            (3, RootInput::Key { key: NavigationKey::ArrowRight, down: false, repeat: false, modifiers: 0 }),
+        ] {
+            pointer::write_request(&mut requests, Request::Input(pointer::InputFrame {revision, event})).unwrap();
+        }
+        let mut replies = Vec::new();
+        serve_connection(&mut browser, requests.as_slice(), &mut replies).unwrap();
+        let mut replies = Cursor::new(replies);
+        for revision in 1..=4 {
+            let scene = wire::read_scene(&mut replies).unwrap();
+            assert_eq!(scene.revision, revision);
+            assert!(scene.nodes.iter().any(|n| n.id == pointer::ROOT_INPUT_NODE && !n.actionable));
+            scene.validate().unwrap();
+        }
+        assert_eq!(browser.selected, Some(8));
+        assert_eq!(browser.page, 1);
+    }
+    #[test]
+    fn wheel_and_keyboard_navigation_preserve_bounds() {
+        let fixture = Fixture::new();
+        for i in 0..20 { fs::create_dir(fixture.0.join(format!("folder-{i:02}"))).unwrap(); }
+        let mut browser = Browser::new(fixture.0.clone()).unwrap();
+        let scene = browser.scene(1);
+        let mut wheel = WheelRemainder::default();
+        let scroll = |region, delta| RootInput::Wheel { region, mode: DeltaMode::Pixel,
+            delta: [0., delta], client: [0., 0.], modifiers: 0 };
+        browser.root_input(scroll(ScrollRegion::Tree, 20.), &mut wheel, &scene);
+        assert_eq!(browser.tree.offset, 0);
+        browser.root_input(scroll(ScrollRegion::Tree, 60.), &mut wheel, &scene);
+        assert_eq!(browser.tree.offset, 2);
+        assert_eq!(browser.selected, Some(0));
+        browser.root_input(scroll(ScrollRegion::Gallery, 80.), &mut wheel, &scene);
+        assert_eq!(browser.selected, Some(2));
+        let key = |key, down| RootInput::Key { key, down, repeat: false, modifiers: 0 };
+        browser.root_input(key(NavigationKey::End, true), &mut wheel, &scene);
+        assert_eq!(browser.selected, Some(19));
+        browser.root_input(key(NavigationKey::Home, false), &mut wheel, &scene);
+        assert_eq!(browser.selected, Some(19));
+        browser.root_input(key(NavigationKey::Home, true), &mut wheel, &scene);
+        assert_eq!(browser.selected, Some(0));
+        browser.scene(2).validate().unwrap();
+    }
     #[test]
     fn tree_expansion_is_independent_and_navigation_is_root_scoped() {
         let fixture=Fixture::new();

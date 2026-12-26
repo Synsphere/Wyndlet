@@ -281,6 +281,7 @@ pub(crate) fn controls(
     desk: Res<crate::keyboard_desk::KeyboardDesk>,
     capture: Res<crate::app_input::Capture>,
     model: Res<crate::Model>,
+    spatial: Res<crate::spatial_app::SpatialApp>,
     settings: Res<ThemeConfig>,
     mut view: ResMut<View>,
     mut camera: Query<(&mut Transform, &mut Projection), With<DesktopCamera>>,
@@ -325,11 +326,15 @@ pub(crate) fn controls(
     view.advance(dt);
     let axis =
         |positive, negative| (keys.pressed(positive) as i32 - keys.pressed(negative) as i32) as f32;
-    // Ctrl+arrow belongs to spatial docking, not camera orbit.
+    // Ctrl+arrow belongs to docking. Focused MediaSlide owns unmodified
+    // navigation keys; Alt+arrow explicitly restores camera orbit there.
+    let cog_keys = model.0.focused().is_some_and(|id| {
+        model.0.presented(id) && spatial.root_input_enabled(id)
+    });
+    let alt = keys.pressed(KeyCode::AltLeft) || keys.pressed(KeyCode::AltRight);
     if !keys.pressed(KeyCode::ControlLeft)
         && !keys.pressed(KeyCode::ControlRight)
-        && !keys.pressed(KeyCode::AltLeft)
-        && !keys.pressed(KeyCode::AltRight)
+        && alt == cog_keys
     {
         view.rotate(
             Vec2::new(
@@ -339,9 +344,8 @@ pub(crate) fn controls(
                 * 0.65,
         );
     }
-    view.zoom(
-        -scroll.delta.y.clamp(-5.0, 5.0) * 0.28 - axis(KeyCode::Equal, KeyCode::Minus) * dt * 5.0,
-    );
+    let wheel = if interaction.spatial_wheel { 0. } else { scroll.delta.y.clamp(-5.0, 5.0) };
+    view.zoom(-wheel * 0.28 - axis(KeyCode::Equal, KeyCode::Minus) * dt * 5.0);
     if let Ok((mut transform, mut projection)) = camera.single_mut() {
         let target = view.transform();
         if *transform != target {

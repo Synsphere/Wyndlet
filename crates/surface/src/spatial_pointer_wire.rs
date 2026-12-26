@@ -15,6 +15,9 @@ const MAX_PACKET: usize = 104;
 /// A control must retain its identity until the gesture ends; no row-slot IDs.
 pub const DRAG_CONTROL_BASE: u32 = 0x4000_0000;
 pub const DRAG_CONTROL_END: u32 = DRAG_CONTROL_BASE + 0xffff;
+/// A non-actionable scene badge advertises WYE1 support without a handshake.
+/// Surviving older Cog processes do not publish this ID.
+pub const ROOT_INPUT_NODE: u32 = DRAG_CONTROL_END + 1;
 pub fn is_drag_control(id: u32) -> bool { (DRAG_CONTROL_BASE..=DRAG_CONTROL_END).contains(&id) }
 
 /// Geometry in the Cog's right-handed rest coordinate space (not screen
@@ -164,21 +167,128 @@ fn read_body(mut r: impl Read) -> io::Result<PointerFrame> {
     if !frame.valid() { return Err(invalid()); } Ok(frame)
 }
 
-/// New receivers can read either message from the same stream. Legacy clients
-/// keep using spatial_ui::read_command; never send WYP1 to those clients.
+/// Scroll destinations are stable regions, not recycled row/card IDs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ScrollRegion { Tree = 1, Gallery = 2 }
+
+/// DOM WheelEvent.deltaMode values. The host preserves the device's units.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum DeltaMode { Pixel = 0, Line = 1, Page = 2 }
+
+/// The navigation-key subset of KeyboardEvent.key. These keys have identical
+/// key/code names except for Space (key=" ", code="Space").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum NavigationKey {
+    ArrowLeft = 1, ArrowRight, ArrowUp, ArrowDown, PageUp, PageDown,
+    Home, End, Enter, Space, Backspace,
+}
+impl NavigationKey {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::ArrowLeft => "ArrowLeft", Self::ArrowRight => "ArrowRight",
+            Self::ArrowUp => "ArrowUp", Self::ArrowDown => "ArrowDown",
+            Self::PageUp => "PageUp", Self::PageDown => "PageDown",
+            Self::Home => "Home", Self::End => "End", Self::Enter => "Enter",
+            Self::Space => "Space", Self::Backspace => "Backspace",
+        }
+    }
+    pub fn key(self) -> &'static str { if self == Self::Space { " " } else { self.code() } }
+    fn from_code(code: u8) -> Option<Self> {
+        Some(match code {
+            1 => Self::ArrowLeft, 2 => Self::ArrowRight, 3 => Self::ArrowUp,
+            4 => Self::ArrowDown, 5 => Self::PageUp, 6 => Self::PageDown,
+            7 => Self::Home, 8 => Self::End, 9 => Self::Enter, 10 => Self::Space,
+            11 => Self::Backspace, _ => return None,
+        })
+    }
+}
+
+/// WYE1 input: wheel or navigation key, scoped to the admitted Cog root.
+/// Modifiers use the same shift/ctrl/alt/meta bit order as WYP1.
+/// Positive wheel deltas mean right/down, as in the DOM, not Bevy's scroll sign.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Request { Activation(Command), Pointer(PointerFrame) }
+pub enum RootInput {
+    Wheel { region: ScrollRegion, mode: DeltaMode, delta: [f32; 2], client: [f32; 2], modifiers: u8 },
+    Key { key: NavigationKey, down: bool, repeat: bool, modifiers: u8 },
+}
+impl RootInput {
+    pub fn valid(self) -> bool {
+        match self {
+            Self::Wheel { delta, client, modifiers, .. } =>
+                finite(client) && delta.into_iter().all(|v| v.is_finite() && v.abs() <= 16_384.)
+                    && modifiers & !15 == 0,
+            Self::Key { down, repeat, modifiers, .. } => (!repeat || down) && modifiers & !15 == 0,
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InputFrame { pub revision: u64, pub event: RootInput }
+impl InputFrame {
+    pub fn valid(self) -> bool { self.revision != 0 && self.event.valid() }
+}
+
+// Fixed 32-byte packet: magic(4), revision(8), type/a/b/flags(4),
+// four f32 slots(16). Key messages require zero float slots; reserved bits
+// and unknown enums are rejected before application dispatch.
+pub fn write_root_input(mut w: impl Write, frame: InputFrame) -> io::Result<()> {
+    if !frame.valid() { return Err(invalid()); }
+    let (fields, values) = match frame.event {
+        RootInput::Wheel { region, mode, delta, client, modifiers } =>
+            ([0, region as u8, mode as u8, modifiers], [delta[0], delta[1], client[0], client[1]]),
+        RootInput::Key { key, down, repeat, modifiers } =>
+            ([1, key as u8, u8::from(down) | (u8::from(repeat) << 1), modifiers], [0.; 4]),
+    };
+    let mut bytes = [0u8; 32];
+    bytes[..4].copy_from_slice(b"WYE1");
+    bytes[4..12].copy_from_slice(&frame.revision.to_le_bytes());
+    bytes[12..16].copy_from_slice(&fields);
+    for (chunk, value) in bytes[16..].chunks_exact_mut(4).zip(values) {
+        chunk.copy_from_slice(&value.to_le_bytes());
+    }
+    w.write_all(&bytes)?;
+    w.flush()
+}
+fn read_root_body(mut r: impl Read) -> io::Result<InputFrame> {
+    let revision = u64::from_le_bytes(take(&mut r)?);
+    let [kind, a, b, modifiers] = take(&mut r)?;
+    let values: [f32; 4] = f32s(&mut r)?;
+    let event = match kind {
+        0 => RootInput::Wheel {
+            region: match a { 1 => ScrollRegion::Tree, 2 => ScrollRegion::Gallery, _ => return Err(invalid()) },
+            mode: match b { 0 => DeltaMode::Pixel, 1 => DeltaMode::Line, 2 => DeltaMode::Page, _ => return Err(invalid()) },
+            delta: [values[0], values[1]], client: [values[2], values[3]], modifiers,
+        },
+        1 if b & !3 == 0 && values.iter().all(|v| v.to_bits() == 0) => RootInput::Key {
+            key: NavigationKey::from_code(a).ok_or_else(invalid)?, down: b & 1 != 0,
+            repeat: b & 2 != 0, modifiers,
+        },
+        _ => return Err(invalid()),
+    };
+    let frame = InputFrame { revision, event };
+    if !frame.valid() { return Err(invalid()); }
+    Ok(frame)
+}
+
+/// New receivers can read all three message types from the same stream.
+/// Legacy clients keep using spatial_ui::read_command. WYE1 requires root-input opt-in.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Request { Activation(Command), Pointer(PointerFrame), Input(InputFrame) }
 impl Request {
-    pub fn revision(self) -> u64 { match self { Self::Activation(c) => c.revision, Self::Pointer(p) => p.revision } }
+    pub fn revision(self) -> u64 { match self { Self::Activation(c) => c.revision, Self::Pointer(p) => p.revision, Self::Input(i) => i.revision } }
     /// Validate against the last published scene's live activation IDs. The
     /// worker uses these compact IDs rather than cloning preview pixel buffers.
     pub fn admitted(self, revision: u64, live: &[u32]) -> bool {
         if self.revision() != revision { return false; }
         match self {
-            Self::Activation(c) => live.contains(&c.node),
+            Self::Activation(c) => c.node != ROOT_INPUT_NODE && live.contains(&c.node),
             Self::Pointer(p) => p.valid() && is_drag_control(p.event.target.0)
                 && live.contains(&p.event.target.0)
                 && p.event.related_target.is_none_or(|t| is_drag_control(t.0) && live.contains(&t.0)),
+            // The worker admits the badge only if it is non-actionable.
+            Self::Input(i) => i.valid() && live.contains(&ROOT_INPUT_NODE),
         }
     }
 }
@@ -189,16 +299,41 @@ pub fn read_request(mut r: impl Read) -> io::Result<Option<Request>> {
     match &magic {
         b"WYC1"=>spatial_ui::read_command(io::Cursor::new(magic).chain(r)).map(|v|v.map(Request::Activation)),
         b"WYP1"=>read_body(r).map(|v|Some(Request::Pointer(v))),
+        b"WYE1"=>read_root_body(r).map(|v|Some(Request::Input(v))),
         _=>Err(invalid()),
     }
 }
 pub fn write_request(w: impl Write, request: Request) -> io::Result<()> {
-    match request { Request::Activation(c)=>spatial_ui::write_command(w,c), Request::Pointer(p)=>write_pointer(w,p) }
+    match request { Request::Activation(c)=>spatial_ui::write_command(w,c), Request::Pointer(p)=>write_pointer(w,p), Request::Input(i)=>write_root_input(w,i) }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn root_input_roundtrip_and_validation() {
+        for event in [RootInput::Wheel {region: ScrollRegion::Tree, mode: DeltaMode::Pixel,
+            delta: [0., 12.5], client: [20., 30.], modifiers: 1},
+            RootInput::Key {key: NavigationKey::ArrowDown, down: true, repeat: true, modifiers: 0}] {
+            let request = Request::Input(InputFrame { revision: 9, event });
+            let mut bytes = Vec::new();
+            write_request(&mut bytes, request).unwrap();
+            assert_eq!(bytes.len(), 32);
+            assert_eq!(read_request(bytes.as_slice()).unwrap(), Some(request));
+            for n in 1..bytes.len() { assert!(read_request(&bytes[..n]).is_err()); }
+            assert!(request.admitted(9, &[4, ROOT_INPUT_NODE]));
+            assert!(!request.admitted(9, &[4]));
+            assert!(!request.admitted(8, &[ROOT_INPUT_NODE]));
+            assert!(!Request::Activation(Command {revision: 9, node: ROOT_INPUT_NODE}).admitted(9, &[ROOT_INPUT_NODE]));
+            bytes[15] = 128;
+            assert!(read_request(bytes.as_slice()).is_err());
+        }
+        let invalid = InputFrame { revision: 1, event: RootInput::Key {
+            key: NavigationKey::Space, down: false, repeat: true, modifiers: 0 } };
+        assert!(write_root_input(Vec::new(), invalid).is_err());
+        assert_eq!(NavigationKey::Space.key(), " ");
+        assert_eq!(NavigationKey::Space.code(), "Space");
+    }
     fn frame() -> PointerFrame { PointerFrame { revision: 2, geometry:Some(HitGeometry {offset:[-12.,150.],position:[1.,2.,3.],normal:[0.,0.,1.]}), event:Event {kind:Kind::Move,target:Target(4),related_target:None,sample:Sample {
         pointer_id:1,pointer_type:PointerType::Mouse,is_primary:true,client:[100.,200.],canvas:[10.,20.],button:-1,buttons:1,
         pressure:0.5,width:1.,height:1.,tilt_x:0,tilt_y:0,twist:0,modifiers:3,timestamp_ms:45.,
