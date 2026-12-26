@@ -46,3 +46,9 @@ Initial source CI passed Linux compilation/tests and Windows compilation. These 
 - [ ] Widen and shorten windows independently, then rotate: chrome corners retain their physical dimensions where the face can fit them, body patterns repeat without distortion, title borders stretch only on their designated axes.
 - [ ] Verify thin sides and narrow title-bar edges fit opposing borders without overlap; focus colour and controls remain correct after resizing and restore.
 - [ ] Record real resized desktop screenshots and driver/backend. See [nine-slice contract](nine-slicing.md). The original app content remains aspect-correct, never nine-sliced.
+
+## M2.3 physical controls and transitions
+
+- [ ] Hold the left button over a title control and watch the cap and glyph depress together. Release outside its bounds and verify the original window mode remains unchanged. Repress and release inside to activate once. Alt-tab while held, then release; the control must not activate.
+- [ ] Minimise/close and restore via dock, maximise and restore. Check eased intermediate geometry, normal pose retention, and no input click-through on moving shells. Verify a keyboard reversal mid-transition and an immediate reset.
+- [ ] Confirm the software-rendered smoke reports real button depression and observed transitions before settled screenshots. Run on real hardware separately. See [M2 motion](m2-motion.md).

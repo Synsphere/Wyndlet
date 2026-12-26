@@ -1,6 +1,7 @@
 //! Opt-in observation of the actual desktop model and projected mesh centres.
 //! The smoke runner drives the normal OS input path, not synthetic model calls.
 //! This mode grants no input privileges and changes no desktop behaviour.
+use super::presentation::{Feedback, Presentation};
 use super::{DesktopCamera, Hit, Interaction, Model, Part};
 use bevy::{prelude::*, window::PrimaryWindow};
 use std::io::{self, Write};
@@ -27,6 +28,8 @@ pub(crate) fn trace_scene(
     mut trace: ResMut<Trace>,
     model: Res<Model>,
     interaction: Res<Interaction>,
+    presentation: Res<Presentation>,
+    feedback: Res<Feedback>,
     windows: Query<&Window, With<PrimaryWindow>>,
     camera: Query<(&Camera, &GlobalTransform), With<DesktopCamera>>,
     hits: Query<(&Hit, &GlobalTransform)>,
@@ -43,9 +46,10 @@ pub(crate) fn trace_scene(
     for id in AppId::ALL {
         let state = model.0.window(id);
         let pose = state.pose;
+        let visual = presentation.window(id);
         states.push(format!(
-            "{{\"id\":{},\"mode\":\"{:?}\",\"presented\":{},\"pose\":[{:.5},{:.5},{:.5},{:.5},{:.5},{:.5}]}}",
-            id.index(), state.mode, model.0.presented(id), pose.x, pose.y, pose.yaw, pose.pitch, pose.width_scale, pose.height_scale,
+            "{{\"id\":{},\"mode\":\"{:?}\",\"presented\":{},\"animating\":{},\"drawn\":{},\"visualScale\":{:.5},\"pose\":[{:.5},{:.5},{:.5},{:.5},{:.5},{:.5}]}}",
+            id.index(), state.mode, model.0.presented(id), visual.animating(), visual.drawn(), visual.current.transform.scale.x, pose.x, pose.y, pose.yaw, pose.pitch, pose.width_scale, pose.height_scale,
         ));
         for part in [
             Part::Title,
@@ -56,7 +60,7 @@ pub(crate) fn trace_scene(
             Part::Resize,
             Part::Dock,
         ] {
-            if part != Part::Dock && !model.0.presented(id) {
+            if part != Part::Dock && !visual.interactive() {
                 continue;
             }
             if let Some((_, global)) = hits
@@ -85,8 +89,23 @@ pub(crate) fn trace_scene(
     }
     let focused = model.0.focused().map_or(-1, |id| id.index() as i32);
     let grabbed = interaction.grab.map_or(-1, |grab| grab.app.index() as i32);
+    let control = |hit: Option<Hit>| {
+        hit.map_or_else(
+            || "null".to_owned(),
+            |h| format!("\"{}:{:?}\"", h.app.index(), h.part),
+        )
+    };
+    let pressed = control(interaction.press.held());
+    let hovered = control(interaction.hovered);
+    let depression = interaction
+        .press
+        .held()
+        .map_or(0.0, |hit| feedback.get(hit).press);
+    let settled = AppId::ALL
+        .into_iter()
+        .all(|id| !presentation.window(id).animating());
     let line = format!(
-        "{{\"focused\":{focused},\"grabbed\":{grabbed},\"windowFocused\":{},\"windows\":[{}],\"points\":{{{}}}}}",
+        "{{\"focused\":{focused},\"grabbed\":{grabbed},\"pressed\":{pressed},\"hovered\":{hovered},\"depression\":{depression:.5},\"settled\":{settled},\"windowFocused\":{},\"windows\":[{}],\"points\":{{{}}}}}",
         window.focused,
         states.join(","),
         points.join(","),

@@ -63,6 +63,7 @@ class DesktopSmoke:
         self.last = None
         self.offset = 0
         self.results = []
+        self.motion_seen = set()
 
     def close(self):
         if self.proc.poll() is None:
@@ -85,6 +86,9 @@ class DesktopSmoke:
                 self.offset = stream.tell()
                 if line.startswith(PREFIX.encode()):
                     self.last = json.loads(line[len(PREFIX):])
+                    for state in self.last.get('windows', []):
+                        if state.get('animating'):
+                            self.motion_seen.add((state['id'], state['mode']))
         return self.last
 
     def wait(self, label, predicate, timeout=45):
@@ -114,6 +118,7 @@ class DesktopSmoke:
         raise RuntimeError('No unique Wyndlet X11 window appeared')
 
     def position(self, app, part):
+        self.wait('settled presentation', lambda t: t['settled'])
         trace = self.wait(f'{app}:{part} projection', lambda t: f'{app}:{part}' in t['points'])
         return trace['points'][f'{app}:{part}']
 
@@ -124,8 +129,34 @@ class DesktopSmoke:
     def click(self, app, part):
         self.move(self.position(app, part))
         self.command('mousedown', '1')
-        time.sleep(.2)
-        self.command('mouseup', '1')
+        try:
+            self.wait('button depression', lambda t: t['pressed'] == f'{app}:{part}'
+                      and t['depression'] >= .8)
+        finally:
+            self.command('mouseup', '1')
+        self.wait('button released', lambda t: t['pressed'] is None)
+
+    def cancel_close(self):
+        self.move(self.position(0, 'Close'))
+        self.command('mousedown', '1')
+        try:
+            trace = self.wait('close depressed but not activated',
+                              lambda t: t['pressed'] == '0:Close' and t['depression'] >= .8)
+            if state_of(trace, 0)['mode'] != 'Normal':
+                raise RuntimeError('Close fired on press rather than release')
+            self.move((5, 5))
+            self.wait('pointer left close control', lambda t: t['hovered'] != '0:Close')
+        finally:
+            self.command('mouseup', '1')
+        trace = self.wait('cancelled close released', lambda t: t['pressed'] is None)
+        if state_of(trace, 0)['mode'] != 'Normal':
+            raise RuntimeError('Release outside close control unexpectedly closed window')
+
+    def assert_motion(self, app, mode):
+        self.wait('settled after transition', lambda t: t['settled'])
+        if (app, mode) not in self.motion_seen:
+            raise RuntimeError(f'No animation observed for {app}:{mode}')
+        self.motion_seen.discard((app, mode))
 
     def key(self, key):
         self.command('keydown', key)
@@ -146,6 +177,7 @@ class DesktopSmoke:
         return trace
 
     def screenshot(self, name, previous=None, *, regions=(), compare_region=None, min_change=.005):
+        self.wait('settled before screenshot', lambda t: t['settled'])
         output = self.out / f'{name}.png'
         deadline = time.monotonic() + 20
         while time.monotonic() < deadline:
@@ -174,7 +206,7 @@ class DesktopSmoke:
 
     def reset(self):
         self.key('r')
-        return self.wait('reset', lambda t: t['focused'] == 3 and t['grabbed'] == -1 and
+        return self.wait('reset', lambda t: t['settled'] and t['focused'] == 3 and t['grabbed'] == -1 and
                          all(w['mode'] == 'Normal' and w['presented'] for w in t['windows']))
 
     def run(self):
@@ -185,6 +217,7 @@ class DesktopSmoke:
                                 ('Title', 'Surface', 'Minimise', 'Maximise', 'Close', 'Resize', 'Dock')))
         regions = [content_region(initial, i) for i in range(4)]
         initial_screen = self.screenshot('01-initial', regions=regions)
+        self.cancel_close()
         pose = state_of(initial, 0)['pose']
         moved = self.drag(0, 'Title', 1, 48, -22,
                           lambda t: abs(state_of(t, 0)['pose'][0] - pose[0]) > .1)
@@ -223,19 +256,25 @@ class DesktopSmoke:
         pose = state_of(base, 0)['pose']
         self.click(0, 'Minimise')
         self.wait('minimise', lambda t: state_of(t, 0)['mode'] == 'Minimised' and not state_of(t, 0)['presented'])
+        self.assert_motion(0, 'Minimised')
         self.screenshot('05-minimised', initial_screen, compare_region=regions[0], min_change=.12)
         self.click(0, 'Dock')
         self.wait('restore', lambda t: state_of(t, 0)['mode'] == 'Normal' and state_of(t, 0)['pose'] == pose)
+        self.assert_motion(0, 'Normal')
         self.click(0, 'Maximise')
         self.wait('maximise', lambda t: state_of(t, 0)['mode'] == 'Maximised' and
                   all(not state_of(t, i)['presented'] for i in (1, 2, 3)))
+        self.assert_motion(0, 'Maximised')
         self.screenshot('06-maximised', initial_screen)
         self.click(0, 'Maximise')
         self.wait('restore normal pose', lambda t: state_of(t, 0)['mode'] == 'Normal' and state_of(t, 0)['pose'] == pose)
+        self.assert_motion(0, 'Normal')
         self.click(0, 'Close')
         self.wait('close', lambda t: state_of(t, 0)['mode'] == 'Closed' and not state_of(t, 0)['presented'])
+        self.assert_motion(0, 'Closed')
         self.click(0, 'Dock')
         self.wait('reopen', lambda t: state_of(t, 0)['mode'] == 'Normal' and state_of(t, 0)['pose'] == pose)
+        self.assert_motion(0, 'Normal')
         for i in range(4):
             self.key(str(i + 1))
             self.wait(f'focus {i}', lambda t: t['focused'] == i)
@@ -267,7 +306,7 @@ def main():
     finally:
         run.close()
         (args.out / 'result.json').write_text(json.dumps({
-            'profile': 'wyndlet.x11-software-smoke/1', 'passed': passed,
+            'profile': 'wyndlet.x11-software-smoke/2', 'passed': passed,
             'captures': run.results, 'physicalGpuQualified': False, 'xpraQualified': False,
         }, indent=2) + '\n', encoding='utf-8')
     print('Software-rendered graphical/input smoke passed; physical GPU acceptance is separate.')

@@ -1,5 +1,6 @@
 //! Pure desktop policy and hit-testing. No renderer or platform dependencies.
 
+pub mod motion;
 pub mod nine_slice;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -154,8 +155,16 @@ impl WindowLayout {
         Self {
             width,
             height,
-            center_x: if centred { 0.0 } else { (width - WINDOW_WIDTH) / 2.0 },
-            center_y: if centred { 0.0 } else { (WINDOW_HEIGHT - height) / 2.0 },
+            center_x: if centred {
+                0.0
+            } else {
+                (width - WINDOW_WIDTH) / 2.0
+            },
+            center_y: if centred {
+                0.0
+            } else {
+                (WINDOW_HEIGHT - height) / 2.0
+            },
             screen_width,
             screen_height,
             content_width,
@@ -544,7 +553,9 @@ mod tests {
             assert!(layout.content_width <= layout.screen_width + 1e-6);
             assert!(layout.content_height <= layout.screen_height + 1e-6);
             assert!((layout.content_width / layout.content_height - SURFACE_ASPECT).abs() < 1e-6);
-            assert!(layout.screen_y() + layout.screen_height / 2.0 <= layout.title_y() - 0.18 + 1e-6);
+            assert!(
+                layout.screen_y() + layout.screen_height / 2.0 <= layout.title_y() - 0.18 + 1e-6
+            );
             desktop.dispatch(id, Action::ToggleMaximise);
             let maximised = desktop.layout(id);
             assert_eq!((maximised.center_x, maximised.center_y), (0.0, 0.0));

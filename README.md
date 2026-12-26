@@ -10,12 +10,13 @@ The long-term goal is an extensible spatial desktop for local and remote Potbot 
 
 > **Status:** milestone 1 source candidate, not a production release. The initial commit compiled on Linux and Windows in provisional CI. The reviewed CI-generated Cargo.lock is retained; exact-head locked builds, software-rendered smoke, physical-GPU graphical acceptance and performance measurements remain separate qualification gates. No Potbot, Xpra or Syn service is needed to run the static prototype. Building requires a Rust toolchain and dependencies.
 
-## Features in the initial source
+## Features in the current source
 
 - Solid 3D window bodies with real depth, separate ECS mesh children and PBR chrome.
 - Extruded title lettering and button symbols, independently pickable close, minimise, maximise and resize controls.
 - Focus, movement, rotation, independent width/height resizing, minimise, maximise, close and restore.
 - Physical 3D dock, perspective camera, orbit and zoom controls.
+- Sliced/tiled nine-slice chrome, physical hover/press feedback and eased minimise/close/maximise/restore transitions.
 - Unlit application textures, separate from material lighting.
 - A GPU-independent Rust core for state, transforms and hit-testing.
 
@@ -113,7 +114,7 @@ Use the wgpu backend selection (e.g. `WGPU_BACKEND=vulkan` or `WGPU_BACKEND=dx12
 | Scroll or +/- | Zoom |
 | R | Reset camera and windows |
 
-Maximising temporarily hides other windows; selecting another restores the maximised one. The dock remains usable when all demo windows are closed.
+Maximising temporarily hides other windows; selecting another restores the maximised one. Title-bar and dock buttons depress and activate on release over the same control; release elsewhere cancels. The dock remains usable when all demo windows are closed. See [M2 motion](docs/m2-motion.md) for the presentation/input contract.
 
 ## Repository layout
 

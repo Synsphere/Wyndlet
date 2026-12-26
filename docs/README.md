@@ -8,6 +8,8 @@ Start with the active development plan. Design documents are not evidence of imp
 | [Architecture](architecture.md) | Initial source structure and future interface boundaries |
 | [M1 qualification record](m1-qualification.md) | Lockfile provenance, automated smoke and current evidence |
 | [M2.1 sizing](m2-sizing.md) | Independent physical resizing and qualification gates |
+| [Nine-slicing](nine-slicing.md) | M2.2 sliced/tiled physical chrome |
+| [M2.3 motion](m2-motion.md) | Physical control feedback and animated presentation |
 | [Milestone 1 acceptance](acceptance.md) | Source and real-device tests, evidence requirements |
 | [Repository practices](repository-practices.md) | Potbot-derived portable engineering fixes |
 | [v1 — native compositor](plans/01-native-compositor.md) | Superseded original research and roadmap |

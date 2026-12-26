@@ -2,6 +2,7 @@
 //! synthetic assets. There are no external processes, sockets or Potbot calls.
 mod acceptance;
 mod geometry;
+mod presentation;
 
 use bevy::{
     asset::RenderAssetUsages,
@@ -10,6 +11,8 @@ use bevy::{
     prelude::*,
     window::{PrimaryWindow, WindowResolution},
 };
+use presentation::{Feedback, Presentation};
+use wyndlet_core::motion::ClickCapture;
 use wyndlet_core::nine_slice::{Borders, NineSlice, SliceMode};
 use wyndlet_core::{Action, AppId, Desktop, Mode, Pose, WindowLayout, ray_box};
 
@@ -55,9 +58,10 @@ const TITLE_SLICE: NineSlice = NineSlice {
 #[derive(Component)]
 struct DesktopCamera;
 #[derive(Component)]
-struct TitleBar(AppId);
-#[derive(Component)]
-struct DockButton(AppId);
+struct DockPiece {
+    app: AppId,
+    rest: Transform,
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Part {
     Body,
@@ -69,14 +73,39 @@ enum Part {
     Resize,
     Dock,
 }
-#[derive(Component, Clone, Copy)]
+impl Part {
+    fn control_slot(self) -> Option<usize> {
+        match self {
+            Self::Minimise => Some(0),
+            Self::Maximise => Some(1),
+            Self::Close => Some(2),
+            Self::Resize => Some(3),
+            Self::Dock => Some(4),
+            _ => None,
+        }
+    }
+
+    fn click_action(self) -> Option<Action> {
+        match self {
+            Self::Minimise => Some(Action::Minimise),
+            Self::Maximise => Some(Action::ToggleMaximise),
+            Self::Close => Some(Action::Close),
+            Self::Dock => Some(Action::Restore),
+            _ => None,
+        }
+    }
+}
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
 struct Hit {
     app: AppId,
     part: Part,
 }
 #[derive(Clone, Copy)]
 enum GrabKind {
-    Move { anchor: Vec3, plane_z: f32 },
+    Move {
+        anchor: Vec3,
+        plane_z: f32,
+    },
     Rotate,
     Resize {
         anchor: Vec3,
@@ -97,6 +126,14 @@ struct Grab {
 struct Interaction {
     grab: Option<Grab>,
     hovered: Option<Hit>,
+    press: ClickCapture<Hit>,
+}
+impl Interaction {
+    fn cancel(&mut self) {
+        self.grab = None;
+        self.hovered = None;
+        self.press.cancel();
+    }
 }
 #[derive(Resource)]
 struct View {
@@ -121,6 +158,12 @@ struct Theme {
     dock_idle: Handle<StandardMaterial>,
     dock_hidden: Handle<StandardMaterial>,
     dock_closed: Handle<StandardMaterial>,
+    button: Handle<StandardMaterial>,
+    close: Handle<StandardMaterial>,
+    button_hover: Handle<StandardMaterial>,
+    button_pressed: Handle<StandardMaterial>,
+    close_hover: Handle<StandardMaterial>,
+    close_pressed: Handle<StandardMaterial>,
 }
 
 fn main() {
@@ -141,6 +184,8 @@ fn main() {
         .init_resource::<Model>()
         .init_resource::<Interaction>()
         .init_resource::<View>()
+        .init_resource::<Presentation>()
+        .init_resource::<Feedback>()
         .insert_resource(acceptance::Trace::from_args())
         .add_systems(Startup, setup)
         .add_systems(
@@ -148,8 +193,11 @@ fn main() {
             (
                 interact,
                 camera_controls,
+                presentation::animate_windows,
+                presentation::animate_controls,
                 sync_scene,
                 sync_pieces,
+                sync_dock,
                 sync_chrome,
                 style_scene,
             )
@@ -227,13 +275,15 @@ fn label(
     pos: Vec3,
     pixel: f32,
 ) -> Entity {
-    commands.spawn((
-        Name::new(name),
-        Mesh3d(meshes.add(geometry::lettering(text, pixel, 0.028))),
-        MeshMaterial3d(material.clone()),
-        Transform::from_translation(pos),
-        ChildOf(parent),
-    )).id()
+    commands
+        .spawn((
+            Name::new(name),
+            Mesh3d(meshes.add(geometry::lettering(text, pixel, 0.028))),
+            MeshMaterial3d(material.clone()),
+            Transform::from_translation(pos),
+            ChildOf(parent),
+        ))
+        .id()
 }
 
 fn setup(
@@ -395,7 +445,6 @@ fn setup(
             Vec3::ONE,
             hit(Part::Title),
         );
-        commands.entity(title).insert(TitleBar(id));
         register_piece(&mut commands, title, id, layout, PieceKind::Title);
         register_chrome(
             &mut commands,
@@ -442,13 +491,7 @@ fn setup(
                 Vec3::ZERO,
                 0.025,
             );
-            register_piece(
-                &mut commands,
-                symbol,
-                id,
-                layout,
-                PieceKind::ButtonText(i),
-            );
+            register_piece(&mut commands, symbol, id, layout, PieceKind::ButtonText(i));
         }
         let resize = box_part(
             &mut commands,
@@ -506,8 +549,11 @@ fn setup(
                 part: Part::Dock,
             }),
         );
-        commands.entity(entity).insert(DockButton(id));
-        label(
+        commands.entity(entity).insert(DockPiece {
+            app: id,
+            rest: Transform::from_xyz(x, 0., 0.18).with_scale(Vec3::new(1.61, 0.46, 0.16)),
+        });
+        let text = label(
             &mut commands,
             &mut meshes,
             dock,
@@ -517,6 +563,10 @@ fn setup(
             Vec3::new(x, 0., 0.28),
             0.023,
         );
+        commands.entity(text).insert(DockPiece {
+            app: id,
+            rest: Transform::from_xyz(x, 0., 0.28),
+        });
     }
     commands.insert_resource(Theme {
         title_active,
@@ -525,26 +575,42 @@ fn setup(
         dock_idle,
         dock_hidden,
         dock_closed,
+        button,
+        close,
+        button_hover: colour(&mut materials, [0.40, 0.57, 0.72], false),
+        button_pressed: colour(&mut materials, [0.12, 0.22, 0.30], false),
+        close_hover: colour(&mut materials, [0.91, 0.32, 0.38], false),
+        close_pressed: colour(&mut materials, [0.48, 0.10, 0.15], false),
     });
 }
 
 fn pose_transform(model: &Desktop, id: AppId) -> Transform {
     let pose = model.displayed_pose(id);
-    Transform::from_xyz(pose.x, pose.y, model.displayed_depth(id))
-        .with_rotation(Quat::from_euler(EulerRot::YXZ, pose.yaw, pose.pitch, 0.))
+    Transform::from_xyz(pose.x, pose.y, model.displayed_depth(id)).with_rotation(Quat::from_euler(
+        EulerRot::YXZ,
+        pose.yaw,
+        pose.pitch,
+        0.,
+    ))
 }
 
-fn sync_scene(model: Res<Model>, mut roots: Query<(&WindowRoot, &mut Transform, &mut Visibility)>) {
-    if !model.is_changed() {
-        return;
-    }
+fn sync_scene(
+    presentation: Res<Presentation>,
+    mut roots: Query<(&WindowRoot, &mut Transform, &mut Visibility)>,
+) {
     for (root, mut transform, mut visibility) in &mut roots {
-        *transform = pose_transform(&model.0, root.0);
-        *visibility = if model.0.presented(root.0) {
+        let visual = presentation.window(root.0);
+        if *transform != visual.current.transform {
+            *transform = visual.current.transform;
+        }
+        let target = if visual.drawn() {
             Visibility::Visible
         } else {
             Visibility::Hidden
         };
+        if *visibility != target {
+            *visibility = target;
+        }
     }
 }
 
@@ -555,10 +621,9 @@ fn register_piece(
     layout: WindowLayout,
     kind: PieceKind,
 ) {
-    commands.entity(entity).insert((
-        WindowPiece { app, kind },
-        piece_transform(layout, kind),
-    ));
+    commands
+        .entity(entity)
+        .insert((WindowPiece { app, kind }, piece_transform(layout, kind)));
 }
 
 fn piece_transform(layout: WindowLayout, kind: PieceKind) -> Transform {
@@ -570,7 +635,11 @@ fn piece_transform(layout: WindowLayout, kind: PieceKind) -> Transform {
         ),
         PieceKind::Bezel => (
             Vec3::new(layout.center_x, layout.screen_y(), 0.137),
-            Vec3::new(layout.screen_width + 0.08, layout.screen_height + 0.08, 0.048),
+            Vec3::new(
+                layout.screen_width + 0.08,
+                layout.screen_height + 0.08,
+                0.048,
+            ),
         ),
         PieceKind::Content => (
             Vec3::new(layout.center_x, layout.screen_y(), 0.164),
@@ -588,10 +657,7 @@ fn piece_transform(layout: WindowLayout, kind: PieceKind) -> Transform {
             Vec3::new(button_x(i), layout.title_y(), 0.222),
             Vec3::new(0.30, 0.28, 0.10),
         ),
-        PieceKind::ButtonText(i) => (
-            Vec3::new(button_x(i), layout.title_y(), 0.29),
-            Vec3::ONE,
-        ),
+        PieceKind::ButtonText(i) => (Vec3::new(button_x(i), layout.title_y(), 0.29), Vec3::ONE),
         PieceKind::Resize => (
             Vec3::new(layout.right() - 0.13, layout.bottom() + 0.13, 0.19),
             Vec3::new(0.24, 0.24, 0.10),
@@ -604,12 +670,43 @@ fn piece_transform(layout: WindowLayout, kind: PieceKind) -> Transform {
     Transform::from_translation(position).with_scale(size)
 }
 
-fn sync_pieces(model: Res<Model>, mut pieces: Query<(&WindowPiece, &mut Transform)>) {
-    if !model.is_changed() {
-        return;
-    }
+fn sync_pieces(
+    presentation: Res<Presentation>,
+    feedback: Res<Feedback>,
+    mut pieces: Query<(&WindowPiece, &mut Transform)>,
+) {
     for (piece, mut transform) in &mut pieces {
-        let target = piece_transform(model.0.layout(piece.app), piece.kind);
+        let mut target = piece_transform(presentation.window(piece.app).current.layout, piece.kind);
+        let part = match piece.kind {
+            PieceKind::Button(0) | PieceKind::ButtonText(0) => Some(Part::Minimise),
+            PieceKind::Button(1) | PieceKind::ButtonText(1) => Some(Part::Maximise),
+            PieceKind::Button(2) | PieceKind::ButtonText(2) => Some(Part::Close),
+            PieceKind::Resize | PieceKind::ResizeMark => Some(Part::Resize),
+            _ => None,
+        };
+        if let Some(part) = part {
+            target.translation.z += feedback
+                .get(Hit {
+                    app: piece.app,
+                    part,
+                })
+                .offset();
+        }
+        if *transform != target {
+            *transform = target;
+        }
+    }
+}
+
+fn sync_dock(feedback: Res<Feedback>, mut pieces: Query<(&DockPiece, &mut Transform)>) {
+    for (piece, mut transform) in &mut pieces {
+        let mut target = piece.rest;
+        target.translation.z += feedback
+            .get(Hit {
+                app: piece.app,
+                part: Part::Dock,
+            })
+            .offset();
         if *transform != target {
             *transform = target;
         }
@@ -626,10 +723,9 @@ fn register_chrome(
 ) {
     let size = piece_transform(layout, kind).scale;
     let mesh = geometry::sliced_cuboid(size, spec).expect("valid built-in chrome slice layout");
-    commands.entity(entity).insert((
-        Mesh3d(meshes.add(mesh)),
-        SlicedChrome { spec, size },
-    ));
+    commands
+        .entity(entity)
+        .insert((Mesh3d(meshes.add(mesh)), SlicedChrome { spec, size }));
 }
 
 fn sync_chrome(
@@ -645,7 +741,7 @@ fn sync_chrome(
         // The unit cuboid bounds and collider are unchanged.
         match geometry::sliced_cuboid(size, slice.spec) {
             Ok(updated) => {
-                if let Some(mesh) = meshes.get_mut(&handle.0) {
+                if let Some(mut mesh) = meshes.get_mut(&handle.0) {
                     *mesh = updated;
                     slice.size = size;
                 }
@@ -658,26 +754,49 @@ fn sync_chrome(
 fn style_scene(
     model: Res<Model>,
     theme: Res<Theme>,
-    mut titles: Query<(&TitleBar, &mut MeshMaterial3d<StandardMaterial>), Without<DockButton>>,
-    mut docks: Query<(&DockButton, &mut MeshMaterial3d<StandardMaterial>), Without<TitleBar>>,
+    feedback: Res<Feedback>,
+    mut caps: Query<(&Hit, &mut MeshMaterial3d<StandardMaterial>)>,
 ) {
-    if !model.is_changed() {
-        return;
-    }
-    for (bar, mut material) in &mut titles {
-        material.0 = if model.0.focused() == Some(bar.0) {
-            theme.title_active[bar.0.index()].clone()
-        } else {
-            theme.title_idle[bar.0.index()].clone()
+    for (hit, mut material) in &mut caps {
+        let state = feedback.get(*hit);
+        let normal = match hit.part {
+            Part::Title if model.0.focused() == Some(hit.app) => {
+                &theme.title_active[hit.app.index()]
+            }
+            Part::Title => &theme.title_idle[hit.app.index()],
+            Part::Dock => match model.0.window(hit.app).mode {
+                Mode::Closed => &theme.dock_closed,
+                Mode::Minimised => &theme.dock_hidden,
+                _ if model.0.focused() == Some(hit.app) => &theme.dock_active,
+                _ => &theme.dock_idle,
+            },
+            Part::Close => &theme.close,
+            Part::Minimise | Part::Maximise | Part::Resize => &theme.button,
+            _ => continue,
         };
-    }
-    for (dock, mut material) in &mut docks {
-        material.0 = match model.0.window(dock.0).mode {
-            Mode::Closed => theme.dock_closed.clone(),
-            Mode::Minimised => theme.dock_hidden.clone(),
-            _ if model.0.focused() == Some(dock.0) => theme.dock_active.clone(),
-            _ => theme.dock_idle.clone(),
+        let target = match hit.part {
+            Part::Close if state.press > 0.25 => &theme.close_pressed,
+            Part::Close if state.hover > 0.25 => &theme.close_hover,
+            Part::Minimise | Part::Maximise | Part::Resize | Part::Dock if state.press > 0.25 => {
+                &theme.button_pressed
+            }
+            Part::Minimise | Part::Maximise | Part::Resize | Part::Dock if state.hover > 0.25 => {
+                &theme.button_hover
+            }
+            _ => normal,
         };
+        if material.0 != *target {
+            material.0 = target.clone();
+        }
+    }
+}
+
+fn activate_control(model: &mut Desktop, hit: Hit) {
+    if let Some(action) = hit.part.click_action() {
+        if hit.part != Part::Dock {
+            model.dispatch(hit.app, Action::Focus);
+        }
+        model.dispatch(hit.app, action);
     }
 }
 
@@ -703,6 +822,7 @@ fn resize_plane_point(origin: Vec3, dir: Vec3, plane: Vec3, normal: Vec3) -> Opt
 fn interact(
     mut model: ResMut<Model>,
     mut interaction: ResMut<Interaction>,
+    mut presentation: ResMut<Presentation>,
     buttons: Res<ButtonInput<MouseButton>>,
     keys: Res<ButtonInput<KeyCode>>,
     windows: Query<&Window, With<PrimaryWindow>>,
@@ -713,18 +833,18 @@ fn interact(
         return;
     };
     if !window.focused {
-        interaction.grab = None;
-        interaction.hovered = None;
+        interaction.cancel();
         return;
     }
     if keys.just_pressed(KeyCode::KeyR) {
         model.0 = Desktop::default();
-        interaction.grab = None;
+        *presentation = Presentation::new(&model.0);
+        interaction.cancel();
         return;
     }
     if keys.just_pressed(KeyCode::Tab) {
         model.0.cycle_focus();
-        interaction.grab = None;
+        interaction.cancel();
         return;
     }
     for (id, key) in AppId::ALL.into_iter().zip([
@@ -735,7 +855,7 @@ fn interact(
     ]) {
         if keys.just_pressed(key) {
             model.0.dispatch(id, Action::Restore);
-            interaction.grab = None;
+            interaction.cancel();
             return;
         }
     }
@@ -747,7 +867,7 @@ fn interact(
         ] {
             if keys.just_pressed(key) {
                 model.0.dispatch(id, action);
-                interaction.grab = None;
+                interaction.cancel();
                 return;
             }
         }
@@ -762,12 +882,17 @@ fn interact(
     }
     let Some(cursor) = window.cursor_position() else {
         interaction.hovered = None;
+        if !buttons.pressed(MouseButton::Left) {
+            interaction.press.cancel();
+        }
         return;
     };
     let Ok((cam, cam_transform)) = camera.single() else {
+        interaction.cancel();
         return;
     };
     let Ok(ray) = cam.viewport_to_world(cam_transform, cursor) else {
+        interaction.cancel();
         return;
     };
     let origin = ray.origin;
@@ -792,7 +917,8 @@ fn interact(
                 rotation,
                 lock_aspect,
             } => {
-                if let Some(point) = resize_plane_point(origin, dir, plane_origin, rotation * Vec3::Z)
+                if let Some(point) =
+                    resize_plane_point(origin, dir, plane_origin, rotation * Vec3::Z)
                 {
                     let local_delta = rotation.inverse() * (point - anchor);
                     pose = pose.resized(local_delta.x, -local_delta.y, lock_aspect);
@@ -800,13 +926,14 @@ fn interact(
             }
         }
         model.0.set_pose(grab.app, pose);
+        interaction.hovered = None;
         return;
     }
     // Hit in each solid mesh's own coordinates; compare the unchanged ray
     // parameter so overlapping or rotated windows select the nearest object.
     let mut nearest: Option<(f32, Hit)> = None;
     for (hit, global) in &hits {
-        if hit.part != Part::Dock && !model.0.presented(hit.app) {
+        if hit.part != Part::Dock && !presentation.window(hit.app).drawn() {
             continue;
         }
         let inverse = global.affine().inverse();
@@ -818,34 +945,43 @@ fn interact(
             }
         }
     }
-    interaction.hovered = nearest.map(|(_, h)| h);
-    let Some((_, hit)) = nearest else {
-        return;
-    };
+    // A moving shell still occludes windows behind it, but its controls
+    // cannot be activated until the visual and logical states agree.
+    let over = nearest
+        .map(|(_, hit)| hit)
+        .filter(|hit| hit.part == Part::Dock || presentation.window(hit.app).interactive());
+    interaction.hovered = over;
     let left = buttons.just_pressed(MouseButton::Left);
+    let released = buttons.just_released(MouseButton::Left);
     let right = buttons.just_pressed(MouseButton::Right);
+    if interaction.press.held().is_some() {
+        if released {
+            if let Some(hit) = interaction.press.release(over) {
+                activate_control(&mut model.0, hit);
+            }
+        } else if !buttons.pressed(MouseButton::Left) {
+            interaction.press.cancel();
+        }
+        return;
+    }
+    let Some(hit) = over else { return };
     if !left && !right {
         return;
     }
-    if hit.part == Part::Dock {
-        if left {
-            model.0.dispatch(hit.app, Action::Restore);
+    if left && hit.part.click_action().is_some() {
+        interaction.press.arm(hit);
+        // A fast click can deliver press and release in the same frame.
+        if released {
+            if let Some(hit) = interaction.press.release(over) {
+                activate_control(&mut model.0, hit);
+            }
         }
         return;
     }
-    model.0.dispatch(hit.app, Action::Focus);
-    if left {
-        let action = match hit.part {
-            Part::Minimise => Some(Action::Minimise),
-            Part::Maximise => Some(Action::ToggleMaximise),
-            Part::Close => Some(Action::Close),
-            _ => None,
-        };
-        if let Some(action) = action {
-            model.0.dispatch(hit.app, action);
-            return;
-        }
+    if hit.part == Part::Dock {
+        return;
     }
+    model.0.dispatch(hit.app, Action::Focus);
     if model.0.window(hit.app).mode != Mode::Normal {
         return;
     }
@@ -901,7 +1037,7 @@ fn camera_controls(
     if keys.just_pressed(KeyCode::KeyR) {
         *view = View::default();
     }
-    if interaction.grab.is_some() {
+    if interaction.grab.is_some() || interaction.press.held().is_some() {
         return;
     }
     let dt = time.delta_secs().min(0.05);

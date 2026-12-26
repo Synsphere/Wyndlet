@@ -39,6 +39,7 @@ class SmokeEvidenceTests(unittest.TestCase):
             run.proc = SimpleNamespace(poll=lambda: None)
             run.offset = 0
             run.last = None
+            run.motion_seen = set()
             self.assertIsNone(run.state())
             with run.log.open('ab') as stream:
                 stream.write(b'3}\n')
@@ -46,6 +47,13 @@ class SmokeEvidenceTests(unittest.TestCase):
             with run.log.open('ab') as stream:
                 stream.write(b'WYNDLET_TRACE ' + json.dumps({'focused': 1}).encode() + b'\n')
             self.assertEqual(run.state(), {'focused': 1})
+            with run.log.open('ab') as stream:
+                stream.write(b'WYNDLET_TRACE ' + json.dumps({'windows': [
+                    {'id': 0, 'mode': 'Minimised', 'animating': True},
+                    {'id': 1, 'mode': 'Normal', 'animating': False},
+                ]}).encode() + b'\n')
+            run.state()
+            self.assertEqual(run.motion_seen, {(0, 'Minimised')})
             run.proc = SimpleNamespace(poll=lambda: 2, returncode=2)
             with self.assertRaisesRegex(RuntimeError, 'exited early'):
                 run.state()
