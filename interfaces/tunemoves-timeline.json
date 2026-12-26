@@ -1,0 +1,38 @@
+{
+  "profile": "syn.ui-interface-cog/1",
+  "status": "local-source-candidate",
+  "cogRef": "syn://cog/tunemoves-timeline",
+  "cogTypeRef": "syn://type/ui-interface",
+  "typeAssociations": [
+    {
+      "sourceRef": "syn://type/tunemoves-timeline",
+      "targetRef": "syn://cog/tunemoves-timeline",
+      "relationshipType": "has-ui-interface"
+    }
+  ],
+  "name": "TuneMoves Timeline",
+  "presentationModes": [
+    "timeline",
+    "inspection"
+  ],
+  "implementation": {
+    "runtime": "wyndlet-spatial/2",
+    "builtinExecutable": "wyndlet-timeline",
+    "adapter": "tunemoves",
+    "processModel": "independent-local-process"
+  },
+  "invocation": {
+    "intendedInput": "Syn tunemoves-timeline object reference",
+    "localPrototypeInput": "TuneMoves timeline snapshot v1",
+    "capabilities": [
+      "timeline.read",
+      "timeline.zoom",
+      "timeline.pan",
+      "timeline.seek",
+      "timeline.inspect"
+    ],
+    "writes": false,
+    "network": false,
+    "mediaPlayback": false
+  }
+}

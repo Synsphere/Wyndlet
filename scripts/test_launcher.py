@@ -7,7 +7,7 @@ import tempfile
 import unittest
 
 SCRIPTS = Path(__file__).resolve().parent
-NAMES = ('wyndlet', 'wyndlet-xeyes', 'wyndlet-minesweeper', 'wyndlet-mediaslide')
+NAMES = ('wyndlet', 'wyndlet-xeyes', 'wyndlet-minesweeper', 'wyndlet-mediaslide', 'wyndlet-timeline')
 
 
 class LaunchGenerations(unittest.TestCase):
@@ -43,7 +43,7 @@ set -euo pipefail
 [[ "$*" == *'cargo build --workspace --release --locked --target-dir'* ]]
 release="${!#}/release"
 mkdir -p "$release"
-for name in wyndlet wyndlet-xeyes wyndlet-minesweeper wyndlet-mediaslide; do
+for name in wyndlet wyndlet-xeyes wyndlet-minesweeper wyndlet-mediaslide wyndlet-timeline; do
     printf '%s\\n' '#!/usr/bin/env bash' 'printf "ARG=%s\\n" "$@"' > "$release/$name"
     chmod +x "$release/$name"
 done
@@ -68,7 +68,7 @@ done
 if (($args -join ' ') -notmatch 'cargo build --workspace --release --locked --target-dir') { exit 9 }
 $release = Join-Path $args[-1] 'release'
 $null = New-Item -Path $release -ItemType Directory -Force
-foreach ($name in @('wyndlet.exe','wyndlet-xeyes.exe','wyndlet-minesweeper.exe','wyndlet-mediaslide.exe')) {
+foreach ($name in @('wyndlet.exe','wyndlet-xeyes.exe','wyndlet-minesweeper.exe','wyndlet-mediaslide.exe', 'wyndlet-timeline.exe')) {
     Copy-Item -LiteralPath $env:ComSpec -Destination (Join-Path $release $name) -Force
 }
 exit 0

@@ -22,7 +22,7 @@ build_dir="$PWD/target/wyndlet-build"
 "$WYNDLET_RUSTUP" run "$WYNDLET_TOOLCHAIN" cargo build --workspace --release --locked --target-dir "$build_dir"
 mkdir -p "$PWD/target/wyndlet-runs"
 stage=$(mktemp -d "$PWD/target/wyndlet-runs/run.XXXXXXXXXX")
-for name in wyndlet wyndlet-xeyes wyndlet-minesweeper wyndlet-mediaslide; do
+for name in wyndlet wyndlet-xeyes wyndlet-minesweeper wyndlet-mediaslide wyndlet-timeline; do
     cp -- "$build_dir/release/$name" "$stage/$name"
 done
 exec "$stage/wyndlet" "$@"

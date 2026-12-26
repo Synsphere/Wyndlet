@@ -1,0 +1,38 @@
+{
+  "profile": "syn.ui-interface-cog/1",
+  "status": "local-source-candidate",
+  "cogRef": "syn://cog/stemlab-timeline",
+  "cogTypeRef": "syn://type/ui-interface",
+  "typeAssociations": [
+    {
+      "sourceRef": "syn://type/stemlab-analysis",
+      "targetRef": "syn://cog/stemlab-timeline",
+      "relationshipType": "has-ui-interface"
+    }
+  ],
+  "name": "StemLab Timeline",
+  "presentationModes": [
+    "timeline",
+    "inspection"
+  ],
+  "implementation": {
+    "runtime": "wyndlet-spatial/2",
+    "builtinExecutable": "wyndlet-timeline",
+    "adapter": "stemlab",
+    "processModel": "independent-local-process"
+  },
+  "invocation": {
+    "intendedInput": "Syn stemlab-analysis object reference",
+    "localPrototypeInput": "source-bound corrected beat map or StemLab static timeline export directory",
+    "capabilities": [
+      "timeline.read",
+      "timeline.zoom",
+      "timeline.pan",
+      "timeline.seek",
+      "timeline.inspect"
+    ],
+    "writes": false,
+    "network": false,
+    "mediaPlayback": false
+  }
+}

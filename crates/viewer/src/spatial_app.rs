@@ -1,4 +1,4 @@
-//! One admitted local spatial Cog, on the existing Files shell. The reusable
+//! One admitted local spatial Cog invocation, on the existing Files shell. The reusable
 //! scene protocol is not a webview, shader upload or executable plugin API.
 use crate::{Hit, Model, Part, WindowRoot, presentation::Presentation, app_connection::{Link, Profile}};
 use bevy::{asset::RenderAssetUsages, light::{NotShadowCaster, NotShadowReceiver}, prelude::*, render::render_resource::{Extent3d, TextureDimension, TextureFormat}};
@@ -6,7 +6,54 @@ use std::{collections::{BTreeMap, BTreeSet}, path::PathBuf, sync::{Arc, Mutex, a
 use wyndlet_core::{AppId, Mode, WindowLayout, motion::{Progress, smoothstep}};
 use wyndlet_surface::{spatial_graph::Rigid, spatial_motion::{Pose, SceneMotion}, spatial_ui::{self as wire, Command, Node, Preview, Scene}};
 
-pub(crate) const COG_DESCRIPTOR: &str = include_str!("../../../interfaces/mediaslide-directory.json");
+pub(crate) fn descriptors() -> serde_json::Value {
+    serde_json::Value::Array([
+        include_str!("../../../interfaces/mediaslide-directory.json"),
+        include_str!("../../../interfaces/stemlab-timeline.json"),
+        include_str!("../../../interfaces/framerudiments-timeline.json"),
+        include_str!("../../../interfaces/tunemoves-timeline.json"),
+    ].into_iter().map(|s| serde_json::from_str(s).expect("checked Cog descriptor")).collect())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Cog { MediaSlide, StemLab, FrameRudiments, TuneMoves }
+impl Cog {
+    pub(crate) fn from_option(option: &std::ffi::OsStr) -> Option<Self> {
+        match option.to_str()? {
+            "--directory" => Some(Self::MediaSlide),
+            "--stemlab-timeline" => Some(Self::StemLab),
+            "--framerudiments-timeline" => Some(Self::FrameRudiments),
+            "--tunemoves-timeline" => Some(Self::TuneMoves),
+            _ => None,
+        }
+    }
+    pub(crate) fn title(self) -> &'static str { match self {
+        Self::MediaSlide => "MediaSlide", Self::StemLab => "StemLab Timeline",
+        Self::FrameRudiments => "FrameRudiments Timeline", Self::TuneMoves => "TuneMoves Timeline",
+    } }
+    pub(crate) fn endpoint(self) -> &'static str { match self {
+        Self::MediaSlide => "mediaslide", Self::StemLab => "stemlab-timeline",
+        Self::FrameRudiments => "framerudiments-timeline", Self::TuneMoves => "tunemoves-timeline",
+    } }
+    fn executable(self) -> &'static str { if self == Self::MediaSlide { "wyndlet-mediaslide" } else { "wyndlet-timeline" } }
+    fn argument(self) -> &'static str { match self {
+        Self::MediaSlide => "--root", Self::StemLab => "--stemlab-timeline",
+        Self::FrameRudiments => "--framerudiments-timeline", Self::TuneMoves => "--tunemoves-timeline",
+    } }
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Source { pub(crate) cog: Cog, pub(crate) path: PathBuf }
+impl Source {
+    pub(crate) fn canonical(mut self) -> std::io::Result<Self> {
+        let meta = std::fs::symlink_metadata(&self.path)?;
+        let allowed = match self.cog { Cog::MediaSlide => meta.is_dir(), Cog::StemLab => meta.is_dir() || meta.is_file(), _ => meta.is_file() };
+        if !allowed { return Err(std::io::Error::other("Invalid spatial Cog source kind")); }
+        #[cfg(windows)] { use std::os::windows::fs::MetadataExt; if meta.file_attributes() & 0x400 != 0 { return Err(std::io::Error::other("Reparse source refused")); } }
+        self.path = self.path.canonicalize()?;
+        Ok(self)
+    }
+}
+
 
 const TIMEOUT: Duration = Duration::from_secs(15);
 enum Reply { Started(u32), Scene(Scene), Failed }
@@ -18,9 +65,9 @@ struct Worker {
     thread: Option<JoinHandle<()>>,
 }
 impl Worker {
-    fn spawn(root: PathBuf, profile: Option<Arc<Profile>>) -> std::io::Result<Self> {
+    fn spawn(source: Source, profile: Option<Arc<Profile>>) -> std::io::Result<Self> {
         let mut exe = std::env::current_exe()?;
-        exe.set_file_name(format!("wyndlet-mediaslide{}", std::env::consts::EXE_SUFFIX));
+        exe.set_file_name(format!("{}{}", source.cog.executable(), std::env::consts::EXE_SUFFIX));
         let (tx, commands) = mpsc::sync_channel(1);
         let (replies, rx) = mpsc::sync_channel(2);
         let stop = Arc::new(AtomicBool::new(false));
@@ -28,8 +75,8 @@ impl Worker {
         let terminate = Arc::new(AtomicBool::new(false));
         let quit = terminate.clone();
         let thread = thread::Builder::new().name("wyndlet-spatial-cog".into()).spawn(move || {
-            if let Err(error) = run_child(exe, root, &signal, &quit, commands, &replies, profile) {
-                if !signal.load(Ordering::Acquire) { eprintln!("MediaSlide connection: {error}"); let _ = replies.try_send(Reply::Failed); }
+            if let Err(error) = run_child(exe, source, &signal, &quit, commands, &replies, profile) {
+                if !signal.load(Ordering::Acquire) { eprintln!("Spatial Cog connection: {error}"); let _ = replies.try_send(Reply::Failed); }
             }
         })?;
         Ok(Self { tx, rx: Mutex::new(rx), stop, terminate, thread: Some(thread) })
@@ -49,8 +96,8 @@ impl Drop for Worker {
         if let Some(worker) = self.thread.take() { let _ = worker.join(); }
     }
 }
-fn run_child(exe: PathBuf, root: PathBuf, stop: &AtomicBool, terminate: &AtomicBool, commands: Receiver<Command>, replies: &SyncSender<Reply>, profile: Option<Arc<Profile>>) -> Result<(), String> {
-    let (mut link, mut input, mut output) = Link::open(&exe, &["--root".into(), root.into_os_string()], profile, "mediaslide", false)
+fn run_child(exe: PathBuf, source: Source, stop: &AtomicBool, terminate: &AtomicBool, commands: Receiver<Command>, replies: &SyncSender<Reply>, profile: Option<Arc<Profile>>) -> Result<(), String> {
+    let (mut link, mut input, mut output) = Link::open(&exe, &[source.cog.argument().into(), source.path.into_os_string()], profile, source.cog.endpoint(), false)
         .map_err(|e| e.to_string())?;
     replies.try_send(Reply::Started(link.pid)).map_err(|_| "viewer disconnected")?;
     let (send, receive) = mpsc::sync_channel(1);
@@ -98,17 +145,17 @@ fn run_child(exe: PathBuf, root: PathBuf, stop: &AtomicBool, terminate: &AtomicB
     drop(receive);
     let closed = link.close(terminate.load(Ordering::Acquire)).map_err(|e| e.to_string());
     let _ = reader.join();
-    if let Err(error) = &closed { eprintln!("MediaSlide detach/close: {error}"); }
+    if let Err(error) = &closed { eprintln!("Spatial Cog detach/close: {error}"); }
     result.and(closed)
 }
 
 #[derive(Resource)]
 pub(crate) struct SpatialApp {
-    root: Option<PathBuf>, profile: Option<Arc<Profile>>, worker: Option<Worker>, scene: Option<Arc<Scene>>, epoch: u64,
+    root: Option<Source>, profile: Option<Arc<Profile>>, worker: Option<Worker>, scene: Option<Arc<Scene>>, epoch: u64,
     pid: Option<u32>, busy: bool, failed: bool, displayed: Option<(u64, u64, bool)>, retained: RetainedScene,
 }
 impl SpatialApp {
-    pub(crate) fn new(root: Option<PathBuf>, profile: Option<Arc<Profile>>) -> Self {
+    pub(crate) fn new(root: Option<Source>, profile: Option<Arc<Profile>>) -> Self {
         Self { root, profile, worker: None, scene: None, epoch: 0, pid: None, busy: false, failed: false, displayed: None, retained: RetainedScene::default() }
     }
     pub(crate) fn enabled(&self) -> bool { self.root.is_some() }
@@ -163,9 +210,9 @@ pub(crate) fn update(mut app: ResMut<SpatialApp>, model: Res<Model>) {
     if closed { return; }
     if app.worker.is_none() && !app.failed {
         let Some(epoch) = app.epoch.checked_add(1) else { app.failed = true; return; };
-        match Worker::spawn(app.root.clone().expect("enabled directory"), app.profile.clone()) {
+        match Worker::spawn(app.root.clone().expect("enabled spatial Cog"), app.profile.clone()) {
             Ok(worker) => { app.worker = Some(worker); app.epoch = epoch; app.busy = true; }
-            Err(error) => { eprintln!("MediaSlide launch: {error}"); app.failed = true; }
+            Err(error) => { eprintln!("Spatial Cog launch: {error}"); app.failed = true; }
         }
     }
     loop {
@@ -312,7 +359,7 @@ impl RetainedScene {
             white: materials.add(StandardMaterial { base_color: Color::srgb(0.94,0.97,1.), unlit: true, ..default() }),
         });
         let previous = self.previous.take();
-        let fallback = Node { id: 1, parent: 0, actionable: false, rect: [40,180,920,140], depth: 20, elevation: 3, yaw: 0, colour: [45,63,80], label: if target.2 {"FAILED - CLOSE AND REOPEN".into()} else {"LOADING DIRECTORY".into()}, preview: None };
+        let fallback = Node { id: 1, parent: 0, actionable: false, rect: [40,180,920,140], depth: 20, elevation: 3, yaw: 0, colour: [45,63,80], label: if target.2 {"FAILED - CLOSE AND REOPEN".into()} else {"LOADING INTERFACE".into()}, preview: None };
         let nodes = scene.as_ref().map_or(std::slice::from_ref(&fallback), |s| s.nodes.as_slice());
         let previous_nodes = previous.as_ref().map(|s| s.nodes.iter().map(|n| (n.id,n)).collect::<BTreeMap<_,_>>()).unwrap_or_default();
         self.motion = if seconds > 0.0 {

@@ -554,7 +554,7 @@ impl LoadedTheme {
 }
 
 pub(crate) enum Launch {
-    Run(Option<PathBuf>, crate::session_layout::LayoutChoice, bool, Option<PathBuf>),
+    Run(Option<PathBuf>, crate::session_layout::LayoutChoice, bool, Option<crate::spatial_app::Source>),
     Check(PathBuf),
     Help,
     ListInterfaceCogs,
@@ -577,11 +577,11 @@ pub(crate) fn arguments(args: impl IntoIterator<Item = OsString>) -> Result<Laun
         } else if arg == "--list-interface-cogs" {
             if theme.is_some() || check || trace || static_demo || directory.is_some() || layout != LayoutChoice::Default || args.next().is_some() { return Err("--list-interface-cogs must be used alone".into()); }
             return Ok(Launch::ListInterfaceCogs);
-        } else if arg == "--directory" {
-            if directory.is_some() { return Err("Select one directory root".into()); }
-            let path = args.next().ok_or("--directory requires a path")?;
-            if path.is_empty() || path.to_string_lossy().starts_with("--") { return Err("--directory requires a path".into()); }
-            directory = Some(PathBuf::from(path));
+        } else if let Some(cog) = crate::spatial_app::Cog::from_option(&arg) {
+            if directory.is_some() { return Err("Select one spatial Cog source".into()); }
+            let path = args.next().ok_or("Spatial Cog option requires a path")?;
+            if path.is_empty() || path.to_string_lossy().starts_with("--") { return Err("Spatial Cog option requires a path".into()); }
+            directory = Some(crate::spatial_app::Source { cog, path: PathBuf::from(path) });
         } else if arg == "--help" || arg == "-h" {
             return Ok(Launch::Help);
         } else if arg == "--theme" || arg == "--check-theme" {
@@ -620,7 +620,7 @@ pub(crate) fn arguments(args: impl IntoIterator<Item = OsString>) -> Result<Laun
         }
         return Ok(Launch::Check(theme.expect("theme check requires path")));
     }
-    if static_demo && directory.is_some() { return Err("--directory cannot be combined with --static-demo".into()); }
+    if static_demo && directory.is_some() { return Err("Spatial Cog invocation cannot be combined with --static-demo".into()); }
     // Directory invocations are transient by default; do not persist a path.
     // Ordinary smoke tests never access a user's persistent desktop.
     if (trace || static_demo || directory.is_some()) && layout == LayoutChoice::Default {
@@ -775,6 +775,8 @@ mod tests {
         assert!(matches!(parse(&["--directory", "demo"]).unwrap(), Launch::Run(None, LayoutChoice::Disabled, false, Some(_))));
         assert!(parse(&["--directory", "demo", "--static-demo"]).is_err());
         assert!(parse(&["--directory"]).is_err());
+        assert!(matches!(parse(&["--tunemoves-timeline", "snapshot.json"]).unwrap(), Launch::Run(None, LayoutChoice::Disabled, false, Some(crate::spatial_app::Source { cog: crate::spatial_app::Cog::TuneMoves, .. }))));
+        assert!(parse(&["--stemlab-timeline", "a", "--framerudiments-timeline", "b"]).is_err());
         assert!(parse(&["--layout"]).is_err());
         assert!(parse(&["--layout", "a", "--no-layout"]).is_err());
         assert!(parse(&["--check-theme", "a", "--layout", "b"]).is_err());

@@ -61,7 +61,7 @@ fn absolute_path(path: &Path) -> io::Result<PathBuf> {
 }
 
 impl Profile {
-    pub(crate) fn open(layout: &LayoutChoice, directory: Option<&Path>, isolated: bool) -> io::Result<Option<Arc<Self>>> {
+    pub(crate) fn open(layout: &LayoutChoice, directory: Option<&crate::spatial_app::Source>, isolated: bool) -> io::Result<Option<Arc<Self>>> {
         if isolated || (directory.is_none() && *layout == LayoutChoice::Disabled) { return Ok(None); }
         let Some(default_layout) = session_layout::default_path() else {
             eprintln!("Wyndlet: no private per-user state directory; native apps are session-only");
@@ -76,25 +76,14 @@ impl Profile {
             if let Some(parent) = std::path::absolute(path)?.parent() { fs::create_dir_all(parent)?; }
         }
         let layout = match layout { LayoutChoice::Explicit(path) => absolute_path(path)?, _ => absolute_path(&default_layout)? };
-        // Directory roots are part of the profile so reattaching a browser can
-        // never accidentally expand its originally granted directory scope.
-        let directory = directory.map(|root| {
-            // Keep the browser's existing no-symlink/reparse admission rule
-            // even when an already running process is available to attach.
-            let meta = fs::symlink_metadata(root)?;
-            if !meta.is_dir() { return Err(io::Error::other("directory root is not a real directory")); }
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::MetadataExt;
-                if meta.file_attributes() & 0x400 != 0 {
-                    return Err(io::Error::other("directory root must not be a reparse point"));
-                }
-            }
-            root.canonicalize()
-        }).transpose()?;
+        // Explicit sources were canonicalised before profile admission. Keep the
+        // old directory hash unchanged; timelines also bind the adapter identity.
         let layout_key = layout.as_os_str().as_encoded_bytes();
-        let directory_key = directory.as_ref().map_or(&[][..], |p| p.as_os_str().as_encoded_bytes());
-        let key = attachment::profile_key(&[b"wyndlet-native-attachment/1", layout_key, directory_key]);
+        let directory_key = directory.map_or(&[][..], |s| s.path.as_os_str().as_encoded_bytes());
+        let key = match directory {
+            Some(source) if source.cog != crate::spatial_app::Cog::MediaSlide => attachment::profile_key(&[b"wyndlet-native-attachment/1", layout_key, directory_key, source.cog.endpoint().as_bytes()]),
+            _ => attachment::profile_key(&[b"wyndlet-native-attachment/1", layout_key, directory_key]),
+        };
         let sessions = parent.join("native-attachments-v1");
         private_directory(&sessions)?;
         let root = sessions.join(key);
@@ -112,7 +101,7 @@ impl Profile {
     }
 
     fn record_path(&self, name: &str) -> PathBuf {
-        // Only three fixed, reviewed executables call this API. No remote names
+        // Only fixed, reviewed built-in executables call this API. No remote names
         // or directory entries are ever used as endpoint filenames.
         self.root.join(format!("{name}.attachment"))
     }

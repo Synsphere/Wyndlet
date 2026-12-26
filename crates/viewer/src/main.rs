@@ -42,6 +42,7 @@ struct Model(Desktop);
 struct DemoMode {
     static_demo: bool,
     directory: bool,
+    spatial_title: &'static str,
 }
 impl DemoMode {
     fn initial(&self) -> Desktop {
@@ -49,7 +50,7 @@ impl DemoMode {
             Desktop::default()
         } else {
             let mut desktop = Desktop::native_demo();
-            if self.directory { desktop.dispatch(AppId::Files, Action::Restore); desktop.set_window_metadata(AppId::Files, "MediaSlide".into(), Default::default()); }
+            if self.directory { desktop.dispatch(AppId::Files, Action::Restore); desktop.set_window_metadata(AppId::Files, self.spatial_title.into(), Default::default()); }
             desktop
         }
     }
@@ -207,12 +208,12 @@ fn main() {
     };
     let (path, check_only, layout, static_demo, directory) = match launch {
         theme::Launch::ListInterfaceCogs => {
-            println!("{}", spatial_app::COG_DESCRIPTOR);
+            println!("{}", spatial_app::descriptors());
             return;
         }
         theme::Launch::Help => {
             println!(
-                "Wyndlet [--theme <manifest.json>] [--layout <file.json> | --no-layout] [--static-demo | --directory <path>] [--acceptance-trace]\nWyndlet --check-theme <manifest.json>\nWyndlet --list-interface-cogs"
+                "Wyndlet [--theme <manifest.json>] [--layout <file.json> | --no-layout] [--static-demo | --directory <path> | --stemlab-timeline <path> | --framerudiments-timeline <json> | --tunemoves-timeline <json>] [--acceptance-trace]\nWyndlet --check-theme <manifest.json>\nWyndlet --list-interface-cogs"
             );
             return;
         }
@@ -237,15 +238,19 @@ fn main() {
         return;
     }
     let settings = loaded.config;
-    let demo = DemoMode { static_demo, directory: directory.is_some() };
+    let directory = match directory.map(spatial_app::Source::canonical).transpose() {
+        Ok(source) => source,
+        Err(error) => { eprintln!("Wyndlet spatial Cog: {error}"); std::process::exit(2); }
+    };
+    let demo = DemoMode { static_demo, directory: directory.is_some(), spatial_title: directory.as_ref().map_or("Files", |source| source.cog.title()) };
     let isolated = static_demo || std::env::args_os().skip(1).any(|arg| arg == "--no-layout" || arg == "--acceptance-trace");
-    let profile = match app_connection::Profile::open(&layout, directory.as_deref(), isolated) {
+    let profile = match app_connection::Profile::open(&layout, directory.as_ref(), isolated) {
         Ok(profile) => profile,
         Err(error) => { eprintln!("Wyndlet native app profile: {error}"); std::process::exit(2); }
     };
     let (mut desktop, view, layout_store) =
         session_layout::LayoutStore::open_with_default(layout, demo.initial());
-    if demo.directory { desktop.dispatch(AppId::Files, Action::Restore); desktop.set_window_metadata(AppId::Files, "MediaSlide".into(), Default::default()); }
+    if demo.directory { desktop.dispatch(AppId::Files, Action::Restore); desktop.set_window_metadata(AppId::Files, demo.spatial_title.into(), Default::default()); }
     let presentation = Presentation::new(&desktop);
     App::new()
         .add_plugins(DefaultPlugins.set(WindowPlugin {

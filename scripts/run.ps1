@@ -14,7 +14,7 @@ try {
     $buildDir = Join-Path $root 'target\wyndlet-build'
     & $runtime.Rustup run $runtime.Toolchain cargo build --workspace --release --locked --target-dir $buildDir
     if ($LASTEXITCODE -ne 0) { throw "Wyndlet workspace build failed (exit $LASTEXITCODE)" }
-    $names = @('wyndlet.exe', 'wyndlet-xeyes.exe', 'wyndlet-minesweeper.exe', 'wyndlet-mediaslide.exe')
+    $names = @('wyndlet.exe', 'wyndlet-xeyes.exe', 'wyndlet-minesweeper.exe', 'wyndlet-mediaslide.exe', 'wyndlet-timeline.exe')
     $release = Join-Path $buildDir 'release'
     $stageRoot = Join-Path $root 'target\wyndlet-runs'
     $null = New-Item -Path $stageRoot -ItemType Directory -Force

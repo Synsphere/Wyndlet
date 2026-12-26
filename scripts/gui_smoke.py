@@ -188,7 +188,7 @@ def binary_sha256(path):
 
 
 class DesktopSmoke:
-    def __init__(self, binary: Path, out: Path, theme: Path | None = None, record=False, layout: Path | None = None, native: bool = False, directory: Path | None = None):
+    def __init__(self, binary: Path, out: Path, theme: Path | None = None, record=False, layout: Path | None = None, native: bool = False, directory: Path | None = None, timeline: tuple[str, Path] | None = None):
         self.out = out
         self.binary = binary
         self.theme = theme
@@ -199,7 +199,9 @@ class DesktopSmoke:
         self.log = out / 'viewer.log'
         self.log_file = self.log.open('xb')
         command = [str(binary), '--acceptance-trace']
-        if directory is not None:
+        if timeline is not None:
+            command += [f'--{timeline[0]}-timeline', str(timeline[1])]
+        elif directory is not None:
             command += ['--directory', str(directory)]
         elif not native:
             command.append('--static-demo')
@@ -1262,6 +1264,40 @@ class DesktopSmoke:
         self.wait('new connection epoch',lambda t: t['settled'] and t['spatialApp'][0] and t['spatialApp'][1] > epoch and t['spatialApp'][2]==1)
         self.screenshot('08-directory-reopened')
 
+    def timeline_preview(self, adapter):
+        self.find_window()
+        first = self.wait('native timeline first scene', lambda t: t['settled'] and t['spatialApp'][0] and t['spatialApp'][2] == 1 and not t['spatialApp'][4])
+        pid, epoch = first['spatialApp'][:2]
+        self.start_recording()
+        self.key('f')
+        self.wait('maximised timeline', lambda t: t['settled'] and state_of(t,1)['mode']=='Maximised')
+        original = self.screenshot('01-timeline-fit')
+
+        def activate(node):
+            before = self.state()['spatialApp'][2]
+            self.move(self.position(1, f'spatial-{node}'))
+            self.command('mousedown','1')
+            try:
+                self.wait('pressed spatial timeline solid', lambda t: t['pressed'] is not None and 'Spatial' in t['pressed'])
+            finally:
+                self.command('mouseup','1')
+            return self.wait('native timeline revision', lambda t: t['spatialApp'][2] == before+1 and not t['spatialApp'][4] and t['spatialApp'][:2] == [pid,epoch])
+
+        zoom = activate(2)
+        if not any(n[1] > 20 and n[5] for n in zoom['spatialNodes']):
+            raise RuntimeError('Missing solid timeline geometry')
+        self.screenshot('02-timeline-zoom', original, min_change=.001)
+        activate(5)
+        activate(30)
+        self.screenshot('03-timeline-inspection')
+        if adapter != 'stemlab':
+            activate(7)
+            self.screenshot('04-timeline-next-lanes')
+        self.key('f')
+        self.wait('restored timeline', lambda t: t['settled'] and state_of(t,1)['mode']=='Normal')
+        self.drag(1,'Title',3,55,12,lambda t: abs(state_of(t,1)['pose'][2]) > .12)
+        self.screenshot('05-timeline-rotated-solid-geometry')
+
     def keyboard_preview(self):
         initial, regions = self.initial_desktop()
         initial_screen = self.screenshot('01-keyboard-desktop', regions=regions)
@@ -1385,6 +1421,7 @@ def main():
     previews.add_argument('--spatial-preview', action='store_true', help='Exercise alignment guides and docking on an isolated desktop')
     previews.add_argument('--group-preview', action='store_true', help='Exercise native multi-selection, grouping and arrangements')
     previews.add_argument('--layout-preview', action='store_true', help='Save and restore a private desktop across two real processes')
+    previews.add_argument('--timeline-preview', choices=['stemlab','framerudiments','tunemoves'], help='Exercise a native timeline Cog')
     previews.add_argument('--directory-preview', action='store_true', help='Exercise native MediaSlide spatial directory scene')
     previews.add_argument('--native-preview', action='store_true', help='Exercise independent native Xeyes and Minesweeper processes')
     previews.add_argument('--keyboard-preview', action='store_true', help='Exercise the real keyboard desk and direct keyboard controls')
@@ -1392,7 +1429,7 @@ def main():
     if args.lighting_preview:
         if not args.theme or args.preview_baseline:
             parser.error('--lighting-preview requires --theme and forbids --preview-baseline')
-    elif args.camera_preview or args.spatial_preview or args.group_preview or args.layout_preview or args.keyboard_preview or args.native_preview or args.directory_preview:
+    elif args.camera_preview or args.spatial_preview or args.group_preview or args.layout_preview or args.keyboard_preview or args.native_preview or args.directory_preview or args.timeline_preview:
         if args.preview_baseline:
             parser.error('Camera/spatial/group/layout/keyboard previews forbid --preview-baseline')
     elif bool(args.theme) != bool(args.preview_baseline):
@@ -1410,7 +1447,11 @@ def main():
         from spatial_app_smoke import fixture
         directory = args.out.resolve() / 'fixture'
         fixture(directory)
-    run = DesktopSmoke(binary, args.out, theme, args.record, layout, native=args.native_preview, directory=directory)
+    timeline = None
+    if args.timeline_preview:
+        from timeline_smoke import fixture
+        timeline = (args.timeline_preview, fixture(args.out.resolve() / 'fixture', args.timeline_preview))
+    run = DesktopSmoke(binary, args.out, theme, args.record, layout, native=args.native_preview, directory=directory, timeline=timeline)
     passed = False
     try:
         if args.lighting_preview:
@@ -1425,6 +1466,8 @@ def main():
             run.layout_preview()
         elif args.directory_preview:
             run.directory_preview()
+        elif args.timeline_preview:
+            run.timeline_preview(args.timeline_preview)
         elif args.native_preview:
             run.native_apps_preview()
         elif args.keyboard_preview:
@@ -1449,6 +1492,7 @@ def main():
             'keyboardPreview': args.keyboard_preview,
             'nativePreview': args.native_preview,
             'directoryPreview': args.directory_preview,
+            'timelinePreview': args.timeline_preview,
             'restoredRecording': run.restored_recording,
             'cameraTransitionsObserved': sorted(run.camera_motion_seen),
             'ciSourceCommit': os.environ.get('GITHUB_SHA'),
