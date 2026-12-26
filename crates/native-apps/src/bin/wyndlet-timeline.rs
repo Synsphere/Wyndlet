@@ -349,7 +349,7 @@ struct Browser { timeline: Timeline, first: f64, span: f64, cursor:f64, page:usi
     local_times:BTreeMap<ItemKey,TimeRange>, local_values:BTreeMap<ItemKey,Kind>, item_drag:Option<ItemDrag>, redo:Vec<Undo>,
     local_lanes:BTreeMap<ItemKey,usize>,
     group_lanes:BTreeMap<ItemKey,usize>, reject_overlap:bool,
-    ripple:bool, ripple_preview:BTreeMap<ItemKey,TimeRange>,
+    ripple:bool, overwrite:bool, ripple_preview:BTreeMap<ItemKey,TimeRange>,
     group:BTreeSet<ItemKey>, group_before:BTreeMap<ItemKey,TimeRange>, group_delta:f64, group_overflow:bool,
     range:Option<(f64,f64)>, loop_enabled:bool, snap_enabled:bool, snap_points:Vec<f64>,
 }
@@ -387,7 +387,7 @@ impl Browser {
         }
         snap_points.sort_by(f64::total_cmp);snap_points.dedup();
         Self {timeline,first:0.,span,cursor:0.,page:0,selected:None,actions:BTreeMap::new(),transport:Transport::new(span),cues:None,undo:vec![],scrub:None,track_offset:0.,header_width:200,track_height:132,layout_drag:None,
-            range:None,loop_enabled:false,snap_enabled:true,snap_points,local_times:BTreeMap::new(),local_values:BTreeMap::new(),item_drag:None,redo:vec![],local_lanes:BTreeMap::new(),group_lanes:BTreeMap::new(),reject_overlap:false,ripple:false,ripple_preview:BTreeMap::new(),
+            range:None,loop_enabled:false,snap_enabled:true,snap_points,local_times:BTreeMap::new(),local_values:BTreeMap::new(),item_drag:None,redo:vec![],local_lanes:BTreeMap::new(),group_lanes:BTreeMap::new(),reject_overlap:false,ripple:false,overwrite:false,ripple_preview:BTreeMap::new(),
             group:BTreeSet::new(),group_before:BTreeMap::new(),group_delta:0.,group_overflow:false}
     }
     fn clamp(&mut self) { self.span=self.span.clamp(self.timeline.duration.min(0.05),self.timeline.duration); self.first=self.first.clamp(0.,(self.timeline.duration-self.span).max(0.)); }
@@ -523,7 +523,7 @@ impl Browser {
     fn selected_item(&self)->Option<ItemKey> {
         let Some(Select::Event(l,i))=self.selected.as_ref() else {return None;};
         let e=self.timeline.lanes.get(*l)?.events.get(*i)?;
-        (!matches!(e.kind,Kind::Wave(_))).then_some((*l,*i))
+        (!matches!(e.kind,Kind::Wave(_)) && self.event_visible((*l,*i))).then_some((*l,*i))
     }
     fn clear_group(&mut self) {self.group.clear();self.group_overflow=false;}
     fn group_active(&self)->bool {self.group.len()>1 && self.selected_item().is_some_and(|key|self.group.contains(&key))}
@@ -535,7 +535,9 @@ impl Browser {
         for (l,lane) in self.timeline.lanes.iter().enumerate() {
             for (i,e) in lane.events.iter().enumerate() {
                 if matches!(e.kind,Kind::Wave(_)) {continue;}
-                let key=(l,i);let (start,end)=self.event_times(key);
+                let key=(l,i);
+                if !self.event_visible(key) {continue;}
+                let (start,end)=self.event_times(key);
                 // Half-open selection: include points at the left edge, and
                 // duration-bearing items overlapping the interior.
                 if start<b && (end>a || start>=a) {
@@ -691,8 +693,76 @@ impl Browser {
         }
         Some(result)
     }
+    // A fully covered positive-length source clip is represented by a
+    // zero-width local timing override. It is not removed from source storage.
+    // Ordinary trims cannot create this tombstone; undo restores the interval.
+    fn event_visible(&self,key:ItemKey)->bool {
+        if !self.media_clip(key) {return true;}
+        let e=&self.timeline.lanes[key.0].events[key.1];
+        if e.end<=e.start {return true;}
+        let (a,b)=self.event_times(key);
+        b>a
+    }
+    // Subtract sorted, disjoint covering intervals from a stationary clip.
+    // A single surviving interval can retain the original identity. More
+    // than one needs a fragment model; reject the entire drop for now.
+    fn overwrite_remainder(times:TimeRange,cover:&[TimeRange])->Option<TimeRange> {
+        const EPS:f64=1e-9;
+        let (start,end)=times;
+        let mut cursor=start;
+        let mut remainder=None;
+        for &(a,b) in cover {
+            if b<=cursor+EPS {continue;}
+            if a>=end-EPS {break;}
+            if a>cursor+EPS {
+                if remainder.is_some() {return None;}
+                remainder=Some((cursor,a.min(end)));
+            }
+            cursor=cursor.max(b.min(end));
+            if cursor>=end-EPS {break;}
+        }
+        if end>cursor+EPS {
+            if remainder.is_some() {return None;}
+            remainder=Some((cursor,end));
+        }
+        Some(remainder.unwrap_or((start,start)))
+    }
+    fn overwrite_plan(&self,proposed:&BTreeMap<ItemKey,(usize,TimeRange)>)->Option<BTreeMap<ItemKey,TimeRange>> {
+        const EPS:f64=1e-9;
+        let affected:BTreeSet<_>=proposed.iter().filter_map(|(&key,&(lane,times))| {
+            (self.media_clip(key) && (lane!=self.committed_lane(key) || times!=self.committed_times(key))).then_some(lane)
+        }).collect();
+        if affected.is_empty() {return Some(BTreeMap::new());}
+        let mut pinned:BTreeMap<usize,Vec<TimeRange>>=BTreeMap::new();
+        for (&key,&(lane,(a,b))) in proposed {
+            if self.media_clip(key) && affected.contains(&lane) && b>a {
+                pinned.entry(lane).or_default().push((a,b));
+            }
+        }
+        for intervals in pinned.values_mut() {
+            intervals.sort_by(|a,b|a.0.total_cmp(&b.0));
+            if intervals.windows(2).any(|w|w[0].1>w[1].0+EPS) {return None;}
+        }
+        let mut result=BTreeMap::new();
+        for (l,lane) in self.timeline.lanes.iter().enumerate() {
+            for i in 0..lane.events.len() {
+                let key=(l,i);
+                if proposed.contains_key(&key) || !self.media_clip(key) {continue;}
+                let Some(cover)=pinned.get(&self.committed_lane(key)) else {continue;};
+                let times=self.committed_times(key);
+                if times.1<=times.0 {continue;}
+                let remaining=Self::overwrite_remainder(times,cover)?;
+                if remaining!=times {
+                    if result.len()>=MAX_GROUP_ITEMS {return None;}
+                    result.insert(key,remaining);
+                }
+            }
+        }
+        Some(result)
+    }
     fn plan_drop(&self,proposed:&BTreeMap<ItemKey,(usize,TimeRange)>)->Option<BTreeMap<ItemKey,TimeRange>> {
-        if self.ripple {self.ripple_plan(proposed)}
+        if self.overwrite {self.overwrite_plan(proposed)}
+        else if self.ripple {self.ripple_plan(proposed)}
         else {self.collision_free(proposed).then(BTreeMap::new)}
     }
     // Only overrides need an incoming index. Unmoved items stay in the
@@ -1068,7 +1138,8 @@ impl Browser {
             RANGE_CLEAR=>{self.clear_range();self.clear_group();},
             GROUP_TOGGLE=>self.toggle_group(),
             OVERLAP_TOGGLE=>{
-                if self.ripple {self.ripple=false;self.reject_overlap=false;}
+                if self.overwrite {self.overwrite=false;self.reject_overlap=false;}
+                else if self.ripple {self.ripple=false;self.overwrite=true;}
                 else if self.reject_overlap {self.ripple=true;}
                 else {self.reject_overlap=true;}
             },
@@ -1137,7 +1208,8 @@ impl Browser {
             let color=COLORS[li%COLORS.len()];
             let keys=lane.events.iter().enumerate().map(|(i,_)|(li,i)).filter(|&key|self.event_lane(key)==li)
                 .chain(incoming.get(&li).into_iter().flatten().copied());
-            let mut vis:Vec<_>=keys.map(|key|(key,&self.timeline.lanes[key.0].events[key.1],self.event_times(key)))
+            let mut vis:Vec<_>=keys.filter(|&key|self.event_visible(key))
+                .map(|key|(key,&self.timeline.lanes[key.0].events[key.1],self.event_times(key)))
                 .filter(|(_,_,(a,b))|*a<=last && *b>=self.first).collect();
             vis.sort_by(|a,b|a.2.0.total_cmp(&b.2.0).then_with(||a.0.cmp(&b.0)));
             let dense=vis.len()>bins || vis.iter().any(|(_,e,_)| matches!(e.kind,Kind::Wave(_)));
@@ -1189,9 +1261,10 @@ impl Browser {
             }
         }
         let detail=if self.item_drag.is_some_and(|d|!d.valid_destination) {
-            "INVALID DROP: TRACK OR OVERLAP | RELEASE CANCELS".into()
+            if self.overwrite {"INVALID OVERWRITE: TRACK OR SPLIT | CANCELS".into()}
+            else {"INVALID DROP: TRACK OR OVERLAP | RELEASE CANCELS".into()}
         } else if !self.ripple_preview.is_empty() {
-            format!("RIPPLE PUSH {} CLIPS | RELEASE TO COMMIT",self.ripple_preview.len())
+            format!("{} {} CLIPS | RELEASE TO COMMIT",if self.overwrite {"OVERWRITE"}else{"RIPPLE PUSH"},self.ripple_preview.len())
         } else if self.group_active() {
             format!("GROUP {} ITEMS | MOVE TOGETHER | DELTA {:+.6}s",self.group.len(),self.group_delta)
         } else {match &self.selected {
@@ -1235,7 +1308,7 @@ impl Browser {
             }
         }
         nodes.push(solid(23,[10,510,215,40],&format!("{:.2}-{:.2}s / track {}",self.first,last,self.track_offset as usize/usize::from(self.track_pitch())+1),DARK,false,8,0));
-        nodes.push(solid(OVERLAP_TOGGLE,[235,510,110,40],if self.ripple {"RIPPLE PUSH"}else if self.reject_overlap {"NO OVERLAP"}else{"OVERLAP OK"},if self.reject_overlap{GOLD}else{CONTROL},true,18,0));
+        nodes.push(solid(OVERLAP_TOGGLE,[235,510,110,40],if self.overwrite {"OVERWRITE"}else if self.ripple {"RIPPLE PUSH"}else if self.reject_overlap {"NO OVERLAP"}else{"OVERLAP OK"},if self.reject_overlap{GOLD}else{CONTROL},true,18,0));
         let cue_selected=matches!((&self.selected,self.cues),(Some(Select::Event(l,_)),Some(c)) if *l==c);
         for (i,(id,title)) in [(8,if self.transport.playing(){"PAUSE"}else{"PLAY"}),(9,"ADD CUE"),(10,"CUE -"),(11,"CUE +"),(12,"UNDO"),(REDO,"REDO")].into_iter().enumerate(){
             let enabled=match id{10|11=>cue_selected&&!self.group_active(),12=>!self.undo.is_empty(),REDO=>!self.redo.is_empty(),_=>true};
@@ -1304,6 +1377,41 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn overwrite_trims_and_hides_without_mutating_source_or_splitting() {
+        assert_eq!(Browser::overwrite_remainder((2.,8.),&[(0.,4.)]),Some((4.,8.)));
+        assert_eq!(Browser::overwrite_remainder((2.,8.),&[(6.,9.)]),Some((2.,6.)));
+        assert_eq!(Browser::overwrite_remainder((2.,8.),&[(0.,9.)]),Some((2.,2.)));
+        assert_eq!(Browser::overwrite_remainder((2.,8.),&[(4.,6.)]),None);
+        assert_eq!(Browser::overwrite_remainder((2.,8.),&[(0.,2.),(8.,9.)]),Some((2.,8.)));
+        let mut t=Timeline::new("Overwrite".into(),"Seconds".into(),12.).unwrap();
+        t.edit_step=0.01;
+        t.typed_lane("Video",vec![event(0.,3.,"Moving","Source",Kind::Block),
+            event(4.,6.,"Covered","Source",Kind::Block),event(6.,9.,"Trimmed","Source",Kind::Block)],TrackRole::Video).unwrap();
+        let mut b=Browser::new(t);b.snap_enabled=false;
+        for _ in 0..3 {b.activate(OVERLAP_TOGGLE);}
+        assert!(b.overwrite);b.scene(1);b.activate(1000);
+        let frame=|kind,button,buttons,x|PointerFrame {revision:2,event:wyndlet_surface::spatial_pointer::Event {
+            kind,target:Target(MOVE_ITEM),related_target:None,sample:wyndlet_surface::spatial_pointer::Sample {pointer_id:1,pointer_type:PointerType::Mouse,is_primary:true,
+            client:[0.;2],canvas:[0.;2],button,buttons,pressure:if buttons==0 {0.}else{0.5},width:1.,height:1.,tilt_x:0,tilt_y:0,twist:0,modifiers:0,timestamp_ms:0.}},
+            geometry:Some(pointer::HitGeometry {offset:[x,0.],position:[0.;3],normal:[0.,0.,1.]})};
+        let down=frame(PointerKind::Down,0,1,5.);
+        assert!(down.admitted(&b.scene(2)));b.pointer(down);
+        b.pointer(frame(PointerKind::Move,-1,1,265.));
+        assert_eq!(b.event_times((0,0)),(4.,7.));
+        assert!(!b.event_visible((0,1)));assert_eq!(b.event_times((0,2)),(7.,9.));
+        assert!(b.local_times.is_empty());b.scene(3).validate().unwrap();
+        b.pointer(frame(PointerKind::Cancel,-1,0,265.));
+        assert!(b.event_visible((0,1))&&b.undo.is_empty());
+        b.pointer(down);b.pointer(frame(PointerKind::Up,0,0,265.));
+        assert_eq!(b.undo.len(),1);assert!(!b.event_visible((0,1)));
+        assert_eq!(b.timeline.lanes[0].events[1].end,6.);
+        b.activate(12);assert!(b.event_visible((0,1))&&b.local_times.is_empty());
+        b.activate(REDO);assert!(!b.event_visible((0,1)));
+        b.scene(4).validate().unwrap();
+        b.range=Some((4.,6.));b.toggle_group();assert!(!b.group.contains(&(0,1)));
+    }
+
+    #[test]
     fn ripple_push_previews_commits_and_reverts_as_one_transaction() {
         let mut t=Timeline::new("Ripple".into(),"Seconds".into(),12.).unwrap();
         t.edit_step=0.01;
@@ -1328,7 +1436,8 @@ mod tests {
         b.activate(12);assert!(b.local_times.is_empty());b.activate(REDO);assert_eq!(b.event_times((0,1)),(6.,8.));
         b.activate(12);
         assert!(b.ripple_plan(&BTreeMap::from([((0,0),(0,(7.,12.)))])).is_none());
-        b.activate(OVERLAP_TOGGLE);assert!(!b.ripple&&!b.reject_overlap);
+        b.activate(OVERLAP_TOGGLE);assert!(b.overwrite&&!b.ripple);
+        b.activate(OVERLAP_TOGGLE);assert!(!b.overwrite&&!b.ripple&&!b.reject_overlap);
     }
 
     #[test]
