@@ -59,6 +59,8 @@ Gate: real GPU usability, predictable focus and restore, no orphaned grabs, safe
 
 Gate: separate app processes and crash isolation, deterministic dynamic surfaces, resync, stale-ID rejection, transformed input and bounded memory/upload. Real screenshots and ideally video required. No Xpra prerequisite.
 
+- M3.14 source candidate: [Cog collections and transport](m3-cog-transport.md). Four independently admitted spatial invocations, explicit PCM WAV audition and local scratch cues. Authoritative editing and live Syn invocation remain open.
+
 ## M4 — Optional read-only Potbot Xpra adapter (deferred)
 
 - Separate crate/module; preserve standalone demo. Connect only via existing admitted per-window transport and pinned decoder initially.

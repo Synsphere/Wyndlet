@@ -11,3 +11,4 @@ description = "Independent native Wyndlet application executables"
 wyndlet-surface.workspace = true
 image = { version = "=0.25.10", default-features = false, features = ["png"] }
 serde_json = "=1.0.157"
+rodio = { version = "=0.22.2", default-features = false, features = ["playback"] }

@@ -101,6 +101,8 @@ jobs:
           persist-credentials: false
       - name: Install pinned Rust toolchain
         run: rustup toolchain install 1.97.1 --profile minimal
+      - name: Native audio headers
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config
       - name: Test native protocol, apps and authenticated reconnect without compiling Bevy
         run: cargo test -p wyndlet-surface -p wyndlet-native-apps --locked
       - name: Build independent native executables
@@ -128,7 +130,7 @@ jobs:
       - if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential pkg-config libudev-dev libx11-dev libxi-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan1 mesa-vulkan-drivers xvfb xauth xdotool imagemagick python3-pil ffmpeg
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config libasound2-dev libudev-dev libx11-dev libxi-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan1 mesa-vulkan-drivers xvfb xauth xdotool imagemagick python3-pil ffmpeg
       - name: Install pinned Rust toolchain
         run: rustup toolchain install 1.97.1 --profile minimal --component rustfmt --component clippy
       - name: Record toolchain

@@ -50,3 +50,5 @@ Historical plans reconstruct the initial design discussion and its assumptions, 
 - [M3.12 retained spatial scenes and motion](m3-spatial-retention.md)
 
 - [M3.13 spatial timeline Cogs](m3-spatial-timelines.md) — shared Rust timeline projection for StemLab, FrameRudiments and TuneMoves; source candidate.
+
+- [M3.14 Cog collections and transport](m3-cog-transport.md) — independent slots, explicit WAV audition and scratch cue editing.

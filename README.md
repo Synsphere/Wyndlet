@@ -262,3 +262,7 @@ reattach on the next launch, preserving their primary application state. See
 [Native process launch and recovery](docs/native-launch-recovery.md) for
 profile isolation, explicit restart/close, the two-hour detached idle limit,
 legacy stdio limitations, and current qualification status.
+
+### Concurrent native Cogs and timeline transport
+
+See [M3.14](docs/m3-cog-transport.md) for up to four independent spatial invocations, shared play/pause and local scratch cues. Explicit WAV audition is not source-verified. Source edits and visual qualification remain outstanding.

@@ -41,16 +41,24 @@ struct Model(Desktop);
 #[derive(Resource)]
 struct DemoMode {
     static_demo: bool,
-    directory: bool,
-    spatial_title: &'static str,
+    spatial_titles: [Option<&'static str>; 4],
 }
 impl DemoMode {
+    fn title(&self, id: AppId) -> Option<&'static str> { self.spatial_titles.get(id.index()).copied().flatten() }
+    fn configure(&self, desktop: &mut Desktop) {
+        for id in spatial_app::COG_SHELLS.into_iter().rev() {
+            if let Some(title) = self.title(id) {
+                desktop.dispatch(id, Action::Restore);
+                desktop.set_window_metadata(id, title.into(), Default::default());
+            }
+        }
+    }
     fn initial(&self) -> Desktop {
         if self.static_demo {
             Desktop::default()
         } else {
             let mut desktop = Desktop::native_demo();
-            if self.directory { desktop.dispatch(AppId::Files, Action::Restore); desktop.set_window_metadata(AppId::Files, self.spatial_title.into(), Default::default()); }
+            self.configure(&mut desktop);
             desktop
         }
     }
@@ -206,24 +214,24 @@ fn main() {
             std::process::exit(2);
         }
     };
-    let (path, check_only, layout, static_demo, directory) = match launch {
+    let (path, check_only, layout, static_demo, sources) = match launch {
         theme::Launch::ListInterfaceCogs => {
             println!("{}", spatial_app::descriptors());
             return;
         }
         theme::Launch::Help => {
             println!(
-                "Wyndlet [--theme <manifest.json>] [--layout <file.json> | --no-layout] [--static-demo | --directory <path> | --stemlab-timeline <path> | --framerudiments-timeline <json> | --tunemoves-timeline <json>] [--acceptance-trace]\nWyndlet --check-theme <manifest.json>\nWyndlet --list-interface-cogs"
+                "Wyndlet [--theme <manifest.json>] [--layout <file.json> | --no-layout] [--static-demo | up to four --directory/--stemlab-timeline/--framerudiments-timeline/--tunemoves-timeline <path> options] [--timeline-audio <wav> after a timeline] [--acceptance-trace]\nWyndlet --check-theme <manifest.json>\nWyndlet --list-interface-cogs"
             );
             return;
         }
-        theme::Launch::Run(path, layout, static_demo, directory) => (path, false, layout, static_demo, directory),
+        theme::Launch::Run(path, layout, static_demo, sources) => (path, false, layout, static_demo, sources),
         theme::Launch::Check(path) => (
             Some(path),
             true,
             session_layout::LayoutChoice::Disabled,
             false,
-            None,
+            Vec::new(),
         ),
     };
     let loaded = match theme::LoadedTheme::load(path.as_deref()) {
@@ -238,19 +246,21 @@ fn main() {
         return;
     }
     let settings = loaded.config;
-    let directory = match directory.map(spatial_app::Source::canonical).transpose() {
+    let sources = match sources.into_iter().map(spatial_app::Source::canonical).collect::<std::io::Result<Vec<_>>>() {
         Ok(source) => source,
         Err(error) => { eprintln!("Wyndlet spatial Cog: {error}"); std::process::exit(2); }
     };
-    let demo = DemoMode { static_demo, directory: directory.is_some(), spatial_title: directory.as_ref().map_or("Files", |source| source.cog.title()) };
+    let mut spatial_titles = [None; 4];
+    for (id, source) in spatial_app::COG_SHELLS.into_iter().zip(&sources) { spatial_titles[id.index()] = Some(source.cog.title()); }
+    let demo = DemoMode { static_demo, spatial_titles };
     let isolated = static_demo || std::env::args_os().skip(1).any(|arg| arg == "--no-layout" || arg == "--acceptance-trace");
-    let profile = match app_connection::Profile::open(&layout, directory.as_ref(), isolated) {
+    let profile = match app_connection::Profile::open(&layout, &sources, isolated) {
         Ok(profile) => profile,
         Err(error) => { eprintln!("Wyndlet native app profile: {error}"); std::process::exit(2); }
     };
     let (mut desktop, view, layout_store) =
         session_layout::LayoutStore::open_with_default(layout, demo.initial());
-    if demo.directory { desktop.dispatch(AppId::Files, Action::Restore); desktop.set_window_metadata(AppId::Files, demo.spatial_title.into(), Default::default()); }
+    demo.configure(&mut desktop);
     let presentation = Presentation::new(&desktop);
     App::new()
         .add_plugins(DefaultPlugins.set(WindowPlugin {
@@ -277,7 +287,7 @@ fn main() {
         .insert_resource(settings)
         .insert_resource(loaded.chrome)
         .insert_resource(Model(desktop))
-        .insert_resource(spatial_app::SpatialApp::new(directory, profile.clone()))
+        .insert_resource(spatial_app::SpatialApp::new(sources, profile.clone()))
         .insert_resource(demo)
         .insert_resource(native_apps::NativeApps::new(profile))
         .init_resource::<app_input::Capture>()
@@ -637,7 +647,7 @@ fn setup(
             PieceKind::Bezel,
             geometry,
         );
-        let surface_image = images.add(if id == AppId::Files && demo.directory { native_apps::placeholder(false) } else { image_for(id) });
+        let surface_image = images.add(if demo.title(id).is_some() { native_apps::placeholder(false) } else { image_for(id) });
         let surface_mat = materials.add(StandardMaterial {
             base_color_texture: Some(surface_image.clone()),
             unlit: true,
@@ -695,7 +705,7 @@ fn setup(
             "Extruded title text",
             model.0.title(id),
             Vec3::ZERO,
-            if id == AppId::Minesweeper || id.is_auxiliary() {
+            if demo.title(id).is_some() { (1.60 / (model.0.title(id).len().max(1) as f32 * 6.0)).min(0.023) } else if id == AppId::Minesweeper || id.is_auxiliary() {
                 0.023
             } else {
                 0.027
@@ -836,7 +846,7 @@ fn setup(
             "Dock label",
             model.0.title(id),
             Vec3::new(x, y, 0.28),
-            if id == AppId::Minesweeper || id.is_auxiliary() {
+            if demo.title(id).is_some() { (1.35 / (model.0.title(id).len().max(1) as f32 * 6.0)).min(0.020) } else if id == AppId::Minesweeper || id.is_auxiliary() {
                 0.020
             } else {
                 0.023
@@ -1328,13 +1338,10 @@ fn interact(
         && interaction.surface_press.is_none() && buttons.get_pressed().next().is_none()
     {
         if let Some(id) = model.0.focused().filter(|&id| model.0.presented(id) && presentation.window(id).interactive()) {
-            if keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight) {
-                apps.request_restart(id);
-            } else if id == AppId::Files && spatial.enabled() {
-                spatial.retry();
-            } else {
-                apps.request_refresh(id);
-            }
+            let restart = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+            if spatial.enabled_for(id) {
+                if restart { spatial.restart(id); } else { spatial.retry(id); }
+            } else if restart { apps.request_restart(id); } else { apps.request_refresh(id); }
         }
         interaction.cancel();
         interaction.pointer.reset(true, window.cursor_position());
@@ -1589,7 +1596,7 @@ fn interact(
                         .and_then(|cursor| hit_at(cursor, &model.0, &presentation, camera, &hits));
                     if let Some(hit) = interaction.press.release(over) {
                         if let Part::Spatial { epoch, revision, node } = hit.part {
-                            if spatial.activate(epoch, revision, node) { model.0.dispatch(hit.app, Action::Focus); model.0.clear_selection(); }
+                            if spatial.activate(hit.app, epoch, revision, node) { model.0.dispatch(hit.app, Action::Focus); model.0.clear_selection(); }
                         } else { activate_control(&mut model.0, hit); }
                     }
                 }

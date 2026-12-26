@@ -7,6 +7,8 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import time
+import wave
 from spatial_app_smoke import command, decode
 
 HASH = 'a' * 64
@@ -87,6 +89,46 @@ def run(binary, path, adapter, pages):
     print(f'{adapter}: {len(scenes)} real process scene snapshots, navigation and stale-action isolation')
 
 
+def transport_test(binary, path):
+    source = path.read_bytes()
+    proc = subprocess.Popen([str(binary), '--stemlab-timeline', str(path)], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    try:
+        rev = 0
+        def send(node):
+            nonlocal rev
+            proc.stdin.write(command(rev,node)); proc.stdin.flush()
+            new, scene = decode(proc.stdout)
+            if new != rev+1: raise RuntimeError('Transport revision mismatch')
+            rev = new
+            return scene
+        send(0)
+        playing = send(8)
+        if 0xffffffff not in playing or playing[8]['label'] != 'PAUSE':
+            raise RuntimeError('Silent transport did not advertise polling')
+        time.sleep(.15)
+        polled = send(0xffffffff)
+        if float(polled[21]['label'][:-1]) < .08: raise RuntimeError('Playhead did not advance')
+        paused = send(8)
+        if 0xffffffff in paused: raise RuntimeError('Paused timeline still polls')
+        cue = send(9)
+        if not cue[10]['action'] or not cue[11]['action']: raise RuntimeError('Scratch cue not selected')
+        moved = send(11)
+        if moved[22]['label'] == cue[22]['label']: raise RuntimeError('Sample-step cue edit did not change')
+        send(12)
+        proc.stdin.close()
+        if proc.wait(timeout=10): raise RuntimeError('Transport child failed')
+        if path.read_bytes()!=source: raise RuntimeError('Source was edited')
+    finally:
+        if proc.poll() is None: proc.kill(); proc.wait()
+    # Device-free admission validates the actual PCM file without playing it.
+    wav=path.with_suffix('.wav')
+    with wave.open(str(wav),'wb') as out:
+        out.setnchannels(1);out.setsampwidth(2);out.setframerate(8000);out.writeframes(b'\0\0'*80000)
+    result=subprocess.run([str(binary),'--stemlab-timeline',str(path),'--audio',str(wav)],input=command(0,0),capture_output=True,timeout=20,check=True)
+    _,scene=decode(io.BytesIO(result.stdout))
+    if 'AUDITION' not in scene[22]['label']: raise RuntimeError('Explicit audition identity not displayed')
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--bin-dir', type=Path, required=True)
@@ -97,6 +139,7 @@ def main():
         for adapter in ('stemlab','framerudiments','tunemoves'):
             run(binary, fixture(root,adapter), adapter, adapter != 'stemlab')
         run(binary, static_stem_fixture(root/'export'), 'stemlab', True)
+        transport_test(binary, root/'stemlab.json')
         invalid = root/'invalid.json'
         invalid.write_text('{"schema_version":2}', encoding='utf-8')
         if subprocess.run([str(binary),'--tunemoves-timeline',str(invalid)],input=command(0,0),capture_output=True,timeout=30).returncode == 0:

@@ -61,8 +61,8 @@ fn absolute_path(path: &Path) -> io::Result<PathBuf> {
 }
 
 impl Profile {
-    pub(crate) fn open(layout: &LayoutChoice, directory: Option<&crate::spatial_app::Source>, isolated: bool) -> io::Result<Option<Arc<Self>>> {
-        if isolated || (directory.is_none() && *layout == LayoutChoice::Disabled) { return Ok(None); }
+    pub(crate) fn open(layout: &LayoutChoice, sources: &[crate::spatial_app::Source], isolated: bool) -> io::Result<Option<Arc<Self>>> {
+        if isolated || (sources.is_empty() && *layout == LayoutChoice::Disabled) { return Ok(None); }
         let Some(default_layout) = session_layout::default_path() else {
             eprintln!("Wyndlet: no private per-user state directory; native apps are session-only");
             return Ok(None);
@@ -79,10 +79,18 @@ impl Profile {
         // Explicit sources were canonicalised before profile admission. Keep the
         // old directory hash unchanged; timelines also bind the adapter identity.
         let layout_key = layout.as_os_str().as_encoded_bytes();
-        let directory_key = directory.map_or(&[][..], |s| s.path.as_os_str().as_encoded_bytes());
-        let key = match directory {
-            Some(source) if source.cog != crate::spatial_app::Cog::MediaSlide => attachment::profile_key(&[b"wyndlet-native-attachment/1", layout_key, directory_key, source.cog.endpoint().as_bytes()]),
-            _ => attachment::profile_key(&[b"wyndlet-native-attachment/1", layout_key, directory_key]),
+        let key = match sources {
+            // Preserve single-Cog reattachment keys for existing compatible apps.
+            [] => attachment::profile_key(&[b"wyndlet-native-attachment/1", layout_key, b""]),
+            [source] if source.audio.is_none() && source.cog == crate::spatial_app::Cog::MediaSlide => attachment::profile_key(&[b"wyndlet-native-attachment/1", layout_key, source.path.as_os_str().as_encoded_bytes()]),
+            [source] if source.audio.is_none() => attachment::profile_key(&[b"wyndlet-native-attachment/1", layout_key, source.path.as_os_str().as_encoded_bytes(), source.cog.endpoint().as_bytes()]),
+            _ => {
+                let mut parts: Vec<&[u8]> = vec![b"wyndlet-cog-collection/1", layout_key];
+                for source in sources {
+                    parts.extend([source.cog.endpoint().as_bytes(), source.path.as_os_str().as_encoded_bytes(), source.audio.as_ref().map_or(&[][..], |p| p.as_os_str().as_encoded_bytes())]);
+                }
+                attachment::profile_key(&parts)
+            }
         };
         let sessions = parent.join("native-attachments-v1");
         private_directory(&sessions)?;

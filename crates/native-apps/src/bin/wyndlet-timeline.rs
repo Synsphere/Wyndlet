@@ -1,7 +1,8 @@
-//! Shared read-only spatial TimelineSequence projection. Input is an explicitly
+//! Shared spatial TimelineSequence projection with local scratch cues. Input is an explicitly
 //! selected local evidence document, never an executable project or media URL.
 use serde_json::Value as J;
 use std::{collections::{BTreeMap, BTreeSet}, fs, io::{self, Read}, path::{Path, PathBuf}};
+use wyndlet_native_apps::timeline_transport::{Pcm, Transport};
 use wyndlet_surface::spatial_ui::{self as wire, Command, Node, Scene};
 
 const MAX_BYTES: u64 = 32 * 1024 * 1024;
@@ -9,7 +10,7 @@ const MAX_EVENTS: usize = 100_000;
 const MAX_LANES: usize = 512;
 const MAX_TIME: f64 = 604_800.;
 const SLOTS: usize = 2;
-const BINS: usize = 10;
+const BINS: usize = 8;
 const X: u16 = 200;
 const W: u16 = 780;
 const DARK: [u8; 3] = [32, 49, 67];
@@ -57,11 +58,11 @@ struct Event { start: f64, end: f64, title: String, detail: String, kind: Kind }
 #[derive(Debug)]
 struct Lane { title: String, events: Vec<Event> }
 #[derive(Debug)]
-struct Timeline { title: String, clock: String, duration: f64, lanes: Vec<Lane> }
+struct Timeline { title: String, clock: String, duration: f64, lanes: Vec<Lane>, edit_step: f64 }
 impl Timeline {
     fn new(title: String, clock: String, duration: f64) -> io::Result<Self> {
         if !duration.is_finite() || duration <= 0. || duration > MAX_TIME { return Err(bad("Invalid or unsupported timeline duration")); }
-        Ok(Self { title, clock, duration, lanes: vec![] })
+        Ok(Self { title, clock, duration, lanes: vec![], edit_step: 0.001 })
     }
     fn lane(&mut self, title: impl Into<String>, mut events: Vec<Event>) -> io::Result<()> {
         if self.lanes.len() >= MAX_LANES || events.len() + self.lanes.iter().map(|l| l.events.len()).sum::<usize>() > MAX_EVENTS { return Err(bad("Timeline event/lane budget exceeded")); }
@@ -87,6 +88,7 @@ fn stem_map(j:&J) -> io::Result<Timeline> {
     let origin=integer(&j["origin_beat"],"Beat 1",1_000_000_000)?;
     let review=text(&j["review_status"],"review status")?;
     let mut t=Timeline::new("StemLab corrected beat timeline".into(),format!("{rate} Hz / {review}"),frames as f64/rate as f64)?;
+    t.edit_step=1./rate as f64;
     let rows=arr(&j["beats"],"beats")?;
     if !(2..=25000).contains(&rows.len()) { return Err(bad("Invalid beat count")); }
     let mut beats=vec![]; let mut bpm=vec![]; let mut previous: Option<(u64,u64)>=None; let mut has_origin=false;
@@ -186,6 +188,7 @@ fn frame_manifest(j:&J) -> io::Result<Timeline> {
     }
     if seconds(total)>43_200. { return Err(bad("Interchange duration exceeds 12 hours")); }
     let mut t=Timeline::new(name(&j["name"],"FrameRudiments timeline"),format!("Output {n}/{d} fps"),seconds(total))?;
+    t.edit_step=d as f64/n as f64;
     for (title,events) in lanes { t.lane(title,events)?; }
     let mut markers=vec![];
     if let Some(rows)=j.get("markers") { for row in arr(rows,"markers")? {
@@ -201,6 +204,7 @@ fn frame_camera(j:&J) -> io::Result<Timeline> {
     let fps=num(&j["fps"],"fps")?; let frames=integer(&j["frame_count"],"frame count",5_184_000)?;
     if fps<=0. || fps>120. { return Err(bad("Invalid frame rate")); }
     let mut t=Timeline::new("FrameRudiments field camera".into(),format!("Output seconds / {fps} fps"),frames as f64/fps)?;
+    t.edit_step=1./fps;
     let mut zoom=vec![]; let mut center=vec![];
     for row in arr(&keys["keyframes"],"camera keyframes")? {
         let at=num(&row["at"],"at")?; let z=num(&row["zoom"],"zoom")?;
@@ -250,25 +254,36 @@ fn tune(j:&J)->io::Result<Timeline> {
 
 #[derive(Clone,Debug)]
 enum Select { Seek(f64), Event(usize,usize), Bin(usize,f64,f64,usize) }
-struct Browser { timeline: Timeline, first: f64, span: f64, cursor:f64, page:usize, selected:Option<Select>, actions:BTreeMap<u32,Select> }
+struct Browser { timeline: Timeline, first: f64, span: f64, cursor:f64, page:usize, selected:Option<Select>, actions:BTreeMap<u32,Select>, transport:Transport, cues:Option<usize>, undo:Vec<Vec<Event>> }
 fn solid(id:u32,rect:[u16;4],title:&str,colour:[u8;3],actionable:bool,depth:u16,elevation:u16)->Node { Node {id,parent:0,rect,actionable,depth,elevation,yaw:0,colour,label:label(title),preview:None} }
 impl Browser {
-    fn new(timeline:Timeline)->Self { let span=timeline.duration; Self {timeline,first:0.,span,cursor:0.,page:0,selected:None,actions:BTreeMap::new()} }
+    fn new(timeline:Timeline)->Self { let span=timeline.duration; Self {timeline,first:0.,span,cursor:0.,page:0,selected:None,actions:BTreeMap::new(),transport:Transport::new(span),cues:None,undo:vec![]} }
     fn clamp(&mut self) { self.span=self.span.clamp(self.timeline.duration.min(0.05),self.timeline.duration); self.first=self.first.clamp(0.,(self.timeline.duration-self.span).max(0.)); }
+    fn remember(&mut self, lane:usize) { if self.undo.len()==32 {self.undo.remove(0);} self.undo.push(self.timeline.lanes[lane].events.clone()); }
+    fn quantize(&self, value:f64)->f64 {let step=self.timeline.edit_step; (value/step).round().max(0.).min((self.timeline.duration/step).floor())*step}
     fn activate(&mut self,id:u32) {
+        self.cursor=self.transport.tick();
         match id {
             1=>{self.first=0.;self.span=self.timeline.duration;},
             2|3=>{let center=self.cursor.clamp(self.first,self.first+self.span); self.span*=if id==2{0.5}else{2.}; self.first=center-self.span/2.;},
             4=>self.first-=self.span/2., 5=>self.first+=self.span/2.,
             6=>self.page=self.page.saturating_sub(1),7=>self.page=(self.page+1).min(self.timeline.lanes.len().div_ceil(SLOTS).saturating_sub(1)),
-            _=>if let Some(s)=self.actions.get(&id).cloned() { self.cursor=match &s {Select::Seek(t)=>*t,Select::Event(l,i)=>self.timeline.lanes[*l].events[*i].start,Select::Bin(_,a,b,_)=> (a+b)/2.};self.selected=Some(s); },
+            8=>self.transport.toggle(),
+            9=>{
+                if self.cues.is_none() && self.timeline.lanes.len()<MAX_LANES {self.cues=Some(self.timeline.lanes.len());self.timeline.lanes.push(Lane{title:"Scratch cues".into(),events:vec![]});}
+                if let Some(l)=self.cues { if self.timeline.lanes[l].events.len()<256 && self.timeline.lanes.iter().map(|lane|lane.events.len()).sum::<usize>()<MAX_EVENTS {self.remember(l);let at=self.quantize(self.cursor);let i=self.timeline.lanes[l].events.len();self.timeline.lanes[l].events.push(event(at,at,"Cue",format!("Local cue {at:.6}s"),Kind::Point));self.selected=Some(Select::Event(l,i));self.page=l/SLOTS;} }
+            }
+            10|11=>if let (Some(l),Some(Select::Event(sl,i)))=(self.cues,self.selected.clone()) { if l==sl && i<self.timeline.lanes[l].events.len(){self.remember(l);let delta=if id==10{-self.timeline.edit_step}else{self.timeline.edit_step};let at=self.quantize(self.timeline.lanes[l].events[i].start+delta);let e=&mut self.timeline.lanes[l].events[i];e.start=at;e.end=at;e.detail=format!("Local cue {at:.6}s");self.transport.seek(at);self.cursor=at;} },
+            12=>if let (Some(l),Some(old))=(self.cues,self.undo.pop()){self.timeline.lanes[l].events=old;self.selected=None;},
+            wire::POLL_NODE=>{},
+            _=>if let Some(s)=self.actions.get(&id).cloned() { self.cursor=match &s {Select::Seek(t)=>*t,Select::Event(l,i)=>self.timeline.lanes[*l].events[*i].start,Select::Bin(_,a,b,_)=> (a+b)/2.};self.transport.seek(self.cursor);self.selected=Some(s); },
         }
-        self.clamp();
+        self.cursor=self.transport.tick();self.clamp();
     }
     fn scene(&mut self,revision:u64)->Scene {
-        self.actions.clear(); let mut nodes=vec![];
+        self.cursor=self.transport.tick();self.actions.clear(); let mut nodes=vec![];
         let last=(self.first+self.span).min(self.timeline.duration);
-        nodes.push(solid(20,[10,10,980,42],&format!("{} | READ ONLY",self.timeline.title),DARK,false,12,0));
+        nodes.push(solid(if self.transport.playing(){wire::POLL_NODE}else{20},[10,10,980,42],&format!("{} | SOURCE READ ONLY",self.timeline.title),DARK,false,12,0));
         for (i,title) in ["FIT","ZOOM +","ZOOM -","PAN <","PAN >","LANES <","LANES >"].iter().enumerate() {
             let enabled=match i {5=>self.page>0,6=> (self.page+1)*SLOTS<self.timeline.lanes.len(),_=>true};
             nodes.push(solid(i as u32+1,[10+i as u16*140,60,130,42],title,if enabled {CONTROL}else{DARK},enabled,22,0));
@@ -319,18 +334,23 @@ impl Browser {
         let detail=match &self.selected {
             Some(Select::Event(l,i))=>{let e=&self.timeline.lanes[*l].events[*i];format!("{} | {}",e.detail,e.title)},
             Some(Select::Bin(l,a,b,n))=>format!("{}: {n} items / {a:.3}-{b:.3}s - ZOOM IN",self.timeline.lanes[*l].title),
-            Some(Select::Seek(s))=>format!("Cursor {s:.6} s (silent inspection)"),
-            None=>self.timeline.clock.clone(),
+            Some(Select::Seek(s))=>format!("Cursor {s:.6} s | {}",self.transport.label()),
+            None=>format!("{} | {}",self.transport.label(),self.timeline.clock),
         };
-        nodes.push(solid(22,[10,478,980,38],&detail,DARK,false,10,0));
-        nodes.push(solid(23,[10,522,980,28],&format!("{:.2}-{:.2}s / {} lanes / page {}",self.first,last,self.timeline.lanes.len(),self.page+1),DARK,false,8,0));
+        nodes.push(solid(22,[10,458,980,42],&detail,DARK,false,10,0));
+        nodes.push(solid(23,[10,510,335,40],&format!("{:.2}-{:.2}s / page {}",self.first,last,self.page+1),DARK,false,8,0));
+        let cue_selected=matches!((&self.selected,self.cues),(Some(Select::Event(l,_)),Some(c)) if *l==c);
+        for (i,title) in [if self.transport.playing(){"PAUSE"}else{"PLAY"},"ADD CUE","CUE -","CUE +","UNDO"].iter().enumerate(){
+            let enabled=match i{2|3=>cue_selected,4=>!self.undo.is_empty(),_=>true};
+            nodes.push(solid(8+i as u32,[350+i as u16*128,510,122,40],title,if enabled{CONTROL}else{DARK},enabled,18,0));
+        }
         Scene {revision,groups:vec![],nodes}
     }
 }
 fn serve(browser:&mut Browser,mut input:impl Read,mut output:impl io::Write)->io::Result<()> {
     let mut current:Option<Scene>=None;
     while let Some(command)=wire::read_command(&mut input)? {
-        let revision=if let Some(scene)=&current { if !scene.actionable(command){return Err(bad("Stale or disabled timeline action"));} browser.activate(command.node);scene.revision.checked_add(1).ok_or_else(||bad("Revision exhausted"))? } else { if command!=Command::INITIAL{return Err(bad("Initial command required"));}1 };
+        let revision=if let Some(scene)=&current { if !scene.actionable(command) && !(scene.revision==command.revision && command.node==wire::POLL_NODE && scene.nodes.iter().any(|n|n.id==wire::POLL_NODE&&!n.actionable)){return Err(bad("Stale or disabled timeline action"));} browser.activate(command.node);scene.revision.checked_add(1).ok_or_else(||bad("Revision exhausted"))? } else { if command!=Command::INITIAL{return Err(bad("Initial command required"));}1 };
         let scene=browser.scene(revision);wire::write_scene(&mut output,&scene)?;current=Some(scene);
     } Ok(())
 }
@@ -338,6 +358,7 @@ fn main()->io::Result<()> {
     let mut args=std::env::args_os().skip(1);
     let adapter=args.next().ok_or_else(||bad("Explicit adapter required"))?;
     let path=PathBuf::from(args.next().ok_or_else(||bad("Explicit local evidence path required"))?);
+    let audio=match args.next(){None=>None,Some(flag) if flag=="--audio"=>Some(PathBuf::from(args.next().ok_or_else(||bad("Expected explicit WAV"))?)),_=>return Err(bad("Unexpected timeline argument"))};
     if args.next().is_some(){return Err(bad("Unexpected timeline argument"));}
     let meta=fs::symlink_metadata(&path)?; if meta.file_type().is_symlink(){return Err(bad("Linked source refused"));}
     #[cfg(windows)] { use std::os::windows::fs::MetadataExt; if meta.file_attributes() & 0x400 != 0 { return Err(bad("Reparse source refused")); } }
@@ -349,7 +370,8 @@ fn main()->io::Result<()> {
         _=>return Err(bad("Unknown timeline adapter")),
     };
     let mut browser=Browser::new(timeline);
-    if let Some(host)=wyndlet_surface::attachment::Host::from_env()? {host.serve(|stream|serve(&mut browser,stream.try_clone()?,&stream))}
+    if let Some(path)=audio {browser.transport.set_audio(Pcm::read(&path)?)?;}
+    if let Some(host)=wyndlet_surface::attachment::Host::from_env()? {host.serve(|stream|{let result=serve(&mut browser,stream.try_clone()?,&stream);browser.transport.pause();result})}
     else {serve(&mut browser,io::stdin().lock(),io::stdout().lock())}
 }
 

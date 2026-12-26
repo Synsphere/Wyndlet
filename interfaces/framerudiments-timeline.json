@@ -29,10 +29,12 @@
       "timeline.zoom",
       "timeline.pan",
       "timeline.seek",
-      "timeline.inspect"
+      "timeline.inspect",
+      "timeline.play",
+      "timeline.scratch-cue"
     ],
     "writes": false,
     "network": false,
-    "mediaPlayback": false
+    "mediaPlayback": "explicit-local-pcm-wav-unverified-audition"
   }
 }

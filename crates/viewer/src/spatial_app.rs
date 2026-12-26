@@ -1,4 +1,4 @@
-//! One admitted local spatial Cog invocation, on the existing Files shell. The reusable
+//! Independently admitted local spatial Cog invocations on reusable static shells. The reusable
 //! scene protocol is not a webview, shader upload or executable plugin API.
 use crate::{Hit, Model, Part, WindowRoot, presentation::Presentation, app_connection::{Link, Profile}};
 use bevy::{asset::RenderAssetUsages, light::{NotShadowCaster, NotShadowReceiver}, prelude::*, render::render_resource::{Extent3d, TextureDimension, TextureFormat}};
@@ -42,7 +42,9 @@ impl Cog {
     } }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Source { pub(crate) cog: Cog, pub(crate) path: PathBuf }
+pub(crate) struct Source { pub(crate) cog: Cog, pub(crate) path: PathBuf, pub(crate) audio: Option<PathBuf> }
+
+pub(crate) const COG_SHELLS: [AppId; 4] = [AppId::Files, AppId::Terminal, AppId::Monitor, AppId::Notes];
 impl Source {
     pub(crate) fn canonical(mut self) -> std::io::Result<Self> {
         let meta = std::fs::symlink_metadata(&self.path)?;
@@ -50,6 +52,13 @@ impl Source {
         if !allowed { return Err(std::io::Error::other("Invalid spatial Cog source kind")); }
         #[cfg(windows)] { use std::os::windows::fs::MetadataExt; if meta.file_attributes() & 0x400 != 0 { return Err(std::io::Error::other("Reparse source refused")); } }
         self.path = self.path.canonicalize()?;
+        if let Some(path) = &mut self.audio {
+            if self.cog == Cog::MediaSlide { return Err(std::io::Error::other("MediaSlide is not a timeline")); }
+            let meta = std::fs::symlink_metadata(&*path)?;
+            if !meta.is_file() { return Err(std::io::Error::other("Timeline audio must be an explicitly selected regular file")); }
+            #[cfg(windows)] { use std::os::windows::fs::MetadataExt; if meta.file_attributes() & 0x400 != 0 { return Err(std::io::Error::other("Reparse audio refused")); } }
+            *path = path.canonicalize()?;
+        }
         Ok(self)
     }
 }
@@ -65,7 +74,7 @@ struct Worker {
     thread: Option<JoinHandle<()>>,
 }
 impl Worker {
-    fn spawn(source: Source, profile: Option<Arc<Profile>>) -> std::io::Result<Self> {
+    fn spawn(source: Source, endpoint: String, profile: Option<Arc<Profile>>) -> std::io::Result<Self> {
         let mut exe = std::env::current_exe()?;
         exe.set_file_name(format!("{}{}", source.cog.executable(), std::env::consts::EXE_SUFFIX));
         let (tx, commands) = mpsc::sync_channel(1);
@@ -75,7 +84,7 @@ impl Worker {
         let terminate = Arc::new(AtomicBool::new(false));
         let quit = terminate.clone();
         let thread = thread::Builder::new().name("wyndlet-spatial-cog".into()).spawn(move || {
-            if let Err(error) = run_child(exe, source, &signal, &quit, commands, &replies, profile) {
+            if let Err(error) = run_child(exe, source, endpoint, &signal, &quit, commands, &replies, profile) {
                 if !signal.load(Ordering::Acquire) { eprintln!("Spatial Cog connection: {error}"); let _ = replies.try_send(Reply::Failed); }
             }
         })?;
@@ -96,8 +105,10 @@ impl Drop for Worker {
         if let Some(worker) = self.thread.take() { let _ = worker.join(); }
     }
 }
-fn run_child(exe: PathBuf, source: Source, stop: &AtomicBool, terminate: &AtomicBool, commands: Receiver<Command>, replies: &SyncSender<Reply>, profile: Option<Arc<Profile>>) -> Result<(), String> {
-    let (mut link, mut input, mut output) = Link::open(&exe, &[source.cog.argument().into(), source.path.into_os_string()], profile, source.cog.endpoint(), false)
+fn run_child(exe: PathBuf, source: Source, endpoint: String, stop: &AtomicBool, terminate: &AtomicBool, commands: Receiver<Command>, replies: &SyncSender<Reply>, profile: Option<Arc<Profile>>) -> Result<(), String> {
+    let mut args = vec![source.cog.argument().into(), source.path.into_os_string()];
+    if let Some(audio) = source.audio { args.extend(["--audio".into(), audio.into_os_string()]); }
+    let (mut link, mut input, mut output) = Link::open(&exe, &args, profile, &endpoint, false)
         .map_err(|e| e.to_string())?;
     replies.try_send(Reply::Started(link.pid)).map_err(|_| "viewer disconnected")?;
     let (send, receive) = mpsc::sync_channel(1);
@@ -125,7 +136,7 @@ fn run_child(exe: PathBuf, source: Source, stop: &AtomicBool, terminate: &Atomic
                 }
             };
             if scene.revision != expected { return Err("uncorrelated spatial revision".into()); }
-            let current = scene.nodes.iter().filter(|node| node.actionable).map(|node| node.id).collect::<Vec<_>>();
+            let current = scene.nodes.iter().filter(|node| node.actionable || (node.id == wire::POLL_NODE && !node.actionable)).map(|node| node.id).collect::<Vec<_>>();
             let revision = scene.revision;
             replies.try_send(Reply::Scene(scene)).map_err(|_| "spatial response backpressure")?;
             next = loop {
@@ -149,16 +160,14 @@ fn run_child(exe: PathBuf, source: Source, stop: &AtomicBool, terminate: &Atomic
     result.and(closed)
 }
 
-#[derive(Resource)]
-pub(crate) struct SpatialApp {
-    root: Option<Source>, profile: Option<Arc<Profile>>, worker: Option<Worker>, scene: Option<Arc<Scene>>, epoch: u64,
-    pid: Option<u32>, busy: bool, failed: bool, displayed: Option<(u64, u64, bool)>, retained: RetainedScene,
+struct Instance {
+    root: Source, endpoint: String, profile: Option<Arc<Profile>>, worker: Option<Worker>, scene: Option<Arc<Scene>>, epoch: u64,
+    pid: Option<u32>, busy: bool, failed: bool, last_poll: Instant, displayed: Option<(u64, u64, bool)>, retained: RetainedScene,
 }
-impl SpatialApp {
-    pub(crate) fn new(root: Option<Source>, profile: Option<Arc<Profile>>) -> Self {
-        Self { root, profile, worker: None, scene: None, epoch: 0, pid: None, busy: false, failed: false, displayed: None, retained: RetainedScene::default() }
+impl Instance {
+    fn new(root: Source, endpoint: String, profile: Option<Arc<Profile>>) -> Self {
+        Self { root, endpoint, profile, worker: None, scene: None, epoch: 0, pid: None, busy: false, failed: false, last_poll: Instant::now(), displayed: None, retained: RetainedScene::default() }
     }
-    pub(crate) fn enabled(&self) -> bool { self.root.is_some() }
     pub(crate) fn reset(&mut self) { self.clear(true); }
     fn clear(&mut self, terminate: bool) {
         if let Some(worker) = &self.worker { worker.stopping(terminate); }
@@ -167,7 +176,7 @@ impl SpatialApp {
         self.retained.motion = None;
     }
     pub(crate) fn retry(&mut self) -> bool {
-        if self.failed && self.enabled() { self.failed = false; true } else { false }
+        if self.failed { self.failed = false; true } else { false }
     }
     pub(crate) fn activate(&mut self, epoch: u64, revision: u64, node: u32) -> bool {
         let command = Command { revision, node };
@@ -199,9 +208,43 @@ impl SpatialApp {
         (self.pid, self.epoch, self.scene.as_ref().map_or(0, |s| s.revision), self.scene.as_ref().map_or(0, |s| s.nodes.len()), self.busy || self.retained.motion.is_some(), self.failed)
     }
 }
-pub(crate) fn update(mut app: ResMut<SpatialApp>, model: Res<Model>) {
-    if !app.enabled() { return; }
-    let closed = model.0.window(AppId::Files).mode == Mode::Closed;
+#[derive(Resource)]
+pub(crate) struct SpatialApp { instances: [Option<Instance>; 4] }
+impl SpatialApp {
+    pub(crate) fn new(sources: Vec<Source>, profile: Option<Arc<Profile>>) -> Self {
+        let multi = sources.len() > 1;
+        let mut instances = std::array::from_fn(|_| None);
+        for (id, source) in COG_SHELLS.into_iter().zip(sources) {
+            let endpoint = if multi { format!("{}-{}", source.cog.endpoint(), id.index()) } else { source.cog.endpoint().into() };
+            instances[id.index()] = Some(Instance::new(source, endpoint, profile.clone()));
+        }
+        Self { instances }
+    }
+    fn get(&self, id: AppId) -> Option<&Instance> { self.instances.get(id.index()).and_then(Option::as_ref) }
+    fn get_mut(&mut self, id: AppId) -> Option<&mut Instance> { self.instances.get_mut(id.index()).and_then(Option::as_mut) }
+    pub(crate) fn enabled_for(&self, id: AppId) -> bool { self.get(id).is_some() }
+    pub(crate) fn reset(&mut self) { for app in self.instances.iter_mut().flatten() { app.reset(); } }
+    pub(crate) fn retry(&mut self, id: AppId) -> bool { self.get_mut(id).is_some_and(Instance::retry) }
+    pub(crate) fn restart(&mut self, id: AppId) -> bool { if let Some(app) = self.get_mut(id) { app.reset(); true } else { false } }
+    pub(crate) fn activate(&mut self, id: AppId, epoch: u64, revision: u64, node: u32) -> bool {
+        self.get_mut(id).is_some_and(|app| app.activate(epoch, revision, node))
+    }
+    // Keep the original Files trace for single-Cog acceptance tools.
+    pub(crate) fn trace(&self) -> (Option<u32>,u64,u64,usize,bool,bool) { self.get(AppId::Files).map_or((None,0,0,0,false,false), Instance::trace) }
+    pub(crate) fn node_trace(&self) -> Vec<(u32,u16,u16,i8,bool,bool)> { self.get(AppId::Files).map_or_else(Vec::new, Instance::node_trace) }
+    pub(crate) fn group_trace(&self) -> Vec<(u32,u32,[i16;3],[i8;3])> { self.get(AppId::Files).map_or_else(Vec::new, Instance::group_trace) }
+    pub(crate) fn render_trace(&self) -> RenderTrace { self.get(AppId::Files).map_or_else(RenderTrace::default, Instance::render_trace) }
+    pub(crate) fn all_traces(&self) -> Vec<(usize, &'static str, (Option<u32>,u64,u64,usize,bool,bool))> {
+        COG_SHELLS.into_iter().filter_map(|id| self.get(id).map(|app| (id.index(), app.root.cog.endpoint(), app.trace()))).collect()
+    }
+}
+pub(crate) fn update(mut apps: ResMut<SpatialApp>, model: Res<Model>, interaction: Res<crate::Interaction>, desk: Res<crate::keyboard_desk::KeyboardDesk>) {
+    let quiet = interaction.grab.is_none() && interaction.press.held().is_none() && interaction.surface_press.is_none() && !desk.blocks_scene();
+    for id in COG_SHELLS {
+        if let Some(app) = apps.get_mut(id) { update_instance(app, model.0.window(id).mode == Mode::Closed, quiet); }
+    }
+}
+fn update_instance(app: &mut Instance, closed: bool, quiet: bool) {
     if closed { app.reset(); }
     if app.worker.as_ref().is_some_and(Worker::is_stopping) {
         if app.worker.as_ref().is_some_and(Worker::finished) { app.worker = None; }
@@ -210,7 +253,7 @@ pub(crate) fn update(mut app: ResMut<SpatialApp>, model: Res<Model>) {
     if closed { return; }
     if app.worker.is_none() && !app.failed {
         let Some(epoch) = app.epoch.checked_add(1) else { app.failed = true; return; };
-        match Worker::spawn(app.root.clone().expect("enabled spatial Cog"), app.profile.clone()) {
+        match Worker::spawn(app.root.clone(), app.endpoint.clone(), app.profile.clone()) {
             Ok(worker) => { app.worker = Some(worker); app.epoch = epoch; app.busy = true; }
             Err(error) => { eprintln!("Spatial Cog launch: {error}"); app.failed = true; }
         }
@@ -227,6 +270,18 @@ pub(crate) fn update(mut app: ResMut<SpatialApp>, model: Res<Model>) {
                 app.clear(false); app.failed = true; break;
             }
             Err(TryRecvError::Empty) => break,
+        }
+    }
+    // Only a new timeline advertises the non-actionable polling sentinel.
+    // Suppress background polling during pointer capture and animations.
+    if quiet && !app.busy && !app.failed && app.retained.motion.is_none() && app.last_poll.elapsed() >= Duration::from_millis(100) {
+        if let Some(scene) = &app.scene {
+            let revision = scene.revision;
+            if scene.nodes.iter().any(|n| n.id == wire::POLL_NODE && !n.actionable) && app.displayed == Some((app.epoch, revision, false)) {
+                if app.worker.as_ref().is_some_and(|w| w.tx.try_send(Command { revision, node: wire::POLL_NODE }).is_ok()) {
+                    app.last_poll = Instant::now(); app.busy = true;
+                }
+            }
         }
     }
 }
@@ -312,7 +367,7 @@ struct RetainedScene {
     completed_motions: u64,
     bounds_fallbacks: u64,
 }
-#[derive(serde::Serialize)]
+#[derive(Default, serde::Serialize)]
 pub(crate) struct RenderTrace {
     solids: usize,
     created: u64,
@@ -352,7 +407,7 @@ impl RetainedScene {
         self.last_layout = None;
         self.motion = None;
     }
-    fn install(&mut self, commands: &mut Commands, root: Entity, target: (u64,u64,bool), scene: Option<Arc<Scene>>, layout: WindowLayout, seconds: f32, meshes: &mut Assets<Mesh>, materials: &mut Assets<StandardMaterial>, images: &mut Assets<Image>) {
+    fn install(&mut self, commands: &mut Commands, root: Entity, id: AppId, target: (u64,u64,bool), scene: Option<Arc<Scene>>, layout: WindowLayout, seconds: f32, meshes: &mut Assets<Mesh>, materials: &mut Assets<StandardMaterial>, images: &mut Assets<Image>) {
         let assets = self.assets.get_or_insert_with(|| SharedAssets {
             cube: meshes.add(Cuboid::new(1., 1., 1.)),
             quad: meshes.add(Rectangle::new(1., 1.)),
@@ -390,7 +445,7 @@ impl RetainedScene {
         for node in nodes {
             let pose = poses[&node.id];
             let old = previous_nodes.get(&node.id).copied();
-            let hit = Hit { app: AppId::Files, part: Part::Spatial { epoch: target.0, revision: target.1, node: node.id } };
+            let hit = Hit { app: id, part: Part::Spatial { epoch: target.0, revision: target.1, node: node.id } };
             let retained = match self.objects.entry(node.id) {
                 std::collections::btree_map::Entry::Occupied(entry) => {
                 let retained = entry.into_mut();
@@ -471,24 +526,25 @@ impl RetainedScene {
     }
 }
 
-pub(crate) fn sync(mut commands: Commands, mut app: ResMut<SpatialApp>, presentation: Res<Presentation>, settings: Res<crate::theme::ThemeConfig>, time: Res<Time>, roots: Query<(Entity, &WindowRoot)>, mut visuals: Query<&mut Transform, With<SpatialVisual>>, mut meshes: ResMut<Assets<Mesh>>, mut materials: ResMut<Assets<StandardMaterial>>, mut images: ResMut<Assets<Image>>) {
-    if !app.enabled() { return; }
-    let app = &mut *app;
-    let layout = presentation.window(AppId::Files).current.layout;
+pub(crate) fn sync(mut commands: Commands, mut apps: ResMut<SpatialApp>, presentation: Res<Presentation>, settings: Res<crate::theme::ThemeConfig>, time: Res<Time>, roots: Query<(Entity, &WindowRoot)>, mut visuals: Query<&mut Transform, With<SpatialVisual>>, mut meshes: ResMut<Assets<Mesh>>, mut materials: ResMut<Assets<StandardMaterial>>, mut images: ResMut<Assets<Image>>) {
+    for id in COG_SHELLS {
+    let Some(app) = apps.get_mut(id) else { continue; };
+    let layout = presentation.window(id).current.layout;
     let revision = app.scene.as_ref().map_or(0, |s| s.revision);
     let target = (app.epoch, revision, app.failed);
     let installed = app.displayed != Some(target);
     if installed {
-        let Some(root) = roots.iter().find_map(|(entity, root)| (root.0 == AppId::Files).then_some(entity)) else { return; };
+        let Some(root) = roots.iter().find_map(|(entity, root)| (root.0 == id).then_some(entity)) else { continue; };
         // No ECS identity may carry across a disconnected epoch or a loading
         // placeholder. Only consecutive live snapshots reuse scene objects.
         if !app.displayed.is_some_and(|(epoch, old_revision, failed)| epoch == target.0 && old_revision != 0 && revision != 0 && !failed && !target.2 && old_revision.checked_add(1) == Some(revision)) {
             app.retained.reset(&mut commands);
         }
-        app.retained.install(&mut commands,root,target,app.scene.clone(),layout,settings.motion.transition_seconds,&mut meshes,&mut materials,&mut images);
+        app.retained.install(&mut commands,root,id,target,app.scene.clone(),layout,settings.motion.transition_seconds,&mut meshes,&mut materials,&mut images);
         app.displayed = Some(target);
     }
     app.retained.animate(time.delta_secs(),installed,layout,&mut visuals);
+    }
 }
 
 #[cfg(test)]
@@ -540,7 +596,7 @@ mod tests {
         let mut install = |renderer: &mut RetainedScene, world: &mut World, scene: &Scene| {
             scene.validate().unwrap();
             let mut queue = CommandQueue::default();
-            renderer.install(&mut Commands::new(&mut queue,world),root,(1,scene.revision,false),Some(Arc::new(scene.clone())),layout,0.28,&mut meshes,&mut materials,&mut images);
+            renderer.install(&mut Commands::new(&mut queue,world),root,AppId::Files,(1,scene.revision,false),Some(Arc::new(scene.clone())),layout,0.28,&mut meshes,&mut materials,&mut images);
             queue.apply(world);
         };
         install(&mut renderer,&mut world,&scene);

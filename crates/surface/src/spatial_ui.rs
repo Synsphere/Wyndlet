@@ -8,6 +8,10 @@ use std::{collections::BTreeSet, io::{self, Read, Write}};
 pub const WIDTH: u16 = 1000;
 pub const HEIGHT: u16 = 560;
 pub const MAX_NODES: usize = 40;
+/// An opt-in non-actionable scene node advertises a refresh request. It is not
+/// a pointer action and older apps never advertise it.
+pub const POLL_NODE: u32 = u32::MAX;
+
 pub const MAX_LABEL: usize = 56;
 pub const MAX_IMAGE_EDGE: u16 = 256;
 pub const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024;

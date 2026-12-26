@@ -554,7 +554,7 @@ impl LoadedTheme {
 }
 
 pub(crate) enum Launch {
-    Run(Option<PathBuf>, crate::session_layout::LayoutChoice, bool, Option<crate::spatial_app::Source>),
+    Run(Option<PathBuf>, crate::session_layout::LayoutChoice, bool, Vec<crate::spatial_app::Source>),
     Check(PathBuf),
     Help,
     ListInterfaceCogs,
@@ -568,20 +568,26 @@ pub(crate) fn arguments(args: impl IntoIterator<Item = OsString>) -> Result<Laun
     let mut layout = LayoutChoice::Default;
     let mut trace = false;
     let mut static_demo = false;
-    let mut directory = None;
+    let mut sources: Vec<crate::spatial_app::Source> = Vec::new();
     while let Some(arg) = args.next() {
         if arg == "--acceptance-trace" {
             trace = true;
         } else if arg == "--static-demo" {
             static_demo = true;
         } else if arg == "--list-interface-cogs" {
-            if theme.is_some() || check || trace || static_demo || directory.is_some() || layout != LayoutChoice::Default || args.next().is_some() { return Err("--list-interface-cogs must be used alone".into()); }
+            if theme.is_some() || check || trace || static_demo || !sources.is_empty() || layout != LayoutChoice::Default || args.next().is_some() { return Err("--list-interface-cogs must be used alone".into()); }
             return Ok(Launch::ListInterfaceCogs);
         } else if let Some(cog) = crate::spatial_app::Cog::from_option(&arg) {
-            if directory.is_some() { return Err("Select one spatial Cog source".into()); }
+            if sources.len() == crate::spatial_app::COG_SHELLS.len() { return Err("At most four spatial Cog invocations".into()); }
             let path = args.next().ok_or("Spatial Cog option requires a path")?;
             if path.is_empty() || path.to_string_lossy().starts_with("--") { return Err("Spatial Cog option requires a path".into()); }
-            directory = Some(crate::spatial_app::Source { cog, path: PathBuf::from(path) });
+            sources.push(crate::spatial_app::Source { cog, path: PathBuf::from(path), audio: None });
+        } else if arg == "--timeline-audio" {
+            let source = sources.last_mut().ok_or("--timeline-audio follows a timeline invocation")?;
+            if source.cog == crate::spatial_app::Cog::MediaSlide || source.audio.is_some() { return Err("One explicit WAV per timeline invocation".into()); }
+            let path = args.next().ok_or("--timeline-audio requires a WAV path")?;
+            if path.is_empty() || path.to_string_lossy().starts_with("--") { return Err("--timeline-audio requires a WAV path".into()); }
+            source.audio = Some(PathBuf::from(path));
         } else if arg == "--help" || arg == "-h" {
             return Ok(Launch::Help);
         } else if arg == "--theme" || arg == "--check-theme" {
@@ -615,18 +621,18 @@ pub(crate) fn arguments(args: impl IntoIterator<Item = OsString>) -> Result<Laun
         }
     }
     if check {
-        if trace || static_demo || directory.is_some() || layout != LayoutChoice::Default {
+        if trace || static_demo || !sources.is_empty() || layout != LayoutChoice::Default {
             return Err("Layout and trace options require a running desktop".into());
         }
         return Ok(Launch::Check(theme.expect("theme check requires path")));
     }
-    if static_demo && directory.is_some() { return Err("Spatial Cog invocation cannot be combined with --static-demo".into()); }
+    if static_demo && !sources.is_empty() { return Err("Spatial Cog invocation cannot be combined with --static-demo".into()); }
     // Directory invocations are transient by default; do not persist a path.
     // Ordinary smoke tests never access a user's persistent desktop.
-    if (trace || static_demo || directory.is_some()) && layout == LayoutChoice::Default {
+    if (trace || static_demo || !sources.is_empty()) && layout == LayoutChoice::Default {
         layout = LayoutChoice::Disabled;
     }
-    Ok(Launch::Run(theme, layout, static_demo, directory))
+    Ok(Launch::Run(theme, layout, static_demo, sources))
 }
 
 #[cfg(test)]
@@ -754,7 +760,7 @@ mod tests {
         let parse = |args: &[&str]| arguments(args.iter().map(|arg| OsString::from(*arg)));
         assert!(matches!(
             parse(&["--theme", "test.json"]).unwrap(),
-            Launch::Run(Some(_), _, false, None)
+            Launch::Run(Some(_), _, false, v) if v.is_empty()
         ));
         assert!(matches!(
             parse(&["--check-theme", "test.json"]).unwrap(),
@@ -766,17 +772,20 @@ mod tests {
         use crate::session_layout::LayoutChoice;
         assert!(matches!(
             parse(&["--acceptance-trace"]).unwrap(),
-            Launch::Run(None, LayoutChoice::Disabled, false, None)
+            Launch::Run(None, LayoutChoice::Disabled, false, v) if v.is_empty()
         ));
         assert!(matches!(
             parse(&["--acceptance-trace", "--layout", "demo.json"]).unwrap(),
-            Launch::Run(None, LayoutChoice::Explicit(_), false, None)
+            Launch::Run(None, LayoutChoice::Explicit(_), false, v) if v.is_empty()
         ));
-        assert!(matches!(parse(&["--directory", "demo"]).unwrap(), Launch::Run(None, LayoutChoice::Disabled, false, Some(_))));
+        assert!(matches!(parse(&["--directory", "demo"]).unwrap(), Launch::Run(None, LayoutChoice::Disabled, false, v) if v.len() == 1));
         assert!(parse(&["--directory", "demo", "--static-demo"]).is_err());
         assert!(parse(&["--directory"]).is_err());
-        assert!(matches!(parse(&["--tunemoves-timeline", "snapshot.json"]).unwrap(), Launch::Run(None, LayoutChoice::Disabled, false, Some(crate::spatial_app::Source { cog: crate::spatial_app::Cog::TuneMoves, .. }))));
-        assert!(parse(&["--stemlab-timeline", "a", "--framerudiments-timeline", "b"]).is_err());
+        assert!(matches!(parse(&["--tunemoves-timeline", "snapshot.json"]).unwrap(), Launch::Run(None, LayoutChoice::Disabled, false, v) if v.len() == 1 && v[0].cog == crate::spatial_app::Cog::TuneMoves));
+        assert!(matches!(parse(&["--stemlab-timeline", "a", "--framerudiments-timeline", "b", "--timeline-audio", "b.wav"]).unwrap(), Launch::Run(_, _, _, v) if v.len()==2 && v[0].audio.is_none() && v[1].audio.as_deref()==Some(std::path::Path::new("b.wav"))));
+        assert!(parse(&["--timeline-audio", "a.wav"]).is_err());
+        assert!(parse(&["--directory", "a", "--timeline-audio", "b.wav"]).is_err());
+        assert!(parse(&["--directory","a","--directory","b","--directory","c","--directory","d","--directory","e"]).is_err());
         assert!(parse(&["--layout"]).is_err());
         assert!(parse(&["--layout", "a", "--no-layout"]).is_err());
         assert!(parse(&["--check-theme", "a", "--layout", "b"]).is_err());
