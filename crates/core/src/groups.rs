@@ -248,21 +248,24 @@ impl Desktop {
         }
     }
 
-    pub fn arrange_selection(&mut self, kind: Arrangement, allowed: WindowSet) {
+    pub fn can_arrange_selection(&self, kind: Arrangement, allowed: WindowSet) -> bool {
         let selected = self.selection();
         if selected.is_empty() || selected.intersection(allowed) != selected {
-            return;
+            return false;
         }
-        // More than six minimum-sized shells cannot fit this desk's 2x3
-        // tile grid without overlap. Reject the tile transaction intact.
-        if kind == Arrangement::Tile && selected.len() > 6 { return; }
+        // Reject the whole transaction when any window would violate its
+        // size contract, or the grid cannot fit the minimum-sized shells.
+        if kind == Arrangement::Tile && selected.len() > 6 { return false; }
+        self.order.into_iter().filter(|&id| selected.contains(id)).enumerate()
+            .all(|(i, id)| self.size_limits(id).accepts(arrangement_pose(kind, i, selected.len())))
+    }
+
+    pub fn arrange_selection(&mut self, kind: Arrangement, allowed: WindowSet) {
+        if !self.can_arrange_selection(kind, allowed) { return; }
+        let selected = self.selection();
         // Back-to-front order makes cascaded title bars deterministic.
         let order = self.order;
-        for (i, id) in order
-            .into_iter()
-            .filter(|&id| selected.contains(id))
-            .enumerate()
-        {
+        for (i, id) in order.into_iter().filter(|&id| selected.contains(id)).enumerate() {
             self.set_pose(id, arrangement_pose(kind, i, selected.len()));
         }
     }

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise actual independent Rust children using the WYM4/WYAP/3 wire protocol.
+"""Exercise actual independent Rust children using the WYM5/WYAP/3 wire protocol.
 
 Display-free and cross-platform. Not graphical or physical-GPU evidence.
 """
@@ -18,10 +18,40 @@ ENVELOPE = struct.Struct('<4sII')
 PRIMARY = 1
 MAX_AUXILIARY = 4
 SIZES = {(480, 280), (960, 560)}
+MAX_TITLE = 20
+DEFAULT_METADATA = {'title': 'Application', 'icon': [0] * 8, 'limits': [75, 155, 55, 155]}
+
+
+def metadata_bytes(metadata):
+    if metadata is None:
+        return b'\0'
+    title = metadata['title'].encode('ascii')
+    return bytes([len(title)]) + title + bytes(metadata['icon']) + bytes(metadata['limits'])
+
+
+def decode_metadata(blob, offset):
+    if offset >= len(blob):
+        raise RuntimeError('Missing metadata marker')
+    n = blob[offset]
+    offset += 1
+    if n == 0:
+        return None, offset
+    if n > MAX_TITLE or len(blob) - offset < n + 12:
+        raise RuntimeError('Oversized or truncated window metadata')
+    title = blob[offset:offset + n]
+    allowed = b'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 -'
+    if title.strip() != title or any(c not in allowed for c in title):
+        raise RuntimeError('Invalid title characters')
+    icon = list(blob[offset + n:offset + n + 8])
+    limits = list(blob[offset + n + 8:offset + n + 12])
+    wmin, wmax, hmin, hmax = limits
+    if not (75 <= wmin <= wmax <= 155 and 55 <= hmin <= hmax <= 155):
+        raise RuntimeError('Invalid window size constraints')
+    return {'title': title.decode('ascii'), 'icon': icon, 'limits': limits}, offset + n + 12
 
 
 def command(seq, kind, x=0, y=0, surface=PRIMARY):
-    return ENVELOPE.pack(b'WYM4', surface, 0) + struct.pack('<4sBBHIii', b'WYAP', 3, kind, 0, seq, x, y)
+    return ENVELOPE.pack(b'WYM5', surface, 0) + struct.pack('<4sBBHIii', b'WYAP', 3, kind, 0, seq, x, y)
 
 
 def configure(seq, density=1, surface=PRIMARY):
@@ -32,21 +62,32 @@ def frames(blob, commands, allow_auxiliary=True):
     """Independent decoder: each surface owns its baseline, IDs never repeat."""
     offset = 0
     live = {PRIMARY: (None, None)}
+    parents, descriptions = {}, {}
     highest = PRIMARY
     for seq, cmd in enumerate(commands, 1):
-        if len(blob) - offset < ENVELOPE.size + HEADER.size:
+        if len(blob) - offset < ENVELOPE.size + 1 + HEADER.size:
             raise RuntimeError('Truncated native reply header')
         envelope, surface, opened = ENVELOPE.unpack_from(blob, offset)
         cmd_magic, target, reserved = ENVELOPE.unpack_from(cmd)
-        if envelope != b'WYM4' or cmd_magic != b'WYM4' or reserved != 0 or surface != target or target not in live:
+        if envelope != b'WYM5' or cmd_magic != b'WYM5' or reserved != 0 or surface != target or target not in live:
             raise RuntimeError('Invalid or retired surface identity')
         offset += ENVELOPE.size
+        metadata, offset = decode_metadata(blob, offset)
+        if len(blob) - offset < HEADER.size:
+            raise RuntimeError('Truncated frame header')
         magic, version, kind, reserved, reply_seq, w, h, x, y, rw, rh, length = HEADER.unpack_from(blob, offset)
         if (magic, version, reserved, reply_seq) != (b'WYAP', 3, 0, seq) or (w, h) not in SIZES:
             raise RuntimeError('Invalid reply header or dimensions')
         previous, size = live[surface]
         op = cmd[ENVELOPE.size + 5]
         closing = op == 7
+        parent = parents.get(surface)
+        if (op == 6) != (metadata is not None):
+            raise RuntimeError('Missing or unsolicited metadata')
+        if metadata is not None and surface in descriptions and descriptions[surface] != metadata:
+            raise RuntimeError('Metadata changed during surface lifetime')
+        if closing and surface in parents.values():
+            raise RuntimeError('Retire descendants first')
         if closing:
             if surface == PRIMARY or opened or kind != 130 or (w, h) != (size or (WIDTH, HEIGHT)):
                 raise RuntimeError('Invalid close acknowledgement')
@@ -76,7 +117,11 @@ def frames(blob, commands, allow_auxiliary=True):
         offset += length
         if closing:
             del live[surface]
+            parents.pop(surface, None)
+            descriptions.pop(surface, None)
         else:
+            if metadata is not None:
+                descriptions[surface] = metadata
             if kind == 128:
                 previous = bytearray(payload)
                 size = w, h
@@ -88,10 +133,11 @@ def frames(blob, commands, allow_auxiliary=True):
             live[surface] = previous, size
         if opened:
             live[opened] = None, None
+            parents[opened] = surface
             highest = opened
         yield bytes(previous) if previous is not None and not closing else b'', {
             'seq': seq, 'surface': surface, 'opened': opened or None,
-            'closed': closing, 'size': [w, h], 'kind': kind, 'payloadBytes': length}
+            'closed': closing, 'parent': parent, 'metadata': metadata, 'size': [w, h], 'kind': kind, 'payloadBytes': length}
     if offset != len(blob):
         raise RuntimeError('Unexpected extra native reply data')
 
@@ -124,7 +170,9 @@ def smoke(directory):
                         command(18, 5, 140, 142), command(19, 7, surface=3),
                         command(20, 5, 140, 142), configure(21, surface=6),
                         command(22, 1, surface=2), command(23, 1, surface=4),
-                        command(24, 1, surface=5), command(25, 1, surface=6)]
+                        command(24, 1, surface=5), command(25, 1, surface=6),
+                        command(26, 7, surface=4), command(27, 5, 140, 142, surface=2),
+                        configure(28, surface=7), command(29, 7, surface=7), command(30, 7, surface=2)]
         mine_commands = [configure(1), command(2, 5, 338, 256), command(3, 1), configure(4, 2),
                          command(5, 4, 138, 56), configure(6), command(7, 4, 418, 25),
                          command(8, 4, 418, 249), configure(9, 2, surface=2),
@@ -147,6 +195,16 @@ def smoke(directory):
             metrics.append([m for _, m in decoded])
         e, m = results
         em, mm = metrics
+        for records, name, popup, index in ((em, 'Xeyes', 'Xeyes About', 10), (mm, 'Minesweeper', 'Mine Help', 8)):
+            primary_meta = records[0]['metadata']
+            auxiliary_meta = records[index]['metadata']
+            if (primary_meta['title'] != name or auxiliary_meta['title'] != popup or
+                not any(primary_meta['icon']) or auxiliary_meta['limits'] != [90, 135, 80, 130] or
+                records[index]['parent'] != PRIMARY):
+                raise RuntimeError('Application-supplied metadata not preserved')
+        if (em[26]['opened'] != 7 or em[27]['parent'] != 2 or
+            not em[28]['closed'] or not em[29]['closed']):
+            raise RuntimeError('Nested About hierarchy did not retire leaf first')
         if e[0] == e[1] or e[1] != e[2] or e[2] == e[3] or e[0] != e[4] or e[5] == e[6] or e[5] != e[7] or e[7] != e[8]:
             raise RuntimeError('Xeyes failed to follow pointer or recenter at both resolutions')
         if em[1]['kind'] != 129 or not 0 < em[1]['payloadBytes'] < FRAME_BYTES or em[2]['kind'] != 130:
@@ -190,7 +248,7 @@ def smoke(directory):
             raise RuntimeError('Focus loss failed to clear keyboard mode or ignored input')
         return {'viewerIndependent': True, 'childPids': [eyes.pid, mines.pid],
                 'frameHashes': [[hashlib.sha256(f).hexdigest() for f in fs] for fs in results],
-                'wireUpdates': metrics, 'protocolVersion': 3, 'surfaceProtocolVersion': 4,
+                'wireUpdates': metrics, 'protocolVersion': 3, 'surfaceProtocolVersion': 5,
                 'cleanEofExit': True, 'renderedDesktopQualified': False}
     finally:
         for proc in (eyes, mines):

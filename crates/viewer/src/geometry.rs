@@ -5,6 +5,27 @@ use bevy::{asset::RenderAssetUsages, prelude::*, render::render_resource::Primit
 fn glyph(c: char) -> [u8; 7] {
     match c {
         'A' => [14, 17, 17, 31, 17, 17, 17],
+        'B' => [30, 17, 17, 30, 17, 17, 30],
+        'C' => [14, 17, 16, 16, 16, 17, 14],
+        'D' => [30, 17, 17, 17, 17, 17, 30],
+        'G' => [14, 17, 16, 23, 17, 17, 14],
+        'H' => [17, 17, 17, 31, 17, 17, 17],
+        'J' => [7, 2, 2, 2, 18, 18, 12],
+        'K' => [17, 18, 20, 24, 20, 18, 17],
+        'Q' => [14, 17, 17, 17, 21, 18, 13],
+        'U' => [17, 17, 17, 17, 17, 17, 14],
+        'V' => [17, 17, 17, 17, 17, 10, 4],
+        'Z' => [31, 1, 2, 4, 8, 16, 31],
+        '0' => [14, 17, 19, 21, 25, 17, 14],
+        '1' => [4, 12, 4, 4, 4, 4, 14],
+        '2' => [14, 17, 1, 2, 4, 8, 31],
+        '3' => [30, 1, 1, 14, 1, 1, 30],
+        '4' => [2, 6, 10, 18, 31, 2, 2],
+        '5' => [31, 16, 16, 30, 1, 1, 30],
+        '6' => [14, 16, 16, 30, 17, 17, 14],
+        '7' => [31, 1, 2, 4, 8, 8, 8],
+        '8' => [14, 17, 17, 14, 17, 17, 14],
+        '9' => [14, 17, 17, 15, 1, 1, 14],
         'E' => [31, 16, 16, 30, 16, 16, 31],
         'F' => [31, 16, 16, 30, 16, 16, 16],
         'I' => [31, 4, 4, 4, 4, 4, 31],
@@ -62,11 +83,32 @@ fn block(
 }
 
 pub fn lettering(text: &str, pixel: f32, depth: f32) -> Mesh {
+    label_mesh(text, [0; 8], pixel, depth)
+}
+
+/// Bounded app-supplied monochrome icon and extruded title in one mesh.
+/// Shrink glyph pitch to fit fixed chrome, not the title bar hitbox.
+pub fn window_badge(text: &str, icon: [u8; 8], max_width: f32, pixel: f32, depth: f32) -> Mesh {
+    let cells = text.len().saturating_mul(6).saturating_sub(1) + if icon == [0; 8] { 0 } else { 10 };
+    label_mesh(text, icon, pixel.min(max_width / cells.max(1) as f32), depth)
+}
+
+fn label_mesh(text: &str, icon: [u8; 8], pixel: f32, depth: f32) -> Mesh {
     let mut positions = Vec::new();
     let mut normals = Vec::new();
     let mut uvs = Vec::new();
     let count = text.chars().count();
-    let left = -((count.saturating_mul(6).saturating_sub(1)) as f32) * pixel / 2.;
+    let prefix = if icon == [0; 8] { 0 } else { 10 };
+    let left = -((count.saturating_mul(6).saturating_sub(1) + prefix) as f32) * pixel / 2.;
+    for (row, bits) in icon.into_iter().enumerate() {
+        for column in 0..8 {
+            if bits & (1 << (7 - column)) != 0 {
+                block(&mut positions, &mut normals, &mut uvs,
+                    Vec3::new(left + (column as f32 + 0.5) * pixel, (3.5 - row as f32) * pixel, 0.),
+                    Vec3::new(pixel * 0.47, pixel * 0.47, depth / 2.));
+            }
+        }
+    }
     for (i, c) in text.chars().enumerate() {
         for (row, bits) in glyph(c.to_ascii_uppercase()).into_iter().enumerate() {
             for column in 0..5 {
@@ -78,7 +120,7 @@ pub fn lettering(text: &str, pixel: f32, depth: f32) -> Mesh {
                     &mut normals,
                     &mut uvs,
                     Vec3::new(
-                        left + (i * 6 + column) as f32 * pixel + pixel / 2.,
+                        left + (prefix + i * 6 + column) as f32 * pixel + pixel / 2.,
                         (3. - row as f32) * pixel,
                         0.,
                     ),
@@ -146,6 +188,17 @@ pub fn sliced_cuboid(
 mod tests {
     use super::*;
     use wyndlet_core::nine_slice::{Borders, NineSlice, SliceMode};
+
+    #[test]
+    fn supported_title_glyphs_and_icon_are_nonempty() {
+        for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-".chars() {
+            assert!(glyph(c).iter().any(|&row| row != 0));
+        }
+        let title = "Minesweeper Help";
+        let plain = window_badge(title, [0; 8], 1.42, 0.020, 0.028);
+        let icon = window_badge(title, [0xff; 8], 1.42, 0.020, 0.028);
+        assert_eq!(icon.count_vertices(), plain.count_vertices() + 64 * 36);
+    }
 
     #[test]
     fn all_six_faces_accept_thin_and_large_shells() {

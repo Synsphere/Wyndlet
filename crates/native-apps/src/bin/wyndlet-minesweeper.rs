@@ -299,7 +299,11 @@ fn help(surface: u32, resolution: Resolution, pixels: &mut [u8]) {
 fn main() -> std::io::Result<()> {
     let seed = SystemTime::now().duration_since(UNIX_EPOCH).map_or(1, |t| t.as_nanos() as u64) ^ u64::from(std::process::id());
     let mut game = Game::new(seed);
-    serve_multi(|surface, input, resolution, pixels| {
+    serve_multi(|surface| wyndlet_surface::metadata::Metadata {
+        title: if surface == PRIMARY { "Minesweeper" } else { "Mine Help" }.into(),
+        icon: [0x18, 0x5A, 0x3C, 0xFF, 0xFF, 0x3C, 0x5A, 0x18],
+        limits: if surface == PRIMARY { [75, 155, 55, 155] } else { [90, 135, 80, 130] },
+    }, |surface, input, resolution, pixels| {
         if surface != PRIMARY {
             help(surface, resolution, pixels);
             return false;

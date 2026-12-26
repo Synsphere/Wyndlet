@@ -109,6 +109,32 @@ pub const MIN_HEIGHT_SCALE: f32 = 0.55;
 pub const MAX_SCALE: f32 = 1.55;
 const SURFACE_ASPECT: f32 = 960.0 / 560.0;
 
+/// Application-declared limits for the *normal* physical shell. The desktop's
+/// separate maximised presentation is deliberately exempt. Percent units keep
+/// the protocol and layout model independent of a renderer or pixel density.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SizeLimits([u8; 4]);
+impl Default for SizeLimits {
+    fn default() -> Self { Self([75, 155, 55, 155]) }
+}
+impl SizeLimits {
+    pub fn new(values: [u8; 4]) -> Option<Self> {
+        let [min_w, max_w, min_h, max_h] = values;
+        (min_w >= 75 && max_w <= 155 && min_w <= max_w
+            && min_h >= 55 && max_h <= 155 && min_h <= max_h).then_some(Self(values))
+    }
+    pub fn percentages(self) -> [u8; 4] { self.0 }
+    fn scales(self) -> [f32; 4] { self.0.map(|p| f32::from(p) / 100.0) }
+    pub fn constrain(self, pose: Pose) -> Pose {
+        let mut pose = pose.constrained();
+        let [min_w, max_w, min_h, max_h] = self.scales();
+        pose.width_scale = pose.width_scale.clamp(min_w, max_w);
+        pose.height_scale = pose.height_scale.clamp(min_h, max_h);
+        pose
+    }
+    pub fn accepts(self, pose: Pose) -> bool { self.constrain(pose) == pose }
+}
+
 impl Pose {
     pub fn constrained(mut self) -> Self {
         if ![
@@ -137,7 +163,12 @@ impl Pose {
     /// own right/down axes. Aspect lock preserves the starting shell ratio,
     /// including when either axis reaches its size limit.
     pub fn resized(self, right: f32, down: f32, lock_aspect: bool) -> Self {
-        let mut pose = self.constrained();
+        self.resized_with_limits(right, down, lock_aspect, SizeLimits::default())
+    }
+
+    pub fn resized_with_limits(self, right: f32, down: f32, lock_aspect: bool, limits: SizeLimits) -> Self {
+        let mut pose = limits.constrain(self);
+        let [min_w, max_w, min_h, max_h] = limits.scales();
         if !right.is_finite() || !down.is_finite() {
             return pose;
         }
@@ -153,14 +184,14 @@ impl Pose {
             } else {
                 y_change
             };
-            let min = (MIN_WIDTH_SCALE / w).max(MIN_HEIGHT_SCALE / h);
-            let max = (MAX_SCALE / w).min(MAX_SCALE / h);
+            let min = (min_w / w).max(min_h / h);
+            let max = (max_w / w).min(max_h / h);
             let factor = (1.0 + change).clamp(min, max);
             pose.width_scale = w * factor;
             pose.height_scale = h * factor;
         } else {
-            pose.width_scale = (w + dx).clamp(MIN_WIDTH_SCALE, MAX_SCALE);
-            pose.height_scale = (h + dy).clamp(MIN_HEIGHT_SCALE, MAX_SCALE);
+            pose.width_scale = (w + dx).clamp(min_w, max_w);
+            pose.height_scale = (h + dy).clamp(min_h, max_h);
         }
         pose
     }
@@ -264,6 +295,9 @@ pub struct Desktop {
     docking: [Option<(DockSlot, Pose)>; APP_COUNT],
     selection: WindowSet,
     groups: [WindowSet; APP_COUNT],
+    // Connection-local policy; never durable layout data.
+    titles: [Option<String>; APP_COUNT],
+    limits: [SizeLimits; APP_COUNT],
 }
 impl Default for Desktop {
     fn default() -> Self {
@@ -302,6 +336,8 @@ impl Default for Desktop {
             docking: [None; APP_COUNT],
             selection: WindowSet::default(),
             groups: [WindowSet::default(); APP_COUNT],
+            titles: std::array::from_fn(|_| None),
+            limits: [SizeLimits::default(); APP_COUNT],
         }
     }
 }
@@ -321,6 +357,24 @@ impl Desktop {
 
     pub fn window(&self, id: AppId) -> WindowState {
         self.windows[id.index()]
+    }
+    pub fn title(&self, id: AppId) -> &str {
+        self.titles[id.index()].as_deref().unwrap_or(id.title())
+    }
+    pub fn size_limits(&self, id: AppId) -> SizeLimits { self.limits[id.index()] }
+    pub fn set_window_metadata(&mut self, id: AppId, title: String, limits: SizeLimits) {
+        let index = id.index();
+        self.titles[index] = Some(title);
+        self.limits[index] = limits;
+        let pose = limits.constrain(self.windows[index].pose);
+        if let Some((slot, original)) = self.docking[index] {
+            self.docking[index] = limits.accepts(slot.pose()).then_some((slot, limits.constrain(original)));
+        }
+        self.windows[index].pose = pose;
+    }
+    pub fn clear_window_metadata(&mut self, id: AppId) {
+        self.titles[id.index()] = None;
+        self.limits[id.index()] = SizeLimits::default();
     }
     pub fn focused(&self) -> Option<AppId> {
         self.focused
@@ -372,7 +426,7 @@ impl Desktop {
     }
     pub fn set_pose(&mut self, id: AppId, pose: Pose) {
         if self.window(id).mode == Mode::Normal {
-            let pose = pose.constrained();
+            let pose = self.size_limits(id).constrain(pose);
             if self.windows[id.index()].pose != pose {
                 self.windows[id.index()].pose = pose;
                 self.docking[id.index()] = None;
@@ -389,6 +443,7 @@ impl Desktop {
             self.undock(id);
             return;
         }
+        if !self.size_limits(id).accepts(slot.pose()) { return; }
         let original = self.docking[id.index()].map_or(self.window(id).pose, |(_, pose)| pose);
         self.docking[id.index()] = Some((slot, original));
         self.windows[id.index()].pose = slot.pose();
@@ -398,7 +453,7 @@ impl Desktop {
     pub fn undock(&mut self, id: AppId) {
         if self.window(id).mode == Mode::Normal && self.presented(id) {
             if let Some((_, original)) = self.docking[id.index()].take() {
-                self.windows[id.index()].pose = original;
+                self.windows[id.index()].pose = self.size_limits(id).constrain(original);
             }
         }
     }
@@ -449,6 +504,7 @@ impl Desktop {
     /// Retire a transient shell, including its docking and group membership.
     pub fn close_auxiliary(&mut self, id: AppId) {
         if !id.is_auxiliary() { return; }
+        self.clear_window_metadata(id);
         self.windows[id.index()] = Desktop::default().window(id);
         self.docking[id.index()] = None;
         for (index, group) in self.groups.iter_mut().enumerate() {
@@ -848,5 +904,39 @@ mod auxiliary_tests {
         assert!(model.open_auxiliary(first));
         model.close_all_auxiliary();
         assert!(AppId::AUXILIARY.into_iter().all(|id| model.window(id).mode == Mode::Closed));
+    }
+}
+
+#[cfg(test)]
+mod metadata_tests {
+    use super::*;
+    #[test]
+    fn normal_geometry_respects_policy_and_aspect_lock() {
+        let mut desktop = Desktop::native_demo();
+        let id = AppId::Auxiliary1;
+        assert!(desktop.open_auxiliary(id));
+        let limits = SizeLimits::new([90, 135, 80, 130]).unwrap();
+        desktop.set_window_metadata(id, "Mine Help".into(), limits);
+        assert_eq!(desktop.title(id), "Mine Help");
+        let pose = desktop.window(id).pose;
+        let max = pose.resized_with_limits(100., 100., true, limits);
+        assert!((max.width_scale - 1.3).abs() < 1e-6);
+        assert!((max.height_scale - max.width_scale).abs() < 1e-6);
+        desktop.set_pose(id, Pose { width_scale: 1.55, height_scale: 0.55, ..pose });
+        assert_eq!(desktop.window(id).pose.width_scale, 1.35);
+        assert_eq!(desktop.window(id).pose.height_scale, 0.80);
+        let before = desktop.window(id).pose;
+        desktop.set_window_metadata(id, "Fixed".into(), SizeLimits::new([135,135,80,80]).unwrap());
+        desktop.dock(id, DockSlot::Left);
+        assert_eq!(desktop.docked_slot(id), None);
+        assert_eq!(desktop.window(id).pose, before);
+        desktop.select_single(id);
+        let all = WindowSet::from_filter(|_| true);
+        assert!(!desktop.can_arrange_selection(groups::Arrangement::Tile, all));
+        desktop.arrange_selection(groups::Arrangement::Tile, all);
+        assert_eq!(desktop.window(id).pose, before);
+        desktop.close_auxiliary(id);
+        assert_eq!(desktop.title(id), id.title());
+        assert_eq!(desktop.size_limits(id), SizeLimits::default());
     }
 }

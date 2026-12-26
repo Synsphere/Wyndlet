@@ -22,7 +22,8 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
-use wyndlet_core::{APP_COUNT, AppId, Desktop, Mode, groups::WindowSet, surface_pixel};
+use wyndlet_core::{APP_COUNT, AppId, Desktop, Mode, SizeLimits, groups::WindowSet, surface_pixel};
+use wyndlet_surface::metadata::Metadata;
 use wyndlet_surface::{Frame, HEIGHT, Input, Resolution, Update, WIDTH, multiplex::{PRIMARY, Reply as SurfaceReply, Request, SurfaceBook, SurfaceId, read_reply, write_request}};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -31,6 +32,33 @@ const MAX_CLICKS: usize = 32;
 
 #[derive(Component)]
 pub(crate) struct NativeTexture(pub AppId, pub Handle<Image>);
+
+#[derive(Component)]
+pub(crate) struct NativeLabel {
+    app: AppId,
+    dock: bool,
+    rendered: Option<Metadata>,
+}
+impl NativeLabel {
+    pub(crate) fn new(app: AppId, dock: bool) -> Self { Self { app, dock, rendered: None } }
+}
+
+pub(crate) fn sync_labels(apps: Res<NativeApps>, mut labels: Query<(&mut NativeLabel, &Mesh3d)>, mut meshes: ResMut<Assets<Mesh>>) {
+    for (mut label, mesh) in &mut labels {
+        let metadata = apps.metadata(label.app);
+        if label.rendered.as_ref() == metadata { continue; }
+        let new_mesh = if let Some(metadata) = metadata {
+            crate::geometry::window_badge(&metadata.title, metadata.icon, if label.dock { 1.42 } else { 1.64 },
+                if label.dock { 0.020 } else { 0.023 }, 0.028)
+        } else {
+            crate::geometry::lettering(label.app.title(), if label.dock { 0.020 } else { 0.023 }, 0.028)
+        };
+        if let Some(mut existing) = meshes.get_mut(&mesh.0) {
+            *existing = new_mesh;
+            label.rendered = metadata.cloned();
+        }
+    }
+}
 
 pub(crate) fn placeholder(failed: bool) -> Image {
     let colour = if failed {
@@ -285,6 +313,7 @@ enum ImageChange {
 // command per process. Never merge or discard a delta across surface IDs.
 #[derive(Default)]
 struct SurfaceState {
+    metadata: Option<Metadata>,
     seq: u32,
     clicks: VecDeque<Input>,
     pointer: Option<Input>,
@@ -360,6 +389,7 @@ struct Slot {
 // `None` means the announcement was valid, but no shell was available.
 // It still needs a CloseSurface acknowledgement to retire the wire ID.
 struct Auxiliary {
+    parent: SurfaceId,
     shell: Option<AppId>,
     state: SurfaceState,
 }
@@ -388,8 +418,24 @@ impl Slot {
     fn fail(&mut self, app: AppId, error: &str, model: &mut Desktop) {
         eprintln!("Wyndlet {app:?}: {error}");
         self.close_bound(model);
+        model.clear_window_metadata(app);
         self.stop();
         self.failed = true;
+    }
+
+    // IDs increase at announcement, so visiting them in ascending order
+    // propagates closure to every descendant in a single bounded pass.
+    fn close_descendants(&self, model: &mut Desktop) {
+        for aux in self.auxiliary.values() {
+            let parent_closed = aux.parent != PRIMARY && self.auxiliary.get(&aux.parent)
+                .and_then(|parent| parent.shell)
+                .is_none_or(|shell| model.window(shell).mode == Mode::Closed);
+            if parent_closed {
+                if let Some(shell) = aux.shell {
+                    if model.window(shell).mode != Mode::Closed { model.close_auxiliary(shell); }
+                }
+            }
+        }
     }
 
     fn state_mut(&mut self, surface: SurfaceId) -> Option<&mut SurfaceState> {
@@ -402,6 +448,7 @@ impl Slot {
         let mode = model.window(app).mode;
         if mode == Mode::Closed && (!self.stopped || self.failed) {
             self.close_bound(model);
+            model.clear_window_metadata(app);
             self.stop();
             self.failed = false;
         }
@@ -446,20 +493,35 @@ impl Slot {
                     let Some(state) = self.state_mut(reply.surface) else {
                         failure = Some("unbound auxiliary reply".into()); break;
                     };
+                    if let Some(metadata) = reply.metadata {
+                        if state.metadata.is_none() {
+                            if let Some(target) = target.filter(|&id| model.window(id).mode != Mode::Closed) {
+                                // Supervisor already validated the metadata. Never allow a
+                                // child to expand the desktop's geometry safety limits.
+                                let Some(limits) = SizeLimits::new(metadata.limits) else {
+                                    failure = Some("invalid size limits".into()); break;
+                                };
+                                model.set_window_metadata(target, metadata.title.clone(), limits);
+                            }
+                            state.metadata = Some(metadata);
+                        }
+                    }
                     if let Some(change) = state.observe(reply.frame) {
                         if let Some(target) = target { changes.push((target, change)); }
                     }
                     if let Some(id) = reply.opened {
                         // A shared allocator, independent of process or wire ID.
                         // Denial is a normal retirement, not a process failure.
-                        let shell = free.iter().next().filter(|&shell| model.open_auxiliary(shell));
+                        let shell = target.filter(|&parent| model.window(parent).mode != Mode::Closed)
+                            .and_then(|_| free.iter().next())
+                            .filter(|&shell| model.open_auxiliary(shell));
                         if let Some(shell) = shell {
                             *free = free.without(shell);
                             changes.push((shell, ImageChange::Clear(false)));
                         } else {
                             self.denied = self.denied.saturating_add(1);
                         }
-                        self.auxiliary.insert(id, Auxiliary { shell, state: SurfaceState::default() });
+                        self.auxiliary.insert(id, Auxiliary { parent: reply.surface, shell, state: SurfaceState::default() });
                     }
                 }
                 Ok(Reply::Failed(error)) => { failure = Some(error); break; }
@@ -472,10 +534,11 @@ impl Slot {
             changes.push((app, ImageChange::Clear(true)));
             return changes;
         }
+        self.close_descendants(model);
         if self.inflight.is_some() { return changes; }
         // Give every live surface a turn even when the primary continuously
         // emits gaze/input events. Close acknowledgements have first priority.
-        let closing = self.auxiliary.iter().find(|(_, aux)| {
+        let closing = self.auxiliary.iter().rev().find(|(_, aux)| {
             aux.shell.is_none_or(|shell| model.window(shell).mode == Mode::Closed)
         }).map(|(&id, _)| Request { surface: id, input: Input::CloseSurface });
         let request = closing.or_else(|| {
@@ -547,6 +610,26 @@ impl NativeApps {
         self.0[owner].state_mut(id)
     }
 
+    pub(crate) fn metadata(&self, app: AppId) -> Option<&Metadata> {
+        let (owner, id) = self.binding(app)?;
+        let slot = &self.0[owner];
+        if id == PRIMARY { slot.primary.metadata.as_ref() }
+        else { slot.auxiliary.get(&id)?.state.metadata.as_ref() }
+    }
+
+    pub(crate) fn metadata_report(&self) -> [Option<MetadataReport<'_>>; APP_COUNT] {
+        std::array::from_fn(|index| {
+            let app = AppId::ALL[index];
+            let metadata = self.metadata(app)?;
+            let (owner, id) = self.binding(app)?;
+            let parent = self.0[owner].auxiliary.get(&id).map(|aux| aux.parent);
+            let parent_shell = parent.and_then(|p| if p == PRIMARY { Some(AppId::NATIVE[owner]) }
+                else { self.0[owner].auxiliary.get(&p)?.shell });
+            Some(MetadataReport { title: &metadata.title, icon: metadata.icon, limits: metadata.limits,
+                parent: parent_shell.map(AppId::index), parent_surface: parent })
+        })
+    }
+
     pub fn key(&self, app: AppId) -> Option<SurfaceKey> {
         let (owner, id) = self.binding(app)?;
         let slot = &self.0[owner];
@@ -614,6 +697,16 @@ impl NativeApps {
         }
         report
     }
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MetadataReport<'a> {
+    title: &'a str,
+    icon: [u8; 8],
+    limits: [u8; 4],
+    parent: Option<usize>,
+    parent_surface: Option<SurfaceId>,
 }
 
 #[derive(serde::Serialize)]
@@ -769,7 +862,7 @@ pub(crate) fn update(
 mod tests {
     use super::*;
     fn auxiliary(shell: AppId) -> Auxiliary {
-        Auxiliary { shell: Some(shell), state: SurfaceState { seq: 3, ..default() } }
+        Auxiliary { parent: PRIMARY, shell: Some(shell), state: SurfaceState { seq: 3, ..default() } }
     }
 
     #[test]
@@ -823,6 +916,24 @@ mod tests {
         assert!(apps.free_shells(&model, &presentation, false).contains(a));
         apps.0[1].close_bound(&mut model);
         assert_eq!(model.window(b).mode, Mode::Closed);
+        assert_eq!(model.window(AppId::Xeyes).mode, Mode::Normal);
+    }
+
+    #[test]
+    fn closing_parent_retires_nested_descendants_but_not_siblings() {
+        let mut apps = NativeApps::default();
+        let mut model = Desktop::native_demo();
+        let [a, b, c, d] = AppId::AUXILIARY;
+        for shell in [a, b, c, d] { assert!(model.open_auxiliary(shell)); }
+        apps.0[0].auxiliary.insert(2, auxiliary(a));
+        apps.0[0].auxiliary.insert(3, Auxiliary { parent: 2, ..auxiliary(b) });
+        apps.0[0].auxiliary.insert(4, Auxiliary { parent: 3, ..auxiliary(c) });
+        apps.0[1].auxiliary.insert(2, auxiliary(d));
+        model.close_auxiliary(a);
+        apps.0[0].close_descendants(&mut model);
+        assert_eq!(model.window(b).mode, Mode::Closed);
+        assert_eq!(model.window(c).mode, Mode::Closed);
+        assert_eq!(model.window(d).mode, Mode::Normal);
         assert_eq!(model.window(AppId::Xeyes).mode, Mode::Normal);
     }
 

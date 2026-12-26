@@ -145,6 +145,8 @@ impl Command {
             Self::Show => !app.is_auxiliary() || model.window(app).mode != Mode::Closed,
             Self::Minimise | Self::Maximise | Self::Close => visible,
             Self::Undock => normal && model.docked_slot(app).is_some(),
+            Self::Dock(slot) => normal && (model.docked_slot(app) == Some(slot) || model.size_limits(app).accepts(slot.pose())),
+            Self::Resize(x, y) => normal && model.window(app).pose != model.window(app).pose.resized_with_limits(f32::from(x) * STEP, f32::from(y) * STEP, false, model.size_limits(app)),
             Self::SelectAll => !allowed
                 .intersection(WindowSet::from_filter(|id| model.selectable(id)))
                 .is_empty(),
@@ -156,8 +158,8 @@ impl Command {
                         .iter()
                         .any(|id| !model.group_members(id).is_empty())
             }
-            Self::Tile => selected_ready && selection.len() <= 6,
-            Self::Cascade => selected_ready,
+            Self::Tile => model.can_arrange_selection(Arrangement::Tile, allowed),
+            Self::Cascade => model.can_arrange_selection(Arrangement::Cascade, allowed),
             _ => normal,
         }
     }
@@ -245,7 +247,7 @@ impl Control {
                 let target = if desk.app == id { "> " } else { "" };
                 format!(
                     "{target}{}\n{:?}{selected}",
-                    id.title(),
+                    model.title(id),
                     model.window(id).mode
                 )
             }
@@ -261,10 +263,10 @@ impl Control {
 
     fn accessible_label(self, desk: &KeyboardDesk, model: &Desktop) -> String {
         match self {
-            Self::Execute(_, cmd) => format!("{} — {}", cmd.label(), desk.app.title()),
+            Self::Execute(_, cmd) => format!("{} — {}", cmd.label(), model.title(desk.app)),
             Self::App(id) => format!(
                 "Choose {}, {:?}{}{}",
-                id.title(),
+                model.title(id),
                 model.window(id).mode,
                 if desk.app == id {
                     ", current target"
@@ -877,7 +879,7 @@ pub(crate) fn sync(
         let pose = model.0.window(desk.app).pose;
         let value = format!(
             "Target: {} | {:?} | Size {:.0}% × {:.0}% | {} selected",
-            desk.app.title(),
+            model.0.title(desk.app),
             model.0.window(desk.app).mode,
             pose.width_scale * 100.0,
             pose.height_scale * 100.0,

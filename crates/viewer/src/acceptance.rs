@@ -193,10 +193,11 @@ pub(crate) fn trace_scene(
     let surfaces = serde_json::to_string(&apps.surface_report()).expect("native surface trace");
     let auxiliary = serde_json::to_string(&apps.auxiliary_report()).expect("auxiliary surface trace");
     let auxiliaries = serde_json::to_string(&apps.auxiliaries_report()).expect("all auxiliary surfaces");
+    let metadata = serde_json::to_string(&apps.metadata_report()).expect("window metadata trace");
     let denied = serde_json::to_string(&apps.denied_report()).expect("denied surface count");
     let app_input = capture.target().map_or(-1, |app| app.index() as i32);
     let line = format!(
-        "{{\"appInput\":{app_input},\"nativeSurfaces\":{surfaces},\"nativeAuxiliary\":{auxiliary},\"nativeAuxiliaries\":{auxiliaries},\"nativeDenied\":{denied},\"nativeApps\":{native},\"deskOpen\":{desk_open},\"deskApp\":{desk_app},\"deskPage\":\"{desk_page}\",\"deskFocus\":{desk_focus},\"focused\":{focused},\"order\":{order:?},\"cameraOrbits\":{orbits:?},\"grabbed\":{grabbed},\"selection\":[{selection}],\"groups\":[{groups}],\"snapGuides\":[{guide_x},{guide_y}],\"pressed\":{pressed},\"hovered\":{hovered},\"depression\":{depression:.5},\"settled\":{settled},\"keyShadows\":{shadows},\"cameraMode\":\"{mode}\",\"cameraTarget\":\"{:?}\",\"cameraTransition\":{},\"cameraFlatten\":{:.5},\"cameraOrbit\":[{:.5},{:.5}],\"cameraZoom\":{:.5},\"windowFocused\":{},\"windows\":[{}],\"points\":{{{}}}}}",
+        "{{\"appInput\":{app_input},\"nativeSurfaces\":{surfaces},\"nativeMetadata\":{metadata},\"nativeAuxiliary\":{auxiliary},\"nativeAuxiliaries\":{auxiliaries},\"nativeDenied\":{denied},\"nativeApps\":{native},\"deskOpen\":{desk_open},\"deskApp\":{desk_app},\"deskPage\":\"{desk_page}\",\"deskFocus\":{desk_focus},\"focused\":{focused},\"order\":{order:?},\"cameraOrbits\":{orbits:?},\"grabbed\":{grabbed},\"selection\":[{selection}],\"groups\":[{groups}],\"snapGuides\":[{guide_x},{guide_y}],\"pressed\":{pressed},\"hovered\":{hovered},\"depression\":{depression:.5},\"settled\":{settled},\"keyShadows\":{shadows},\"cameraMode\":\"{mode}\",\"cameraTarget\":\"{:?}\",\"cameraTransition\":{},\"cameraFlatten\":{:.5},\"cameraOrbit\":[{:.5},{:.5}],\"cameraZoom\":{:.5},\"windowFocused\":{},\"windows\":[{}],\"points\":{{{}}}}}",
         view.target(),
         view.transitioning(),
         view.flatten(),

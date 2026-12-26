@@ -80,6 +80,8 @@ impl Desktop {
             docking: snapshot.docking,
             selection: WindowSet::default(),
             groups: snapshot.groups,
+            titles: std::array::from_fn(|_| None),
+            limits: [crate::SizeLimits::default(); APP_COUNT],
         })
     }
 }

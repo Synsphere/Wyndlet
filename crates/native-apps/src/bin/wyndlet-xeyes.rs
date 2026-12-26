@@ -19,7 +19,11 @@ fn pupil(center: (i32, i32), pointer: Option<(i32, i32)>) -> (i32, i32) {
 
 fn main() -> std::io::Result<()> {
     let mut pointer = None;
-    serve_multi(|surface, input, resolution, pixels| {
+    serve_multi(|surface| wyndlet_surface::metadata::Metadata {
+        title: if surface == PRIMARY { "Xeyes" } else { "Xeyes About" }.into(),
+        icon: [0x00, 0x66, 0x99, 0xBD, 0xBD, 0x99, 0x66, 0x00],
+        limits: if surface == PRIMARY { [75, 155, 55, 155] } else { [90, 135, 80, 130] },
+    }, |surface, input, resolution, pixels| {
         if surface != PRIMARY {
             let mut c = Canvas::new(pixels, resolution);
             c.clear([16, 29, 46]);
@@ -27,8 +31,8 @@ fn main() -> std::io::Result<()> {
             c.text(20, 80, "THIS IS A SECOND SURFACE", 3, [227, 237, 245]);
             c.text(20, 122, "SAME INDEPENDENT XEYES PROCESS", 2, [227, 237, 245]);
             c.text(20, 170, &format!("SURFACE {}", surface), 3, [130, 225, 220]);
-            c.text(20, 244, "CLOSE WITHOUT CLOSING XEYES", 2, [156, 184, 207]);
-            return false;
+            c.text(20, 244, "RIGHT CLICK FOR NESTED ABOUT", 2, [156, 184, 207]);
+            return matches!(input, Input::Right(..) | Input::Text('h' | 'H'));
         }
         match input {
             Input::Pointer(x, y) => pointer = Some((x, y)),

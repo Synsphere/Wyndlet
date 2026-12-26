@@ -141,6 +141,7 @@ enum GrabKind {
     },
     Rotate,
     Resize {
+        limits: wyndlet_core::SizeLimits,
         anchor: Vec3,
         plane_origin: Vec3,
         rotation: Quat,
@@ -272,7 +273,7 @@ fn main() {
                 interact,
                 camera_view::controls,
                 toggle_shadows,
-                native_apps::update,
+                (native_apps::update, native_apps::sync_labels).chain(),
                 presentation::animate_windows,
                 presentation::animate_controls,
                 sync_scene,
@@ -682,6 +683,7 @@ fn setup(
             PieceKind::TitleText,
             geometry,
         );
+        if id.is_native() { commands.entity(title_text).insert(native_apps::NativeLabel::new(id, false)); }
         for (i, part, symbol, name, mat) in [
             (0, Part::Minimise, "-", "Minimise button", &button),
             (1, Part::Maximise, "#", "Maximise button", &button),
@@ -814,6 +816,7 @@ fn setup(
                 0.023
             },
         );
+        if id.is_native() { commands.entity(text).insert(native_apps::NativeLabel::new(id, true)); }
         commands.entity(text).insert(DockPiece {
             app: id,
             rest: Transform::from_xyz(x, y, 0.28),
@@ -1161,6 +1164,7 @@ fn begin_grab(
             + rotation * Vec3::new(0., 0., 0.24);
         resize_plane_point(origin, dir, plane_origin, rotation * Vec3::Z).map(|anchor| {
             GrabKind::Resize {
+                limits: model.size_limits(hit.app),
                 anchor,
                 plane_origin,
                 rotation,
@@ -1203,6 +1207,7 @@ fn drag_pose(grab: Grab, cursor: Vec2, origin: Vec3, dir: Vec3) -> Pose {
             pose.pitch -= delta.y * 0.007;
         }
         GrabKind::Resize {
+            limits,
             anchor,
             plane_origin,
             rotation,
@@ -1210,7 +1215,7 @@ fn drag_pose(grab: Grab, cursor: Vec2, origin: Vec3, dir: Vec3) -> Pose {
         } => {
             if let Some(point) = resize_plane_point(origin, dir, plane_origin, rotation * Vec3::Z) {
                 let local_delta = rotation.inverse() * (point - anchor);
-                pose = pose.resized(local_delta.x, -local_delta.y, lock_aspect);
+                pose = pose.resized_with_limits(local_delta.x, -local_delta.y, lock_aspect, limits);
             }
         }
     }

@@ -903,6 +903,11 @@ class DesktopSmoke:
                            t['settled'] and state_of(t, 6)['presented'] and t['nativeAuxiliary'] is not None and
                            t['nativeAuxiliary'][1] == mines and t['nativeAuxiliary'][2] > 0)
         aux_id = opened['nativeAuxiliary'][0]
+        metadata = opened['nativeMetadata'][6]
+        if (metadata['title'] != 'Mine Help' or metadata['parent'] != 5 or
+            metadata['parentSurface'] != 1 or not any(metadata['icon']) or
+            metadata['limits'] != [90, 135, 80, 130]):
+            raise RuntimeError('Help window metadata was lost')
         self.screenshot('04c-native-auxiliary-open', regions=[content_region(opened, 6)])
         self.burst_drag(6, 'Title', 1, -35, 16)
         self.screenshot('04d-native-auxiliary-moved')
@@ -970,6 +975,38 @@ class DesktopSmoke:
                       t['settled'] and not any(s[0] == slot for s in t['nativeAuxiliaries']))
         focus_shell(5)
         self.screenshot('04h-native-pool-released')
+        nested_parent = open_eye_about(1)['nativeAuxiliaries'][0]
+        parent_slot = nested_parent[0]
+        self.command('keydown', 'Alt_L', 'keydown', 'Shift_L')
+        try:
+            for _ in range(14):
+                width = state_of(self.state(), parent_slot)['pose'][4]
+                if abs(width - 1.35) < .00002:
+                    break
+                self.key('Right')
+                self.wait('native size nudge applied', lambda t: state_of(t, parent_slot)['pose'][4] > width + .00002)
+        finally:
+            self.command('keyup', 'Shift_L', 'keyup', 'Alt_L')
+        self.wait('application resize maximum enforced', lambda t:
+                                t['settled'] and abs(state_of(t, parent_slot)['pose'][4] - 1.35) < .00002)
+        self.screenshot('04i-native-title-icon-size-limit')
+        self.move(self.position(parent_slot, 'Surface'))
+        self.command('mousedown', 3, 'mouseup', 3)
+        nested = self.wait('nested About ready', lambda t:
+                           t['settled'] and len(t['nativeAuxiliaries']) == 2 and
+                           all(row[4] > 0 for row in t['nativeAuxiliaries']))
+        nested_child = next(row for row in nested['nativeAuxiliaries'] if row[0] != parent_slot)
+        metadata = nested['nativeMetadata'][nested_child[0]]
+        if metadata['title'] != 'Xeyes About' or metadata['parent'] != parent_slot or metadata['parentSurface'] != nested_parent[2]:
+            raise RuntimeError('Nested About attached to incorrect parent')
+        self.screenshot('04j-native-nested-about')
+        focus_shell(parent_slot)
+        self.click(parent_slot, 'Close')
+        self.wait('nested About branch retired without stopping either process', lambda t:
+                  t['settled'] and not t['nativeAuxiliaries'] and
+                  t['nativeApps'][0][0] == eyes and t['nativeApps'][1][0] == mines)
+        focus_shell(5)
+        self.screenshot('04k-native-nested-branch-retired')
         # Exercise real projection-driven density negotiation without restarting
         # the child. A flagged/revealed board must survive both density tiers.
         original_size = self.state()['nativeSurfaces'][1]['width']

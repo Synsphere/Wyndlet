@@ -135,3 +135,8 @@ Run the native preview with recording enabled. Capture focused Minesweeper with 
 - [ ] Open four auxiliary shells across both independent native owners, check unique shell indices and correct owner/PID bindings. Deny an excess request without process failure; close a shell and reassign it to the other owner, verifying fresh input identity and texture baseline.
 - [ ] Minimise and restore a live auxiliary; close the primary with several auxiliaries still live, including minimised ones. Verify its peer and that peer’s auxiliary surfaces survive. Crash either owner in the isolated test; verify all its shells retire. Retain real screenshots and MP4 and compare before/after with actual binary and commit identifiers.
 - [ ] Migrate layout profiles 1–3, with no live child surfaces restored. Check the active-only auxiliary dock/keyboard targets, bounded depth and over-capacity tile rejection. See [M3.5](m3-dynamic-shells.md).
+
+### M3.6 application metadata and hierarchy
+
+- [ ] Confirm both native processes declare validated titles/icons and the correct per-window limits in WYM5 Configure replies. Verify mouse and keyboard resize, aspect lock, incompatible docking/arrangement rejection and maximised restore.
+- [ ] Open nested Xeyes About windows, close the intermediate parent, and confirm descendants retire leaf first without stopping either app. Retain real PNGs and MP4 from the native preview as specified in [M3.6](m3-window-metadata.md).

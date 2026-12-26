@@ -2,11 +2,13 @@
 import struct
 import unittest
 
-from native_apps_smoke import ENVELOPE, HEADER, WIDTH, HEIGHT, command, configure, frames, pixel
+from native_apps_smoke import ENVELOPE, HEADER, WIDTH, HEIGHT, command, configure, frames, pixel, metadata_bytes, DEFAULT_METADATA
 
 
-def packet(seq, kind, w, h, rect, data, surface=1, opened=0):
-    return ENVELOPE.pack(b'WYM4', surface, opened) + HEADER.pack(b'WYAP', 3, kind, 0, seq, w, h, *rect, len(data)) + data
+def packet(seq, kind, w, h, rect, data, surface=1, opened=0, metadata='auto'):
+    if metadata == 'auto':
+        metadata = DEFAULT_METADATA if kind == 128 else None
+    return ENVELOPE.pack(b'WYM5', surface, opened) + metadata_bytes(metadata) + HEADER.pack(b'WYAP', 3, kind, 0, seq, w, h, *rect, len(data)) + data
 
 
 class NativeSurfaceTests(unittest.TestCase):
@@ -44,8 +46,9 @@ class NativeSurfaceTests(unittest.TestCase):
             list(frames(self.full, [command(1, 1)]))
         with self.assertRaises(RuntimeError):
             list(frames(self.full + b'x', [configure(1)]))
-        huge = bytearray(self.full[:ENVELOPE.size + HEADER.size])
-        struct.pack_into('<I', huge, ENVELOPE.size + 36, 0xffffffff)
+        header_offset = ENVELOPE.size + len(metadata_bytes(DEFAULT_METADATA))
+        huge = bytearray(self.full[:header_offset + HEADER.size])
+        struct.pack_into('<I', huge, header_offset + 36, 0xffffffff)
         with self.assertRaises(RuntimeError):
             list(frames(huge, [configure(1)]))
 
@@ -64,7 +67,7 @@ class NativeSurfaceTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             list(frames(wire, inputs, allow_auxiliary=False))
         with self.assertRaises(RuntimeError):
-            list(frames(wire[:-ENVELOPE.size-HEADER.size] + ack(6, opened=2), inputs))
+            list(frames(wire[:-ENVELOPE.size-1-HEADER.size] + ack(6, opened=2), inputs))
         with self.assertRaises(RuntimeError):
             list(frames(self.full + ack(2, surface=2), [configure(1), command(2, 1)]))
 
@@ -96,6 +99,35 @@ class NativeSurfaceTests(unittest.TestCase):
         for cmd in [command(2, 8, 0x28, 0), command(2, 10, 0, -120), command(2, 11, 1)]:
             with self.assertRaises(RuntimeError):
                 list(frames(self.full + ack, [configure(1), cmd]))
+
+    def test_metadata_bounds_and_immutable_per_surface(self):
+        full = lambda seq, meta: packet(seq, 128, WIDTH, HEIGHT, (0, 0, WIDTH, HEIGHT), bytes(WIDTH * HEIGHT * 4), metadata=meta)
+        self.assertEqual(list(frames(self.full, [configure(1)]))[0][1]['metadata'], DEFAULT_METADATA)
+        for invalid in (None, dict(DEFAULT_METADATA, title='A' * 21),
+                        dict(DEFAULT_METADATA, title='bad\ntitle'),
+                        dict(DEFAULT_METADATA, limits=[90, 80, 55, 155]),
+                        dict(DEFAULT_METADATA, limits=[74, 155, 55, 155])):
+            with self.subTest(invalid=invalid):
+                with self.assertRaises(RuntimeError):
+                    list(frames(full(1, invalid), [configure(1)]))
+        with self.assertRaises(RuntimeError):
+            list(frames(self.full + full(2, dict(DEFAULT_METADATA, title='Different')), [configure(1), configure(2)]))
+        with self.assertRaises(RuntimeError):
+            list(frames(self.full + packet(2, 130, WIDTH, HEIGHT, (0, 0, 0, 0), b'', metadata=DEFAULT_METADATA), [configure(1), command(2, 1)]))
+
+    def test_nested_surface_must_retire_children_first(self):
+        def ack(seq, surface=1, opened=0):
+            return packet(seq, 130, WIDTH, HEIGHT, (0, 0, 0, 0), b'', surface, opened)
+        def full(seq, surface):
+            return packet(seq, 128, WIDTH, HEIGHT, (0, 0, WIDTH, HEIGHT), bytes(WIDTH * HEIGHT * 4), surface)
+        inputs = [configure(1), command(2, 5, 1, 1), configure(3, surface=2),
+                  command(4, 5, 1, 1, surface=2), configure(5, surface=3)]
+        wire = self.full + ack(2, opened=2) + full(3, 2) + ack(4, 2, opened=3) + full(5, 3)
+        self.assertEqual(list(frames(wire, inputs))[-1][1]['parent'], 2)
+        with self.assertRaises(RuntimeError):
+            list(frames(wire + ack(6, 2), inputs + [command(6, 7, surface=2)]))
+        decoded = list(frames(wire + ack(6, 3) + ack(7, 2), inputs + [command(6, 7, surface=3), command(7, 7, surface=2)]))
+        self.assertTrue(decoded[-1][1]['closed'])
 
 
 if __name__ == '__main__':
