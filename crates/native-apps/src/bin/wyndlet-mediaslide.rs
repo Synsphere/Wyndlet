@@ -2,7 +2,7 @@
 //! pagination and preview decoding in this independent process. Wyndlet gets
 //! declarative solid nodes, not paths, file handles or application code.
 use std::{ffi::OsString, fs, io::{self, Cursor, Read}, path::{Path, PathBuf}};
-use wyndlet_surface::spatial_ui::{self as wire, Command, Node, Preview, Scene};
+use wyndlet_surface::spatial_ui::{self as wire, Command, Group, Node, Preview, Scene};
 
 const MAX_ENTRIES: usize = 4096;
 const MAX_SCAN: usize = 16384;
@@ -25,6 +25,7 @@ struct Browser {
     selected: Option<usize>,
     page: usize,
     mode: Mode,
+    tilted: bool,
     status: String,
     preview_cache: std::collections::BTreeMap<PathBuf, Option<Preview>>,
 }
@@ -92,7 +93,7 @@ impl Browser {
     fn new(root: PathBuf) -> io::Result<Self> {
         let root = root.canonicalize()?;
         if !root.is_dir() { return Err(invalid("root must be a directory")); }
-        let mut browser = Self { directory: root.clone(), root, entries: Vec::new(), selected: None, page: 0, mode: Mode::Thumbnails, status: String::new(), preview_cache: Default::default() };
+        let mut browser = Self { directory: root.clone(), root, entries: Vec::new(), selected: None, page: 0, mode: Mode::Thumbnails, tilted: false, status: String::new(), preview_cache: Default::default() };
         browser.reload(browser.root.clone())?;
         Ok(browser)
     }
@@ -134,6 +135,7 @@ impl Browser {
             10 | 11 => {
                 if let Some(i) = self.selected { self.select(if id == 10 { i.saturating_sub(1) } else { i.saturating_add(1).min(self.entries.len() - 1) }); }
             }
+            12 if self.mode == Mode::Slide => self.tilted = !self.tilted,
             100..=105 => self.select(self.page * PAGE + (id - 100) as usize),
             _ => {}
         }
@@ -150,9 +152,18 @@ impl Browser {
     }
     fn scene(&mut self, revision: u64) -> Scene {
         fn node(id: u32, rect: [u16;4], title: &str, color: [u8;3], action: bool, depth: u16) -> Node {
-            Node { id, rect, label: label(title, wire::MAX_LABEL), actionable: action, colour: color, depth, elevation: 3, yaw: 0, preview: None }
+            Node { id, parent: 0, rect, label: label(title, wire::MAX_LABEL), actionable: action, colour: color, depth, elevation: 3, yaw: 0, preview: None }
         }
         let mut nodes = Vec::new();
+        let mut groups = Vec::new();
+        let gallery = matches!(self.mode, Mode::Thumbnails | Mode::Slide);
+        if gallery {
+            let tilted = self.mode == Mode::Slide && self.tilted;
+            groups.push(Group { id: 1000, parent: 0,
+                pivot: if self.mode == Mode::Slide {[500,418,35]} else {[500,295,35]},
+                translation: [0,0,if tilted {12} else {0}],
+                angles: [0,if tilted {12} else {0},0] });
+        }
         for (i, mode) in MODES.into_iter().enumerate() {
             nodes.push(node(i as u32 + 1, [10 + i as u16 * 200, 10, 190, 58], ["LIST", "DETAILS", "THUMBNAILS", "SLIDE"][i], if self.mode == mode { ACTIVE } else { CARD }, true, 18));
         }
@@ -185,9 +196,22 @@ impl Browser {
                     card.elevation = 25;
                 }
             }
+            if gallery {
+                // An independently lifted selection is nested under the shared
+                // gallery/filmstrip pose. Group IDs are never action IDs.
+                let id = 1100 + u32::from(i);
+                let [x,y,w,h] = card.rect;
+                groups.push(Group { id, parent: 1000, pivot: [x+w/2,y+h/2,25],
+                    translation: [0,0,if selected {24} else {0}],
+                    // Keep the original node-local yaw; the group adds pitch.
+                    // For selected cards the lift keeps all rear corners clear.
+                    angles: [0,if selected {-6} else {0},0] });
+                card.parent = id;
+            }
             nodes.push(card);
         }
         if self.mode == Mode::Slide {
+            nodes.push(node(12,[10,288,150,62], if self.tilted {"FLAT"} else {"TILT"}, if self.tilted {ACTIVE} else {CARD}, true, 20));
             if let Some(i) = self.selected {
                 let entry = &self.entries[i];
                 let title = format!("{} - {}", label(&entry.name.to_string_lossy(), 35), if entry.directory { "DIR".into() } else { format!("{} B", entry.bytes) });
@@ -202,7 +226,7 @@ impl Browser {
         nodes.push(node(7,[165,480,145,70], "NEXT PAGE", CARD, self.page+1 < self.pages(), 20));
         nodes.push(node(22,[320,480,490,70], &format!("PAGE {}/{} - {}", self.page+1, self.pages(), self.status), DARK, false, 8));
         nodes.push(node(8,[820,480,170,70], "OPEN", ACTIVE, self.selected.is_some(), 30));
-        Scene { revision, nodes }
+        Scene { revision, groups, nodes }
     }
 }
 
@@ -244,10 +268,30 @@ mod tests {
     use super::*;
     #[test]
     fn modes_share_selection_and_all_scenes_are_bounded() {
-        let mut browser = Browser { root: PathBuf::from("root"), directory: PathBuf::from("root"), entries: (0..13).map(|i| Entry {path: PathBuf::from(format!("root/file-{i}.txt")), name: format!("file-{i}.txt").into(), directory: false, bytes: i }).collect(), selected: Some(0), page: 0, mode: Mode::Thumbnails, status: "13 ITEMS".into(), preview_cache: Default::default() };
+        let mut browser = Browser { root: PathBuf::from("root"), directory: PathBuf::from("root"), entries: (0..13).map(|i| Entry {path: PathBuf::from(format!("root/file-{i}.txt")), name: format!("file-{i}.txt").into(), directory: false, bytes: i }).collect(), selected: Some(0), page: 0, mode: Mode::Thumbnails, tilted: false, status: "13 ITEMS".into(), preview_cache: Default::default() };
         browser.activate(7); browser.activate(102);
         assert_eq!(browser.selected, Some(8));
         for mode in 1..=4 { browser.activate(mode); browser.scene(u64::from(mode)).validate().unwrap(); assert_eq!(browser.selected, Some(8)); }
         assert_eq!(browser.page, 1);
     }
+    #[test]
+    fn all_selection_positions_and_tilt_modes_stay_inside_volume() {
+        let mut browser = Browser { root: PathBuf::from("root"), directory: PathBuf::from("root"), entries: (0..13).map(|i| Entry {path: PathBuf::from(format!("root/file-{i}.txt")), name: format!("file-{i}.txt").into(), directory: false, bytes: i }).collect(), selected: Some(0), page: 0, mode: Mode::Thumbnails, tilted: false, status: "13 ITEMS".into(), preview_cache: Default::default() };
+        for mode in MODES {
+            browser.mode = mode;
+            for selected in 0..browser.entries.len() {
+                browser.select(selected);
+                for tilted in [false,true] {
+                    browser.tilted = tilted;
+                    let scene = browser.scene(1);
+                    scene.validate().unwrap();
+                    if matches!(mode, Mode::Thumbnails | Mode::Slide) {
+                        let card = scene.nodes.iter().find(|node| node.id == 100 + (selected % PAGE) as u32).unwrap();
+                        assert!(scene.groups.iter().any(|group| group.id == card.parent && group.parent == 1000 && group.translation[2] == 24));
+                    }
+                }
+            }
+        }
+    }
+
 }

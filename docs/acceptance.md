@@ -161,3 +161,7 @@ Run the native preview with recording enabled. Capture focused Minesweeper with 
 ## M3.10 spatial Cog evidence
 
 See [M3.10 spatial Cogs](m3-spatial-cogs.md) for the independent wire/process test, synthetic directory fixture and real X11 screenshot/recording lane. Treat implementation, CI rendering and hardware acceptance as distinct; no live Syn registration or Xpra qualification is claimed.
+
+## M3.11 spatial scene hierarchy
+
+The same directory-preview lane now clicks TILT, selects a different card in the transformed group, and returns to FLAT. Retain the before/after screenshots and recording; the trace records the app-reported group poses, while actual pointer activation and changed rendered pixels exercise their composition. See [hierarchy contract](m3-spatial-hierarchy.md). Native process and graphics evidence remain separate.

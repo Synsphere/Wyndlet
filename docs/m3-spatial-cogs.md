@@ -2,7 +2,7 @@
 
 **Owner direction, 26 December 2026:** pause the Xpra integration. A Syn Type may have zero or more UI interface tools, each represented by a Cog. Implement the first as a native Rust, genuinely three-dimensional directory browser based on MediaSlide. Each native interface instance continues to run as an independent process.
 
-Status: source candidate; Rust compilation and real rendered evidence are outstanding. The following are source contracts, not a claim of live Syn registration.
+Status: initial M3.10 source contract. The [M3.11 hierarchy extension](m3-spatial-hierarchy.md) supersedes the flat-only scene format for new MediaSlide processes, and the [native reattachment contract](native-launch-recovery.md) supersedes session-only ownership for normal launches. Rust compilation and real rendered evidence for the latest candidate are outstanding. The following are source contracts, not a claim of live Syn registration.
 
 ## Semantic association and execution
 

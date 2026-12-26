@@ -3,12 +3,25 @@ import struct
 import tempfile
 import unittest
 from pathlib import Path
-from spatial_app_smoke import HEAD, NODE, decode, fixture
+from spatial_app_smoke import HEAD, NODE, NODE2, GROUP, decode, fixture, placed_corners
 
 
 def valid_node(id_=1, *, w=100, yaw=0, elevation=0, iw=0, ih=0):
     label = b'CARD'
     return NODE.pack(id_,1,100,100,w,100,20,elevation,yaw,30,40,50,len(label)) + label + struct.pack('<HH',iw,ih) + bytes(iw*ih*4)
+
+
+def group(id_, parent=0, *, pivot=(500,280,40), translation=(0,0,0), angles=(0,0,0)):
+    return GROUP.pack(id_,parent,*pivot,*translation,*angles)
+
+
+def node2(id_=1,parent=0,**kwargs):
+    raw = valid_node(id_,**kwargs)
+    return raw[:4]+struct.pack('<I',parent)+raw[4:]
+
+
+def scene2(groups,nodes):
+    return io.BytesIO(HEAD.pack(b'WYS2',1,len(nodes))+bytes([len(groups)])+b''.join(groups)+b''.join(nodes))
 
 
 class SpatialWireTests(unittest.TestCase):
@@ -22,6 +35,50 @@ class SpatialWireTests(unittest.TestCase):
         for payload, count in [(valid_node()+valid_node(),2),(valid_node(w=999),1),(valid_node(yaw=25),1),(valid_node(iw=257,ih=1),1),(valid_node()[:-1],1)]:
             with self.subTest(count=count, length=len(payload)), self.assertRaises(ValueError):
                 decode(io.BytesIO(HEAD.pack(b'WYS1',1,count)+payload))
+
+    def test_nested_scene_and_composed_corner_oracle(self):
+        data=scene2([group(10,translation=(10,0,0)),group(20,10,translation=(0,0,30))],[node2(parent=20)])
+        revision,nodes,groups=decode(data,with_groups=True)
+        self.assertEqual(revision,1)
+        self.assertEqual(nodes[1]['parent'],20)
+        corners=placed_corners(groups,20,(100,100,100,100),20,0,0)
+        self.assertAlmostEqual(min(p[2] for p in corners),30)
+        self.assertAlmostEqual(min(p[0] for p in corners),-390)
+
+    def test_bad_group_graph_or_world_bounds_rejected(self):
+        cases=[([group(10,20),group(20,10)],[node2(parent=10)]),
+               ([group(10),group(10)],[node2(parent=10)]),
+               ([group(10)],[node2(id_=10)]),
+               ([],[node2(parent=10)]),
+               ([group(10,translation=(0,0,-25))],[node2(parent=10)]),
+               ([group(10,translation=(0,0,129))],[node2(parent=10)]),
+               ([group(i,i-1) for i in range(1,6)],[node2(parent=5)])]
+        for groups,nodes in cases:
+            with self.subTest(groups=len(groups)), self.assertRaises(ValueError):
+                decode(scene2(groups,nodes))
+
+    def test_mediaslide_nested_cards_enclosed_for_every_selection(self):
+        # Independent bound oracle over the layout's six visible positions.
+        for mode in ('thumbnails','slide'):
+            for selection in range(6):
+                for tilt in (False,True):
+                    pitched = tilt and mode == 'slide'
+                    groups = {1000:(0,(500,418 if mode=='slide' else 295,35),(0,0,12 if pitched else 0),(0,12 if pitched else 0,0),1)}
+                    for i in range(6):
+                        chosen = i==selection
+                        if mode=='slide':
+                            rect=(10+i*165,370,155,96)
+                            depth=38 if chosen else 18
+                            elevation=3 if chosen else 25
+                            yaw=0 if chosen else (15 if selection>i else -15)
+                        else:
+                            rect=(10+i%3*330,130+i//3*170,320,160)
+                            depth=45 if chosen else 25
+                            elevation,yaw=3,0
+                        x,y,w,h=rect
+                        groups[1100+i]=(1000,(x+w//2,y+h//2,25),(0,0,24 if chosen else 0),(0,-6 if chosen else 0,0),2)
+                        corners=placed_corners(groups,1100+i,rect,depth,elevation,yaw)
+                        self.assertTrue(all(-500.001<=x<=500.001 and -280.001<=y<=280.001 and -.001<=z<=180.001 for x,y,z in corners), (mode,selection,tilt,i,corners))
 
     def test_fixture_has_real_png(self):
         with tempfile.TemporaryDirectory() as tmp:

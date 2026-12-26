@@ -12,6 +12,8 @@ from pathlib import Path
 
 HEAD = struct.Struct('<4sQB')
 NODE = struct.Struct('<IB6Hb3BB')
+NODE2 = struct.Struct('<IIB6Hb3BB')
+GROUP = struct.Struct('<II3H3h3b')
 CMD = struct.Struct('<4sQI')
 
 
@@ -26,14 +28,64 @@ def exact(stream, size):
     return value
 
 
-def decode(stream):
+def add(a, b):
+    return tuple(x+y for x,y in zip(a,b))
+
+
+def rotate(angles, point):
+    # Independent direct Euler-vector oracle: Rx then Ry then Rz.
+    yaw,pitch,roll = map(math.radians, angles)
+    x,y,z = point
+    y,z = math.cos(pitch)*y-math.sin(pitch)*z, math.sin(pitch)*y+math.cos(pitch)*z
+    x,z = math.cos(yaw)*x+math.sin(yaw)*z, -math.sin(yaw)*x+math.cos(yaw)*z
+    return (math.cos(roll)*x-math.sin(roll)*y, math.sin(roll)*x+math.cos(roll)*y, z)
+
+
+def group_point(groups, group, point):
+    while group:
+        parent,pivot,translation,angles,_ = groups[group]
+        rest = (pivot[0]-500,280-pivot[1],pivot[2])
+        relative = tuple(a-b for a,b in zip(point,rest))
+        point = add(add(rotate(angles,relative),rest),translation)
+        group = parent
+    return point
+
+
+def placed_corners(groups, parent, rect, depth, elevation, yaw):
+    x,y,w,h = rect
+    center = (x+w/2-500,280-y-h/2,elevation+depth/2)
+    return [group_point(groups,parent,add(center,rotate((yaw,0,0),(sx*w/2,sy*h/2,sz*depth/2))))
+            for sx in (-1,1) for sy in (-1,1) for sz in (-1,1)]
+
+
+def decode(stream, *, with_groups=False):
     magic, revision, count = HEAD.unpack(exact(stream, HEAD.size))
-    if magic != b'WYS1' or not revision or not 1 <= count <= 40:
+    if magic not in (b'WYS1',b'WYS2') or not revision or not 1 <= count <= 40:
         raise ValueError('invalid spatial scene header')
+    hierarchical = magic == b'WYS2'
+    groups = {}
+    group_count = exact(stream,1)[0] if hierarchical else 0
+    if group_count > 24:
+        raise ValueError('spatial group budget exceeded')
+    for _ in range(group_count):
+        id_,parent,*values = GROUP.unpack(exact(stream,GROUP.size))
+        pivot,translation,angles = tuple(values[:3]),tuple(values[3:6]),tuple(values[6:])
+        if not id_ or id_ in groups or (parent and parent not in groups):
+            raise ValueError('invalid group topology')
+        level = 1 + (groups[parent][4] if parent else 0)
+        if level > 4 or any(v > cap for v,cap in zip(pivot,(1000,560,180))) or any(abs(v)>128 for v in translation) or any(abs(v)>30 for v in angles):
+            raise ValueError('invalid group transform')
+        groups[id_] = (parent,pivot,translation,angles,level)
     nodes = {}
     budget = 4 * 1024 * 1024
     for _ in range(count):
-        id_, action, x, y, w, h, depth, elevation, yaw, r, g, b, n = NODE.unpack(exact(stream, NODE.size))
+        if hierarchical:
+            id_, parent, action, x, y, w, h, depth, elevation, yaw, r, g, b, n = NODE2.unpack(exact(stream, NODE2.size))
+        else:
+            id_, action, x, y, w, h, depth, elevation, yaw, r, g, b, n = NODE.unpack(exact(stream, NODE.size))
+            parent = 0
+        if id_ in groups or (parent and parent not in groups):
+            raise ValueError('invalid node parent or reused group ID')
         if not id_ or id_ in nodes or action not in (0, 1) or not (10 <= w and x+w <= 1000 and 10 <= h and y+h <= 560 and 0 < depth <= 72 and depth+elevation <= 100 and abs(yaw) <= 25 and n <= 56):
             raise ValueError('invalid spatial node bounds')
         angle = math.radians(yaw)
@@ -42,6 +94,9 @@ def decode(stream):
         cx, cz = x + w/2, elevation + depth/2
         if cx-hx < -.001 or cx+hx > 1000.001 or cz-hz < -.001 or cz+hz > 100.001:
             raise ValueError('turned node out of bounds')
+        for px,py,pz in placed_corners(groups,parent,(x,y,w,h),depth,elevation,yaw):
+            if not (-500.001 <= px <= 500.001 and -280.001 <= py <= 280.001 and -.001 <= pz <= 180.001):
+                raise ValueError('transformed node out of bounds')
         label = exact(stream, n)
         if any(not 32 <= b <= 126 for b in label):
             raise ValueError('invalid spatial label')
@@ -52,8 +107,8 @@ def decode(stream):
                 raise ValueError('invalid preview extent/budget')
             rgba = exact(stream, iw * ih * 4)
             budget -= len(rgba)
-        nodes[id_] = {'action': bool(action), 'rect': (x,y,w,h), 'depth': depth, 'elevation': elevation, 'yaw': yaw, 'label': label.decode('ascii'), 'image': (iw,ih,rgba)}
-    return revision, nodes
+        nodes[id_] = {'parent': parent, 'action': bool(action), 'rect': (x,y,w,h), 'depth': depth, 'elevation': elevation, 'yaw': yaw, 'label': label.decode('ascii'), 'image': (iw,ih,rgba)}
+    return (revision,nodes,groups) if with_groups else (revision,nodes)
 
 
 def png(path):
@@ -78,16 +133,18 @@ def fixture(root):
 def run(binary, root):
     # Initial thumbs, select PNG, slide, list, details, page forward/back,
     # select Album, enter it, go up again. Request revisions are exact.
-    ids = [0,101,4,1,2,7,6,100,8,5]
+    ids = [0,101,4,1,2,7,6,100,8,5,4,12,100,12]
     wire = b''.join(command(i, node) for i, node in enumerate(ids))
     proc = subprocess.run([str(binary), '--root', str(root)], input=wire, capture_output=True, timeout=40, check=True)
     stream = io.BytesIO(proc.stdout)
     scenes = []
+    hierarchies = []
     for expected in range(1,len(ids)+1):
-        revision, nodes = decode(stream)
+        revision, nodes, groups = decode(stream,with_groups=True)
         if revision != expected:
             raise RuntimeError('uncorrelated scene revision')
         scenes.append(nodes)
+        hierarchies.append(groups)
     if stream.read(1):
         raise RuntimeError('unexpected trailing spatial bytes')
     if not scenes[0][101]['image'][2] or not scenes[2][21]['image'][2]:
@@ -100,10 +157,17 @@ def run(binary, root):
         raise RuntimeError('paging or directory navigation failed')
     if scenes[9][20]['label'] != 'ROOT' or scenes[9][5]['action']:
         raise RuntimeError('root boundary failed')
+    # After returning to root, slide -> tilt -> select -> flat. The same
+    # child must emit a nested card with its own lift under the parent pitch.
+    tilted = hierarchies[11]
+    if tilted[1000][3] != (0,12,0) or tilted[1100][0] != 1000 or tilted[1100][2][2] != 24 or scenes[11][100]['parent'] != 1100:
+        raise RuntimeError('missing nested filmstrip pose')
+    if hierarchies[13][1000][3] != (0,0,0):
+        raise RuntimeError('filmstrip did not return to flat pose')
     stale = subprocess.run([str(binary),'--root',str(root)], input=command(0,0)+command(9,101), capture_output=True, timeout=20)
     if stale.returncode == 0:
         raise RuntimeError('stale spatial command accepted')
-    print(f'Independent MediaSlide process: {len(scenes)} valid scenes, image previews, navigation, stale rejection')
+    print(f'Independent MediaSlide process: {len(scenes)} valid scenes, image previews, navigation, nested transforms, stale rejection')
 
 
 if __name__ == '__main__':

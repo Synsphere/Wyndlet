@@ -1,7 +1,8 @@
 //! Bounded declarative 3D content from an admitted independent application.
 //! Coordinates are in a 1000 x 560 logical content volume, with positive Z
 //! toward the viewer. No executable code, arbitrary GPU resources or paths.
-use crate::invalid;
+use crate::{invalid, spatial_graph::{self as graph, Rigid}};
+pub use crate::spatial_graph::Group;
 use std::{collections::BTreeSet, io::{self, Read, Write}};
 
 pub const WIDTH: u16 = 1000;
@@ -29,6 +30,8 @@ impl Preview {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Node {
     pub id: u32,
+    /// Zero is the content root; otherwise a declared transform group.
+    pub parent: u32,
     pub actionable: bool,
     /// Top-left x/y and width/height in logical content coordinates.
     pub rect: [u16; 4],
@@ -41,6 +44,14 @@ pub struct Node {
     pub preview: Option<Preview>,
 }
 impl Node {
+    /// The node solid and its attached faces share this resolved rigid pose.
+    /// Extents are half-sizes in logical units.
+    pub fn placed(&self, parent: Rigid) -> ([f32; 3], Rigid, [f32; 3]) {
+        let [x,y,w,h] = self.rect.map(f32::from);
+        let depth = f32::from(self.depth);
+        let center = graph::canvas_point(x+w/2., y+h/2., f32::from(self.elevation)+depth/2.);
+        (parent.point(center), parent.compose(Rigid::rotation([self.yaw,0,0])), [w/2.,h/2.,depth/2.])
+    }
     fn validate(&self) -> io::Result<usize> {
         let [x, y, w, h] = self.rect;
         if self.id == 0 || w < 10 || h < 10 || u32::from(x) + u32::from(w) > u32::from(WIDTH)
@@ -72,6 +83,7 @@ impl Node {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Scene {
     pub revision: u64,
+    pub groups: Vec<Group>,
     pub nodes: Vec<Node>,
 }
 impl Scene {
@@ -79,14 +91,24 @@ impl Scene {
         if self.revision == 0 || self.nodes.is_empty() || self.nodes.len() > MAX_NODES {
             return Err(invalid("invalid spatial scene revision or node count"));
         }
-        let mut ids = BTreeSet::new();
+        let transforms = graph::resolve(&self.groups)?;
+        let mut ids = self.groups.iter().map(|group| group.id).collect::<BTreeSet<_>>();
         let mut bytes = 0;
         for node in &self.nodes {
             if !ids.insert(node.id) { return Err(invalid("duplicate spatial node ID")); }
             bytes += node.validate()?;
+            let parent = transforms.get(&node.parent).ok_or_else(|| invalid("missing spatial node parent"))?;
+            let (center, orientation, extent) = node.placed(*parent);
+            if !graph::encloses(center, orientation, extent) {
+                return Err(invalid("transformed node exceeds content volume"));
+            }
             if bytes > MAX_IMAGE_BYTES { return Err(invalid("preview budget exceeded")); }
         }
         Ok(())
+    }
+    /// Resolve the complete validated group graph once per scene installation.
+    pub fn transforms(&self) -> io::Result<std::collections::BTreeMap<u32, Rigid>> {
+        graph::resolve(&self.groups)
     }
     pub fn actionable(&self, command: Command) -> bool {
         self.revision == command.revision && self.nodes.iter().any(|n| n.id == command.node && n.actionable)
@@ -122,11 +144,19 @@ pub fn read_command(mut r: impl Read) -> io::Result<Option<Command>> {
 
 pub fn write_scene(mut w: impl Write, scene: &Scene) -> io::Result<()> {
     scene.validate()?;
-    w.write_all(b"WYS1")?;
+    w.write_all(b"WYS2")?;
     w.write_all(&scene.revision.to_le_bytes())?;
-    w.write_all(&[scene.nodes.len() as u8])?;
+    w.write_all(&[scene.nodes.len() as u8, scene.groups.len() as u8])?;
+    for group in &scene.groups {
+        w.write_all(&group.id.to_le_bytes())?;
+        w.write_all(&group.parent.to_le_bytes())?;
+        for value in group.pivot { w.write_all(&value.to_le_bytes())?; }
+        for value in group.translation { w.write_all(&value.to_le_bytes())?; }
+        w.write_all(&group.angles.map(|value| value as u8))?;
+    }
     for node in &scene.nodes {
         w.write_all(&node.id.to_le_bytes())?;
+        w.write_all(&node.parent.to_le_bytes())?;
         w.write_all(&[u8::from(node.actionable)])?;
         for value in node.rect.into_iter().chain([node.depth, node.elevation]) {
             w.write_all(&value.to_le_bytes())?;
@@ -149,14 +179,36 @@ fn take<const N: usize>(r: &mut impl Read) -> io::Result<[u8; N]> {
     Ok(bytes)
 }
 pub fn read_scene(mut r: impl Read) -> io::Result<Scene> {
-    if &take::<4>(&mut r)? != b"WYS1" { return Err(invalid("invalid spatial scene header")); }
+    // New viewers can still reattach to a surviving v1 flat-scene process.
+    let magic = take::<4>(&mut r)?;
+    let hierarchical = match &magic {
+        b"WYS1" => false,
+        b"WYS2" => true,
+        _ => return Err(invalid("invalid spatial scene header")),
+    };
     let revision = u64::from_le_bytes(take(&mut r)?);
     let count = usize::from(take::<1>(&mut r)?[0]);
     if count == 0 || count > MAX_NODES || revision == 0 { return Err(invalid("invalid spatial scene header bounds")); }
+    let group_count = if hierarchical { usize::from(take::<1>(&mut r)?[0]) } else { 0 };
+    if group_count > graph::MAX_GROUPS { return Err(invalid("spatial group budget exceeded")); }
+    let mut groups = Vec::with_capacity(group_count);
+    for _ in 0..group_count {
+        let id = u32::from_le_bytes(take(&mut r)?);
+        let parent = u32::from_le_bytes(take(&mut r)?);
+        let mut pivot = [0;3];
+        let mut translation = [0;3];
+        for value in &mut pivot { *value = u16::from_le_bytes(take(&mut r)?); }
+        for value in &mut translation { *value = i16::from_le_bytes(take(&mut r)?); }
+        let angles = take::<3>(&mut r)?.map(|value| value as i8);
+        groups.push(Group { id, parent, pivot, translation, angles });
+    }
+    // Reject malformed topology before allocating preview pixels.
+    graph::resolve(&groups)?;
     let mut nodes = Vec::with_capacity(count);
     let mut budget = MAX_IMAGE_BYTES;
     for _ in 0..count {
         let id = u32::from_le_bytes(take(&mut r)?);
+        let parent = if hierarchical { u32::from_le_bytes(take(&mut r)?) } else { 0 };
         let actionable = match take::<1>(&mut r)?[0] { 0 => false, 1 => true, _ => return Err(invalid("invalid node action flag")) };
         let mut rect = [0; 4];
         for value in &mut rect { *value = u16::from_le_bytes(take(&mut r)?); }
@@ -178,9 +230,9 @@ pub fn read_scene(mut r: impl Read) -> io::Result<Scene> {
             r.read_exact(&mut rgba)?;
             Some(Preview { width, height, rgba })
         };
-        nodes.push(Node { id, actionable, rect, depth, elevation, yaw, colour, label, preview });
+        nodes.push(Node { id, parent, actionable, rect, depth, elevation, yaw, colour, label, preview });
     }
-    let scene = Scene { revision, nodes };
+    let scene = Scene { revision, groups, nodes };
     scene.validate()?;
     Ok(scene)
 }
@@ -189,12 +241,12 @@ pub fn read_scene(mut r: impl Read) -> io::Result<Scene> {
 mod tests {
     use super::*;
     fn node() -> Node {
-        Node { id: 1, actionable: true, rect: [100, 100, 160, 100], depth: 18, elevation: 30, yaw: 10,
+        Node { id: 1, parent: 0, actionable: true, rect: [100, 100, 160, 100], depth: 18, elevation: 30, yaw: 10,
             colour: [10, 20, 30], label: "Test".into(), preview: Some(Preview { width: 1, height: 1, rgba: vec![1, 2, 3, 255] }) }
     }
     #[test]
     fn roundtrip_and_stale_activation() {
-        let scene = Scene { revision: 4, nodes: vec![node()] };
+        let scene = Scene { revision: 4, groups: vec![], nodes: vec![node()] };
         let mut wire = Vec::new();
         write_scene(&mut wire, &scene).unwrap();
         assert_eq!(read_scene(&wire[..]).unwrap(), scene);
@@ -204,13 +256,39 @@ mod tests {
     }
     #[test]
     fn reject_duplicate_out_of_bounds_and_oversized_images() {
-        assert!(Scene { revision: 1, nodes: vec![node(), node()] }.validate().is_err());
+        assert!(Scene { revision: 1, groups: vec![], nodes: vec![node(), node()] }.validate().is_err());
         let mut n = node(); n.rect[0] = 999;
         assert!(n.validate().is_err());
         let mut n = node(); n.elevation = 0; n.yaw = 25;
         assert!(n.validate().is_err());
         let mut n = node(); n.preview.as_mut().unwrap().width = 257;
         assert!(n.validate().is_err());
+    }
+    #[test]
+    fn backwards_read_flat_v1_scene() {
+        let scene = Scene { revision: 1, groups: vec![], nodes: vec![node()] };
+        let mut data = Vec::new();
+        write_scene(&mut data, &scene).unwrap();
+        assert_eq!(&data[..4], b"WYS2");
+        data[..4].copy_from_slice(b"WYS1");
+        data.drain(13..14); // group count
+        data.drain(17..21); // node parent
+        assert_eq!(read_scene(&data[..]).unwrap(), scene);
+    }
+    #[test]
+    fn nested_placement_and_bounds() {
+        let mut n = node(); n.parent = 20;
+        let mut scene = Scene { revision: 1, nodes: vec![n], groups: vec![
+            Group { id: 10, parent: 0, pivot: [500,280,40], translation: [0,0,15], angles: [0,0,0] },
+            Group { id: 20, parent: 10, pivot: [180,150,40], translation: [0,0,10], angles: [0,10,0] },
+        ] };
+        scene.validate().unwrap();
+        let mut data = vec![]; write_scene(&mut data, &scene).unwrap();
+        assert_eq!(read_scene(&data[..]).unwrap(), scene);
+        scene.groups[1].translation = [-128,0,-128];
+        assert!(scene.validate().is_err());
+        scene.nodes[0].parent = 99;
+        assert!(scene.validate().is_err());
     }
     #[test]
     fn bounded_commands() {

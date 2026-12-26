@@ -4,7 +4,7 @@ use crate::{Hit, Model, Part, WindowRoot, presentation::Presentation, app_connec
 use bevy::{asset::RenderAssetUsages, light::{NotShadowCaster, NotShadowReceiver}, prelude::*, render::render_resource::{Extent3d, TextureDimension, TextureFormat}};
 use std::{path::PathBuf, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}, mpsc::{self, Receiver, SyncSender, TryRecvError}}, thread::{self, JoinHandle}, time::{Duration, Instant}};
 use wyndlet_core::{AppId, Mode, WindowLayout};
-use wyndlet_surface::spatial_ui::{self as wire, Command, Node, Scene};
+use wyndlet_surface::{spatial_graph::Rigid, spatial_ui::{self as wire, Command, Node, Scene}};
 
 pub(crate) const COG_DESCRIPTOR: &str = include_str!("../../../interfaces/mediaslide-directory.json");
 
@@ -129,6 +129,9 @@ impl SpatialApp {
     pub(crate) fn node_trace(&self) -> Vec<(u32,u16,u16,i8,bool,bool)> {
         self.scene.as_ref().map_or_else(Vec::new, |scene| scene.nodes.iter().map(|n| (n.id,n.depth,n.elevation,n.yaw,n.preview.is_some(),n.actionable)).collect())
     }
+    pub(crate) fn group_trace(&self) -> Vec<(u32,u32,[i16;3],[i8;3])> {
+        self.scene.as_ref().map_or_else(Vec::new, |scene| scene.groups.iter().map(|g| (g.id,g.parent,g.translation,g.angles)).collect())
+    }
     pub(crate) fn trace(&self) -> (Option<u32>, u64, u64, usize, bool, bool) {
         // No paths or filenames in the acceptance trace.
         (self.pid, self.epoch, self.scene.as_ref().map_or(0, |s| s.revision), self.scene.as_ref().map_or(0, |s| s.nodes.len()), self.busy, self.failed)
@@ -167,21 +170,22 @@ pub(crate) fn update(mut app: ResMut<SpatialApp>, model: Res<Model>) {
 }
 
 #[derive(Component, Clone, Copy)]
-pub(crate) struct Visual { rect: [u16;4], depth: u16, elevation: u16, yaw: i8, kind: VisualKind }
+pub(crate) struct Visual { center: Vec3, size: Vec3, rotation: Quat, kind: VisualKind }
 #[derive(Clone, Copy)]
 enum VisualKind { Solid, Label { count: usize, preview: bool }, Image { aspect: f32 } }
 impl Visual {
-    fn from_node(node: &Node, kind: VisualKind) -> Self { Self { rect: node.rect, depth: node.depth, elevation: node.elevation, yaw: node.yaw, kind } }
+    fn from_node(node: &Node, parent: Rigid, kind: VisualKind) -> Self {
+        let (center, orientation, extent) = node.placed(parent);
+        let [x,y,z] = orientation.axes.map(Vec3::from_array);
+        Self { center: Vec3::from_array(center), size: Vec3::from_array(extent)*2.,
+            rotation: Quat::from_mat3(&Mat3::from_cols(x,y,z)).normalize(), kind }
+    }
     fn transform(self, layout: WindowLayout) -> Transform {
-        let [x, y, w, h] = self.rect.map(f32::from);
-        let unit = layout.content_width / f32::from(wire::WIDTH);
-        let vertical = layout.content_height / f32::from(wire::HEIGHT);
-        let depth = f32::from(self.depth) * unit;
-        let width = w * unit;
-        let height = h * vertical;
-        let rotation = Quat::from_rotation_y(f32::from(self.yaw).to_radians());
-        let center = Vec3::new(layout.center_x + (x + w/2. - 500.) * unit,
-            layout.screen_y() + (280. - y - h/2.) * vertical, 0.164 + (f32::from(self.elevation) * unit) + depth/2.);
+        // Use one uniform logical unit for all three dimensions. Nonuniform
+        // X/Y scaling would shear pitched groups and invalidate the box test.
+        let unit = (layout.content_width / f32::from(wire::WIDTH)).min(layout.content_height / f32::from(wire::HEIGHT));
+        let center = Vec3::new(layout.center_x, layout.screen_y(), 0.164) + self.center*unit;
+        let [width,height,depth] = (self.size * unit).to_array();
         let (offset, scale) = match self.kind {
             VisualKind::Solid => (Vec3::ZERO, Vec3::new(width, height, depth)),
             VisualKind::Label { count, preview } => {
@@ -193,7 +197,7 @@ impl Visual {
                 (Vec3::new(0., height*0.10, depth/2. + 0.003), Vec3::new(ih*aspect, ih, 1.))
             }
         };
-        Transform::from_translation(center + rotation * offset).with_rotation(rotation).with_scale(scale)
+        Transform::from_translation(center + self.rotation * offset).with_rotation(self.rotation).with_scale(scale)
     }
 }
 
@@ -213,29 +217,36 @@ pub(crate) fn sync(mut commands: Commands, mut app: ResMut<SpatialApp>, presenta
     for entity in app.entities.drain(..) { commands.entity(entity).despawn(); }
     app.displayed = Some(target);
     let epoch = app.epoch;
+    let transforms = app.scene.as_ref().and_then(|scene| scene.transforms().ok());
     let nodes = if let Some(scene) = &app.scene { scene.nodes.clone() } else {
-        vec![Node { id: 1, actionable: false, rect: [40,180,920,140], depth: 20, elevation: 3, yaw: 0, colour: [45,63,80], label: if app.failed {"FAILED - CLOSE AND REOPEN".into()} else {"LOADING DIRECTORY".into()}, preview: None }]
+        vec![Node { id: 1, parent: 0, actionable: false, rect: [40,180,920,140], depth: 20, elevation: 3, yaw: 0, colour: [45,63,80], label: if app.failed {"FAILED - CLOSE AND REOPEN".into()} else {"LOADING DIRECTORY".into()}, preview: None }]
     };
     let cube = meshes.add(Cuboid::new(1., 1., 1.));
     let quad = meshes.add(Rectangle::new(1., 1.));
     let white = materials.add(StandardMaterial { base_color: Color::srgb(0.94,0.97,1.), unlit: true, ..default() });
     for node in &nodes {
+        // The decoder already checked the entire graph. Never place a node
+        // with an unresolved parent at the root as a fallback.
+        let parent = if node.parent == 0 { Rigid::IDENTITY } else {
+            let Some(parent) = transforms.as_ref().and_then(|groups| groups.get(&node.parent)).copied() else { continue; };
+            parent
+        };
         let [r,g,b] = node.colour.map(|n| f32::from(n)/255.);
         let color = if node.actionable { Color::srgb(r,g,b) } else { Color::srgb(r*0.72,g*0.72,b*0.72) };
         let mat = materials.add(StandardMaterial { base_color: color, perceptual_roughness: 0.72, ..default() });
-        let visual = Visual::from_node(node, VisualKind::Solid);
+        let visual = Visual::from_node(node, parent, VisualKind::Solid);
         let entity = commands.spawn((Name::new("Spatial app solid"), Mesh3d(cube.clone()), MeshMaterial3d(mat), visual.transform(layout), visual, ChildOf(root), Hit { app: AppId::Files, part: Part::Spatial { epoch, revision, node: node.id } })).id();
         app.entities.push(entity);
         if !node.label.is_empty() {
             let mesh = meshes.add(crate::geometry::lettering(&node.label, 0.01, 0.004));
-            let visual = Visual::from_node(node, VisualKind::Label { count: node.label.len(), preview: node.preview.is_some() });
+            let visual = Visual::from_node(node, parent, VisualKind::Label { count: node.label.len(), preview: node.preview.is_some() });
             let entity = commands.spawn((Name::new("Spatial app extruded label"), Mesh3d(mesh), MeshMaterial3d(white.clone()), visual.transform(layout), visual, ChildOf(root), NotShadowCaster, NotShadowReceiver)).id();
             app.entities.push(entity);
         }
         if let Some(preview) = &node.preview {
             let image = images.add(Image::new(Extent3d { width: u32::from(preview.width), height: u32::from(preview.height), depth_or_array_layers: 1 }, TextureDimension::D2, preview.rgba.clone(), TextureFormat::Rgba8UnormSrgb, RenderAssetUsages::default()));
             let material = materials.add(StandardMaterial { base_color_texture: Some(image), unlit: true, ..default() });
-            let visual = Visual::from_node(node, VisualKind::Image { aspect: f32::from(preview.width)/f32::from(preview.height) });
+            let visual = Visual::from_node(node, parent, VisualKind::Image { aspect: f32::from(preview.width)/f32::from(preview.height) });
             let entity = commands.spawn((Name::new("Spatial app preview face"), Mesh3d(quad.clone()), MeshMaterial3d(material), visual.transform(layout), visual, ChildOf(root), NotShadowCaster, NotShadowReceiver)).id();
             app.entities.push(entity);
         }
@@ -247,13 +258,31 @@ mod tests {
     use super::*;
     #[test]
     fn solid_geometry_has_depth_and_rotation_at_every_shell_size() {
-        let node = Node { id: 1, actionable: true, rect: [100,100,150,120], depth: 20, elevation: 25, yaw: 15, colour: [90,130,160], label: "FILE".into(), preview: None };
+        let node = Node { id: 1, parent: 0, actionable: true, rect: [100,100,150,120], depth: 20, elevation: 25, yaw: 15, colour: [90,130,160], label: "FILE".into(), preview: None };
         let layout = wyndlet_core::Desktop::default().layout(AppId::Files);
-        let solid = Visual::from_node(&node, VisualKind::Solid).transform(layout);
+        let solid = Visual::from_node(&node, Rigid::IDENTITY, VisualKind::Solid).transform(layout);
         assert!(solid.scale.z > 0.0);
         assert!(solid.translation.z > 0.164);
         assert_ne!(solid.rotation, Quat::IDENTITY);
-        let text = Visual::from_node(&node, VisualKind::Label { count: 4, preview: false }).transform(layout);
+        let text = Visual::from_node(&node, Rigid::IDENTITY, VisualKind::Label { count: 4, preview: false }).transform(layout);
         assert!((text.translation - solid.translation).dot(solid.rotation * Vec3::Z) > solid.scale.z/2.);
     }
+    #[test]
+    fn descendants_and_faces_share_resolved_group_pose() {
+        let node = Node { id: 1, parent: 2, actionable: true, rect: [300,200,150,120], depth: 20, elevation: 25, yaw: 0, colour: [90,130,160], label: "FILE".into(), preview: None };
+        let layout = wyndlet_core::Desktop::default().layout(AppId::Files);
+        let parent = Rigid::rotation([0,12,0]).at([0.,0.,40.], [0.,0.,15.]);
+        let child = Rigid::IDENTITY.at([0.;3], [0.,0.,18.]);
+        let pose = parent.compose(child);
+        let solid = Visual::from_node(&node, pose, VisualKind::Solid).transform(layout);
+        let text = Visual::from_node(&node, pose, VisualKind::Label { count: 4, preview: false }).transform(layout);
+        let image = Visual::from_node(&node, pose, VisualKind::Image { aspect: 1.5 }).transform(layout);
+        let normal = solid.rotation * Vec3::Z;
+        assert_eq!(solid.rotation, text.rotation);
+        assert_eq!(solid.rotation, image.rotation);
+        assert!((text.translation - solid.translation).dot(normal) > solid.scale.z/2.);
+        assert!((image.translation - solid.translation).dot(normal) > solid.scale.z/2.);
+        assert!(solid.translation.z > Visual::from_node(&node,Rigid::IDENTITY,VisualKind::Solid).transform(layout).translation.z);
+    }
+
 }

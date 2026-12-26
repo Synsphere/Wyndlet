@@ -1209,7 +1209,18 @@ class DesktopSmoke:
         slide = activate(4)
         if not any(n[3] for n in slide['spatialNodes']) or not any(n[0] == 21 and n[4] for n in slide['spatialNodes']):
             raise RuntimeError('slide scene lacks turned cards or PNG stage')
-        self.screenshot('02-directory-3d-filmstrip', original, min_change=.005)
+        filmstrip = self.screenshot('02-directory-3d-filmstrip', original, min_change=.005)
+        tilted = activate(12)
+        groups = {g[0]:g for g in tilted['spatialGroups']}
+        if groups[1000][3] != [0,12,0] or groups[1101][1] != 1000 or groups[1101][2][2] != 24:
+            raise RuntimeError('missing composed filmstrip and selected-card transforms')
+        self.screenshot('02a-directory-tilted-hierarchy', filmstrip, min_change=.001)
+        nested = activate(102)
+        groups = {g[0]:g for g in nested['spatialGroups']}
+        if groups[1102][2][2] != 24 or groups[1101][2][2] != 0:
+            raise RuntimeError('transformed child selection failed')
+        self.screenshot('02b-directory-nested-selection')
+        activate(12)
         activate(1)
         self.screenshot('03-directory-list')
         activate(2)

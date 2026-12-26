@@ -13,7 +13,7 @@
   "name": "MediaSlide Directory Browser",
   "presentationModes": ["list", "details", "thumbnails", "slide"],
   "implementation": {
-    "runtime": "wyndlet-spatial/1",
+    "runtime": "wyndlet-spatial/2",
     "builtinExecutable": "wyndlet-mediaslide",
     "processModel": "independent-local-process"
   },

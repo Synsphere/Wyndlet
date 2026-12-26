@@ -125,19 +125,21 @@ fn mediaslide_reconnect_retains_selected_view_and_directory() {
     let mut first = app.connect();
     scene::write_command(&mut first, scene::Command::INITIAL).unwrap();
     let mut current = scene::read_scene(&mut first).unwrap();
-    for node in [100, 8, 2] { // select child, OPEN, DETAILS
+    for node in [100, 8, 4, 12] { // select child, OPEN, SLIDE, TILT
         let command = scene::Command { revision: current.revision, node };
         assert!(current.actionable(command));
         scene::write_command(&mut first, command).unwrap();
         current = scene::read_scene(&mut first).unwrap();
     }
     assert!(current.nodes.iter().any(|node| node.label.to_ascii_uppercase().contains("CHILD")));
+    assert!(current.groups.iter().any(|group| group.id == 1000 && group.angles == [0,12,0]));
     detach(first);
     let mut second = app.connect();
     scene::write_command(&mut second, scene::Command::INITIAL).unwrap();
     let restored = scene::read_scene(&mut second).unwrap();
     assert_eq!(restored.revision, 1);
     assert_eq!(restored.nodes, current.nodes);
+    assert_eq!(restored.groups, current.groups);
     detach(second);
     app.finish();
 }
