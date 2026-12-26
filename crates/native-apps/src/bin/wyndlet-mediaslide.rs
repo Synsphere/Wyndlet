@@ -137,6 +137,7 @@ struct View {
     renderer_clip: bool,
     context_menu: bool,
     sort_menu: bool,
+    sort_nested: bool,
     context_anchor: [f32; 2],
     context_focus: MenuFocus3D,
 }
@@ -145,7 +146,7 @@ impl Default for View {
         Self { tree: true, options: false, info: false, nav_hidden: false,
             stage_hidden: false, stage_full: false, size: 1, spacing: 1, sort: Sort::default(),
             tree_edge: 252, info_width: 180, gallery_offset: None, gallery_smooth: None,
-            visible_gallery: Vec::new(), scroll_tick: None, renderer_clip: false, context_menu: false, sort_menu: false, context_anchor: [0.;2], context_focus: MenuFocus3D::default() }
+            visible_gallery: Vec::new(), scroll_tick: None, renderer_clip: false, context_menu: false, sort_menu: false, sort_nested: false, context_anchor: [0.;2], context_focus: MenuFocus3D::default() }
     }
 }
 #[derive(Default)]
@@ -575,44 +576,57 @@ impl Browser {
         if !was_active { self.advance_scroll(1./60.); }
         self.view.scroll_tick=self.scrolling().then_some(now);
     }
+    fn context_parent_actions(&self) -> Vec<(u32,String,bool)> {
+        vec![(320,"OPEN SELECTED".into(),self.selected.is_some()),
+            (321,"SHOW INFO".into(),true),
+            (322,(if self.view.sort_nested {"SORT BY <"} else {"SORT BY >"}).into(),true),
+            (323,"CLOSE MENU".into(),true)]
+    }
     fn context_actions(&self) -> Vec<(u32, String, bool)> {
         if self.view.sort_menu {
             let mut actions: Vec<_> = Sort::ALL.into_iter().enumerate().map(|(i,sort)| {
                 (330+i as u32,format!("{}{}",if sort==self.view.sort {"* "} else {""},sort.label()),true)
             }).collect();
+            if self.view.sort_nested {actions.push((322,"BACK TO MENU".into(),true));}
             actions.push((323,"CLOSE MENU".into(),true));
             actions
         } else {
-            vec![(320,"OPEN SELECTED".into(),self.selected.is_some()),
-                (321,"SHOW INFO".into(),true),(323,"CLOSE MENU".into(),true)]
+            self.context_parent_actions()
         }
     }
     fn open_sort_menu(&mut self) {
+        self.open_sort_branch(false);
+    }
+    fn open_sort_branch(&mut self,nested:bool) {
         self.stop_scroll();
         self.slideshow=None;
         self.view.context_menu=true;
         self.view.sort_menu=true;
-        // The options toolbar has eight slots, with sort in slot one.
-        self.view.context_anchor=[(10+980/8) as f32,56.];
+        self.view.sort_nested=nested;
+        if !nested {
+            // The options toolbar has eight slots, with sort in slot one.
+            self.view.context_anchor=[(10+980/8) as f32,56.];
+        }
         let index=Sort::ALL.iter().position(|s| *s==self.view.sort).unwrap_or(0);
-        self.view.context_focus.focus(index,&[true;9]);
+        self.view.context_focus.focus(index,&[true;10]);
     }
     fn context_input(&mut self, event: RootInput) {
         let actions=self.context_actions();
         let enabled: Vec<_>=actions.iter().map(|a|a.2).collect();
+        let focused=self.view.context_focus.selected(&enabled).map(|i|actions[i].0);
         match event {
             RootInput::Wheel {..} => self.activate(323),
             RootInput::Key {key,down:true,repeat,modifiers} if modifiers&14==0 => match key {
+                NavigationKey::ArrowLeft if self.view.sort_nested => self.activate(322),
+                NavigationKey::ArrowRight if !self.view.sort_menu && focused==Some(322) => self.activate(322),
                 NavigationKey::ArrowUp | NavigationKey::ArrowLeft => self.view.context_focus.step(&enabled,false),
                 NavigationKey::ArrowDown | NavigationKey::ArrowRight => self.view.context_focus.step(&enabled,true),
                 NavigationKey::Home | NavigationKey::PageUp => self.view.context_focus.first(&enabled),
                 NavigationKey::End | NavigationKey::PageDown => self.view.context_focus.last(&enabled),
                 NavigationKey::Enter | NavigationKey::Space if !repeat => {
-                    if let Some(index)=self.view.context_focus.selected(&enabled) {
-                        self.activate(actions[index].0);
-                    }
+                    if let Some(id)=focused {self.activate(id);}
                 }
-                NavigationKey::Backspace if !repeat => self.activate(323),
+                NavigationKey::Backspace if !repeat => self.activate(if self.view.sort_nested {322} else {323}),
                 _=>{}
             },
             _=>{}
@@ -726,12 +740,19 @@ impl Browser {
         if id!=wire::POLL_NODE {
             let menu=std::mem::take(&mut self.view.context_menu);
             let sorting=std::mem::take(&mut self.view.sort_menu);
+            let nested=std::mem::take(&mut self.view.sort_nested);
             match id {
                 330..=337 if menu && sorting => {self.sort_by(Sort::ALL[(id-330) as usize]);return;}
-                320 if menu && !sorting => {self.activate(8);return;}
-                321 if menu && !sorting => {self.view.info=true;self.view.stage_full=false;self.view.gallery_smooth=None;return;}
+                322 if menu && !sorting => {self.open_sort_branch(true);return;}
+                322 if menu && sorting && nested => {
+                    self.view.context_menu=true;
+                    self.view.context_focus.focus(2,&[self.selected.is_some(),true,true,true]);
+                    return;
+                }
+                320 if menu && (!sorting || nested) => {self.activate(8);return;}
+                321 if menu && (!sorting || nested) => {self.view.info=true;self.view.stage_full=false;self.view.gallery_smooth=None;return;}
                 323 if menu => return,
-                320 | 321 | 323 | 330..=337 => return,
+                320..=323 | 330..=337 => return,
                 // An outside activation dismisses the menu without also
                 // navigating or selecting a different item.
                 _ if menu => return,
@@ -1120,42 +1141,58 @@ impl Browser {
         if self.view.context_menu {
             use wyndlet_surface::spatial_controls::PopupMenu3D;
             let actions=self.context_actions();
-            let count=actions.len();
-            let menu=PopupMenu3D::place(self.view.context_anchor,[10,8,980,542],[214,36],count as u16,4)
-                .expect("bounded finite context menu anchor");
-            // Preserve the complete gallery/tree slot mapping. For the larger
-            // dropdown, temporarily reclaim redundant footer/navigation/info
-            // nodes and options controls only as needed. They return on close.
+            let enabled: Vec<_>=actions.iter().map(|a|a.2).collect();
+            let focused=self.view.context_focus.selected(&enabled).map(|i|actions[i].0);
+            let viewport=[10,8,980,542];
+            let item=[214,36];
+            // Preserve gallery/tree slot identities. Only redundant background
+            // controls can be reclaimed, and only as needed by the popup.
             let reclaim: &[u32]=if self.view.sort_menu {
-                &[8,29,30,6,7,240,241,303,301,28,15,19,16,SIZE_SLIDER,GAP_SLIDER]
-            } else { &[8,29,30] };
+                &[8,29,30,6,7,240,241,303,301,28,15,19,16,SIZE_SLIDER,GAP_SLIDER,
+                  13,14,23,17,18,5,9,1,2,3,4,10,11,12,31]
+            } else { &[8,29,30,6] };
+            let available=wire::MAX_NODES.saturating_sub(nodes.len())
+                + nodes.iter().filter(|n|reclaim.contains(&n.id)).count();
+            let parent=PopupMenu3D::place(self.view.context_anchor,viewport,item,4,4)
+                .expect("bounded finite context menu anchor");
+            let child=parent.beside(2,viewport,item,8,4);
+            let panels=if self.view.sort_nested && available>=12 && child.is_some() {
+                // Keep the parent visible and interactive. Back and Close
+                // are already represented by parent rows 322 and 323.
+                let choices=actions.iter().filter(|a|(330..=337).contains(&a.0)).cloned().collect::<Vec<_>>();
+                vec![(parent,self.context_parent_actions()),(child.unwrap(),choices)]
+            } else {
+                // Tight scene budget or narrow viewport: show the active pane
+                // alone, retaining both Back and Close as explicit actions.
+                let menu=PopupMenu3D::place(self.view.context_anchor,viewport,item,actions.len() as u16,4)
+                    .expect("bounded finite context menu anchor");
+                vec![(menu,actions)]
+            };
+            let count:usize=panels.iter().map(|(_,items)|items.len()).sum();
             for &id in reclaim {
                 if nodes.len()+count<=wire::MAX_NODES {break;}
                 nodes.retain(|n|n.id!=id);
             }
-            // The options toolbar always supplies at least five of the
-            // reclaimable controls, plus the five footer actions. Keep this
-            // check in release builds as a final guard against future layouts.
             if nodes.len()+count>wire::MAX_NODES || groups.len()>=graph::MAX_GROUPS {
                 self.view.context_menu=false;
                 self.view.sort_menu=false;
+                self.view.sort_nested=false;
                 return self.scene(revision);
             }
             // Suppress background drag gestures while the menu owns input.
             for n in &mut nodes {
                 if drag_control(n.id) {n.actionable=false;}
             }
-            // Actual front-facing solid controls, no raster overlay. Locally
-            // bounded to Z=100, translated to the front of the Cog volume.
+            // Both nonoverlapping panels share one foreground transform.
             const MENU_GROUP:u32=1300;
             groups.push(Group {id:MENU_GROUP,parent:0,pivot:[0;3],translation:[0,0,80],angles:[0;3]});
-            let enabled: Vec<_>=actions.iter().map(|a|a.2).collect();
-            let focused=self.view.context_focus.selected(&enabled);
-            for (i,(id,title,enabled)) in actions.into_iter().enumerate() {
-                let mut action=node(id,menu.row(i as u16).unwrap(),&title,if focused==Some(i) {ACTIVE} else {CARD},enabled,12);
-                action.parent=MENU_GROUP;
-                action.elevation=88;
-                nodes.push(action);
+            for (menu,actions) in panels {
+                for (i,(id,title,enabled)) in actions.into_iter().enumerate() {
+                    let mut action=node(id,menu.row(i as u16).unwrap(),&title,if focused==Some(id) {ACTIVE} else {CARD},enabled,12);
+                    action.parent=MENU_GROUP;
+                    action.elevation=88;
+                    nodes.push(action);
+                }
             }
             debug_assert!(nodes.len()<=wire::MAX_NODES);
         }
@@ -1263,6 +1300,7 @@ impl MouseEvents {
                 // actual rest-space intersection, not the recycled slot ID.
                 browser.view.context_menu=false;
                 browser.view.sort_menu=false;
+                browser.view.sort_nested=false;
                 browser.activate(target.0);
                 if browser.selected_path().as_ref()==Some(&path) {
                     browser.view.context_anchor=canvas;
@@ -1342,6 +1380,7 @@ fn serve_connection(browser: &mut Browser, mut input: impl io::Read, mut output:
     browser.view.renderer_clip=false;
     browser.view.context_menu=false;
     browser.view.sort_menu=false;
+    browser.view.sort_nested=false;
     while let Some((request, clipped)) = viewport_clip::read_request(&mut input)? {
         if clipped && !current.as_ref().is_some_and(viewport_clip::advertised) {
             return Err(invalid("unnegotiated viewport clipping"));
@@ -1479,6 +1518,67 @@ mod tests {
         assert!(browser.view.context_menu);
         browser.activate(320);
         assert_eq!(browser.directory,browser.root.join("album"));
+        assert!(!browser.view.context_menu);
+    }
+    #[test]
+    fn cascading_sort_menu_preserves_selection_and_returns_to_parent() {
+        let fixture=Fixture::new();
+        for i in 0..40 {fs::write(fixture.0.join(format!("file-{i:02}.txt")),vec![0u8;i+1]).unwrap();}
+        let mut browser=Browser::new(fixture.0.clone()).unwrap();
+        browser.select(12);
+        let path=browser.selected_path();
+        let key=|key| RootInput::Key {key,down:true,repeat:false,modifiers:0};
+        for mode in MODES {
+            browser.set_mode(mode);
+            for size in 0..=2 {
+                browser.view.size=size;
+                browser.repage();
+                for flags in 0..16 {
+                    browser.view.tree=flags&1!=0;browser.view.info=flags&2!=0;
+                    browser.view.nav_hidden=flags&4!=0;browser.view.options=flags&8!=0;
+                    browser.view.context_anchor=[980.,540.];
+                    browser.view.context_menu=true;
+                    browser.view.context_focus=MenuFocus3D::default();
+                    let parent=browser.scene(1);
+                    parent.validate().unwrap();
+                    let slots=browser.view.visible_gallery.clone();
+                    assert!(parent.nodes.iter().any(|n|n.id==322 && n.actionable));
+                    browser.activate(322);
+                    let child=browser.scene(2);
+                    child.validate().unwrap();
+                    assert!(browser.view.sort_nested && browser.view.sort_menu);
+                    assert_eq!(browser.view.visible_gallery,slots);
+                    assert_eq!(child.nodes.iter().filter(|n|(330..=337).contains(&n.id)).count(),8);
+                    assert!(child.nodes.iter().any(|n|n.id==323 && n.actionable));
+                    assert!(child.nodes.iter().any(|n|n.id==322 && n.actionable));
+                    browser.root_input(key(NavigationKey::ArrowLeft),&child);
+                    let parent=browser.scene(3);
+                    parent.validate().unwrap();
+                    assert!(!browser.view.sort_nested && !browser.view.sort_menu);
+                    assert_eq!(parent.nodes.iter().find(|n|n.id==322).unwrap().colour,ACTIVE);
+                    browser.root_input(key(NavigationKey::ArrowRight),&parent);
+                    let child=browser.scene(4);
+                    child.validate().unwrap();
+                    assert!(browser.view.sort_nested);
+                    browser.activate(333);
+                    assert_eq!(browser.view.sort,Sort::SizeDesc);
+                    assert_eq!(browser.selected_path(),path);
+                    assert!(!browser.view.context_menu && !browser.view.sort_nested);
+                }
+            }
+        }
+        // A roomy scene really displays both panels, rather than only the
+        // compact fallback. All action IDs remain unique.
+        browser.view.tree=false;browser.view.info=false;
+        browser.view.context_menu=true;
+        browser.activate(322);
+        let scene=browser.scene(5);
+        scene.validate().unwrap();
+        assert!(scene.nodes.iter().any(|n|n.id==320));
+        let parent=scene.nodes.iter().find(|n|n.id==322).unwrap();
+        let child=scene.nodes.iter().find(|n|n.id==330).unwrap();
+        assert!(parent.rect[0]+parent.rect[2]<=child.rect[0] || child.rect[0]+child.rect[2]<=parent.rect[0]);
+        browser.activate(323);
         assert!(!browser.view.context_menu);
     }
     #[test]

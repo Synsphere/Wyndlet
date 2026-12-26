@@ -37,6 +37,28 @@ impl PopupMenu3D {
         let offset = u32::from(index)*(u32::from(self.row_height)+u32::from(self.gap));
         Some([x, u16::try_from(u32::from(y)+offset).ok()?, w, self.row_height])
     }
+    /// Place a child next to a parent row without overlapping the parent.
+    /// Prefer right, flip left, and clamp only the vertical axis. Return None
+    /// when neither side fits, so callers can use a single-panel submenu.
+    pub fn beside(self, row: u16, viewport: [u16;4], item: [u16;2], rows: u16, gap: u16) -> Option<Self> {
+        let [vx,vy,vw,vh]=viewport;
+        let right=vx.checked_add(vw)?;
+        let bottom=vy.checked_add(vh)?;
+        let [px,py,pw,ph]=self.bounds();
+        let pr=px.checked_add(pw)?;
+        if px<vx || py<vy || pr>right || py.checked_add(ph)?>bottom {return None;}
+        let [_,row_y,_,_]=self.row(row)?;
+        let mut child=Self::place([f32::from(vx),f32::from(vy)],viewport,item,rows,gap)?;
+        let [_,_,cw,ch]=child.bounds();
+        let x=if pr.checked_add(8).and_then(|x|x.checked_add(cw)).is_some_and(|end|end<=right) {
+            pr+8
+        } else {
+            px.checked_sub(8)?.checked_sub(cw).filter(|&x|x>=vx)?
+        };
+        child.rect[0]=x;
+        child.rect[1]=row_y.clamp(vy,bottom-ch);
+        Some(child)
+    }
 }
 
 /// Keyboard focus for a popup, dropdown or submenu. Disabled rows never
@@ -73,6 +95,25 @@ impl MenuFocus3D {
 #[cfg(test)]
 mod popup_tests {
     use super::*;
+    #[test]
+    fn cascading_menu_flips_and_never_overlaps_parent() {
+        let viewport=[10,8,980,542];
+        for x in (0..=1000).step_by(10) {
+            for y in (0..=560).step_by(10) {
+                let parent=PopupMenu3D::place([x as f32,y as f32],viewport,[214,36],4,4).unwrap();
+                let child=parent.beside(2,viewport,[214,36],8,4).unwrap();
+                let [px,_,pw,_]=parent.bounds();
+                let [cx,cy,cw,ch]=child.bounds();
+                assert!(cx>=10 && cx+cw<=990 && cy>=8 && cy+ch<=550);
+                assert!(cx>=px+pw+8 || cx+cw+8<=px);
+                assert_eq!(child.row(7).unwrap()[1]+36,cy+ch);
+            }
+        }
+        let narrow=[0,0,300,500];
+        let parent=PopupMenu3D::place([20.,20.],narrow,[214,36],4,4).unwrap();
+        assert!(parent.beside(2,narrow,[214,36],8,4).is_none());
+        assert!(parent.beside(4,narrow,[20,20],1,0).is_none());
+    }
     #[test]
     fn dropdown_focus_initializes_to_current_value() {
         let mut focus=MenuFocus3D::default();
