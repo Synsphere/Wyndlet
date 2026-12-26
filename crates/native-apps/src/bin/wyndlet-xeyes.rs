@@ -14,13 +14,13 @@ fn pupil(center: (i32, i32), pointer: Option<(i32, i32)>) -> (i32, i32) {
 
 fn main() -> std::io::Result<()> {
     let mut pointer = None;
-    serve(|input, pixels| {
+    serve(|input, resolution, pixels| {
         match input {
             Input::Pointer(x, y) => pointer = Some((x, y)),
             Input::PointerGone => pointer = None,
             _ => {}
         }
-        let mut c = Canvas(pixels);
+        let mut c = Canvas::new(pixels, resolution);
         c.clear([16, 29, 46]);
         c.text(18, 14, "XEYES", 3, [130, 225, 220]);
         for center in [(141, 142), (339, 142)] {

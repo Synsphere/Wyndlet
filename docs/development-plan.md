@@ -42,6 +42,7 @@ Gate: real GPU usability, predictable focus and restore, no orphaned grabs, safe
 ## M3 — Interactive built-ins and dynamic surface interface
 
 - **26 December refinement:** start with Xeyes and Minesweeper as separate native processes. [M3.1 native apps](m3-native-apps.md) implements fixed sibling executables, a bounded local stdio pixel/input protocol and process ownership. Keep Terminal, Files, Monitor and Notes as static regression fixtures; later native implementations may follow. No unrestricted host command or filesystem access. Each future native app must run in its own independent process; no app logic in the desktop renderer.
+- M3.2 source candidate: [native surface protocol v2](m3-native-apps.md) negotiates two raster densities, validates ordered full/damage/unchanged replies and preserves logical coordinates and app state. Partial GPU uploads remain outstanding.
 - Generalise fixed registry to stable dynamic window identities; built-ins use backend-neutral interface first.
 - Events for open/metadata/close/disconnect/full/damage; commands for visibility, refresh, focus, pointer/button/wheel/key/resize. Support child and popup semantics.
 - Synthetic damage generator: dimensions, crop bounds, byte counts, generations, ordered sequences, full refresh on gap/resize/restore/reconnect, bounded queues and allocations.

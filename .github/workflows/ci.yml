@@ -56,7 +56,43 @@ jobs:
           path: artifacts/rustfmt.patch
           if-no-files-found: warn
           retention-days: 14
+  lockfile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install 1.97.1 --profile minimal
+      - name: Verify exact dependency graph and retain a reviewable correction
+        shell: bash
+        run: |
+          set -euo pipefail
+          if cargo metadata --format-version 1 --locked > /dev/null; then
+            exit 0
+          fi
+          mkdir -p artifacts
+          # Resolve only in this disposable checkout, using the existing lockfile
+          # as input. Do not bypass --locked in build jobs or push an update.
+          cargo metadata --format-version 1 > /dev/null
+          git diff --binary -- Cargo.lock > artifacts/lockfile.patch
+          if ! test -s artifacts/lockfile.patch; then
+            echo '::error::Locked resolution failed without producing a lockfile correction; inspect the metadata errors.'
+            exit 1
+          fi
+          cargo metadata --format-version 1 --locked > /dev/null
+          echo '::error::Review the Cargo-generated lockfile.patch artifact and commit the correction.'
+          exit 1
+      - if: failure()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: wyndlet-lockfile-correction
+          path: artifacts/lockfile.patch
+          if-no-files-found: warn
+          retention-days: 14
   check:
+    needs: lockfile
     strategy:
       fail-fast: false
       matrix:
@@ -96,6 +132,8 @@ jobs:
         run: python -B scripts/check.py --scope workspace
       - name: Optimised desktop build (no dependency updates)
         run: cargo build --workspace --release --locked
+      - name: Native surface wire verifier fixture tests
+        run: python -B -m unittest discover -s scripts -p test_native_apps_smoke.py
       - name: Exercise independent native processes over bounded stdio (no display)
         run: python -B scripts/native_apps_smoke.py --bin-dir target/release
       - name: Validate external theme manifests with the built application (no display)

@@ -897,6 +897,26 @@ class DesktopSmoke:
         c = self.screenshot('03-minesweeper-flag', b, compare_region=board_region, min_change=.0003)
         app_click('cell00', 1)
         d = self.screenshot('04-minesweeper-reveal', c, compare_region=board_region, min_change=.005)
+        # Exercise real projection-driven density negotiation without restarting
+        # the child. A flagged/revealed board must survive both density tiers.
+        original_size = self.state()['nativeSurfaces'][1]['width']
+        if original_size != 480:
+            raise RuntimeError('Unexpected initial native surface density')
+        self.click(5, 'Maximise')
+        high = self.wait('maximise negotiates higher raster density', lambda t:
+                         t['settled'] and state_of(t, 5)['mode'] == 'Maximised' and
+                         t['nativeApps'][1][0] == mines and t['nativeSurfaces'][1]['width'] == 960)
+        if high['nativeSurfaces'][1]['height'] != 560:
+            raise RuntimeError('Invalid high-density surface dimensions')
+        self.screenshot('04a-native-high-density')
+        self.click(5, 'Maximise')
+        self.wait('restore negotiates original raster density', lambda t:
+                  t['settled'] and state_of(t, 5)['mode'] == 'Normal' and
+                  t['nativeApps'][1][0] == mines and t['nativeSurfaces'][1]['width'] == original_size)
+        self.move((5, 5))
+        restored_density = self.screenshot('04b-native-density-restored')
+        if changed_pixels(d.crop(board_region), restored_density.crop(board_region)) > .03:
+            raise RuntimeError('Density negotiation changed the Minesweeper board')
         self.click(5, 'Minimise')
         self.wait('minimise leaves child alive', lambda t: t['settled'] and state_of(t, 5)['mode'] == 'Minimised' and
                   t['nativeApps'][1][0] == mines)

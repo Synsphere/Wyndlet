@@ -35,14 +35,22 @@ use wyndlet_core::{APP_COUNT, Action, AppId, Desktop, Mode, Pose, WindowLayout, 
 #[derive(Resource, Default)]
 struct Model(Desktop);
 #[derive(Resource)]
-struct DemoMode { static_demo: bool }
+struct DemoMode {
+    static_demo: bool,
+}
 impl DemoMode {
     fn initial(&self) -> Desktop {
-        if self.static_demo { Desktop::default() } else { Desktop::native_demo() }
+        if self.static_demo {
+            Desktop::default()
+        } else {
+            Desktop::native_demo()
+        }
     }
 }
 
-fn dock_x(id: AppId) -> f32 { (id.index() as f32 - (APP_COUNT as f32 - 1.0) / 2.0) * 1.75 }
+fn dock_x(id: AppId) -> f32 {
+    (id.index() as f32 - (APP_COUNT as f32 - 1.0) / 2.0) * 1.75
+}
 #[derive(Component)]
 struct WindowRoot(AppId);
 #[derive(Clone, Copy)]
@@ -188,7 +196,12 @@ fn main() {
             return;
         }
         theme::Launch::Run(path, layout, static_demo) => (path, false, layout, static_demo),
-        theme::Launch::Check(path) => (Some(path), true, session_layout::LayoutChoice::Disabled, false),
+        theme::Launch::Check(path) => (
+            Some(path),
+            true,
+            session_layout::LayoutChoice::Disabled,
+            false,
+        ),
     };
     let loaded = match theme::LoadedTheme::load(path.as_deref()) {
         Ok(loaded) => loaded,
@@ -203,7 +216,8 @@ fn main() {
     }
     let settings = loaded.config;
     let demo = DemoMode { static_demo };
-    let (desktop, view, layout_store) = session_layout::LayoutStore::open_with_default(layout, demo.initial());
+    let (desktop, view, layout_store) =
+        session_layout::LayoutStore::open_with_default(layout, demo.initial());
     let presentation = Presentation::new(&desktop);
     App::new()
         .add_plugins(DefaultPlugins.set(WindowPlugin {
@@ -374,7 +388,8 @@ fn setup(
             Camera3d::default(),
             DesktopCamera,
             view.transform(),
-            view.changed_projection(&Projection::default()).unwrap_or_default(),
+            view.changed_projection(&Projection::default())
+                .unwrap_or_default(),
         ))
         .id();
     if let Some(environment) = settings.lighting.environment {
@@ -533,7 +548,11 @@ fn setup(
                 Name::new(id.title()),
                 WindowRoot(id),
                 pose_transform(&model.0, id),
-                if model.0.presented(id) { Visibility::Visible } else { Visibility::Hidden },
+                if model.0.presented(id) {
+                    Visibility::Visible
+                } else {
+                    Visibility::Hidden
+                },
             ))
             .id();
         group_markers::spawn(&mut commands, root, id, &cube, &marker_materials);
@@ -605,7 +624,9 @@ fn setup(
             geometry,
         );
         if id.is_native() {
-            commands.entity(surface).insert(native_apps::NativeTexture(id, surface_image));
+            commands
+                .entity(surface)
+                .insert(native_apps::NativeTexture(id, surface_image));
         }
         let title = box_part(
             &mut commands,
@@ -635,7 +656,11 @@ fn setup(
             "Extruded title text",
             id.title(),
             Vec3::ZERO,
-            if id == AppId::Minesweeper { 0.023 } else { 0.027 },
+            if id == AppId::Minesweeper {
+                0.023
+            } else {
+                0.027
+            },
         );
         register_piece(
             &mut commands,
@@ -770,7 +795,11 @@ fn setup(
             "Dock label",
             id.title(),
             Vec3::new(x, 0., 0.28),
-            if id == AppId::Minesweeper { 0.020 } else { 0.023 },
+            if id == AppId::Minesweeper {
+                0.020
+            } else {
+                0.023
+            },
         );
         commands.entity(text).insert(DockPiece {
             app: id,
@@ -1140,7 +1169,9 @@ fn drag_pose(grab: Grab, cursor: Vec2, origin: Vec3, dir: Vec3) -> Pose {
     let delta = cursor - grab.cursor;
     let mut pose = grab.initial;
     match grab.kind {
-        GrabKind::Move { anchor, plane_z, .. } => {
+        GrabKind::Move {
+            anchor, plane_z, ..
+        } => {
             if let Some(point) = plane_point(origin, dir, plane_z) {
                 pose.x += point.x - anchor.x;
                 pose.y += point.y - anchor.y;
@@ -1246,7 +1277,9 @@ fn interact(
         return;
     }
     if keys.just_pressed(KeyCode::Tab) {
-        model.0.cycle_focus_direction(keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight));
+        model.0.cycle_focus_direction(
+            keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight),
+        );
         model.0.clear_selection();
         interaction.cancel();
         interaction.pointer.reset(true, window.cursor_position());
@@ -1285,7 +1318,10 @@ fn interact(
     let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
     let align = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
     let allowed = WindowSet::from_filter(|id| presentation.window(id).interactive());
-    if interaction.grab.is_none() && interaction.press.held().is_none() && interaction.surface_press.is_none() {
+    if interaction.grab.is_none()
+        && interaction.press.held().is_none()
+        && interaction.surface_press.is_none()
+    {
         let selection_command = if keys.just_pressed(KeyCode::Escape) {
             model.0.clear_selection();
             true
@@ -1300,7 +1336,11 @@ fn interact(
             }
             true
         } else if ctrl && keys.just_pressed(KeyCode::KeyT) {
-            let kind = if align { Arrangement::Cascade } else { Arrangement::Tile };
+            let kind = if align {
+                Arrangement::Cascade
+            } else {
+                Arrangement::Tile
+            };
             model.0.arrange_selection(kind, allowed);
             true
         } else {
@@ -1313,7 +1353,11 @@ fn interact(
         }
     }
     // Dock shortcuts only affect a settled normal window; never steal capture.
-    if ctrl && interaction.grab.is_none() && interaction.press.held().is_none() && interaction.surface_press.is_none() {
+    if ctrl
+        && interaction.grab.is_none()
+        && interaction.press.held().is_none()
+        && interaction.surface_press.is_none()
+    {
         if let Some(id) = model
             .0
             .focused()
@@ -1369,7 +1413,8 @@ fn interact(
             PointerAction::Press(button, Some(cursor))
                 if matches!(button, MouseButton::Left | MouseButton::Right)
                     && interaction.grab.is_none()
-                    && interaction.press.held().is_none() && interaction.surface_press.is_none() =>
+                    && interaction.press.held().is_none()
+                    && interaction.surface_press.is_none() =>
             {
                 if let Some(hit) = hit_at(cursor, &model.0, &presentation, camera, &hits) {
                     if button == MouseButton::Left && hit.part.click_action().is_some() {
@@ -1382,23 +1427,42 @@ fn interact(
                             model.0.dispatch(hit.app, Action::Focus);
                             model.0.toggle_selection(hit.app);
                         }
-                    } else if hit.app.is_native() && hit.part == Part::Surface
-                        && !keys.pressed(KeyCode::AltLeft) && !keys.pressed(KeyCode::AltRight)
+                    } else if hit.app.is_native()
+                        && hit.part == Part::Surface
+                        && !keys.pressed(KeyCode::AltLeft)
+                        && !keys.pressed(KeyCode::AltRight)
                     {
                         // Map to the displayed content quad before raising the window.
                         // The press position, not its later focused depth, owns the click.
-                        if let Some(pixel) = content.iter().find(|(piece, _)| piece.app == hit.app && matches!(piece.kind, PieceKind::Content))
-                            .and_then(|(_, transform)| native_apps::coords(camera, transform, cursor, true))
+                        if let Some(pixel) = content
+                            .iter()
+                            .find(|(piece, _)| {
+                                piece.app == hit.app && matches!(piece.kind, PieceKind::Content)
+                            })
+                            .and_then(|(_, transform)| {
+                                native_apps::coords(camera, transform, cursor, true)
+                            })
                         {
                             model.0.dispatch(hit.app, Action::Focus);
                             model.0.clear_selection();
-                            interaction.surface_press = Some(native_apps::SurfacePress { app: hit.app, button, cursor, pixel });
+                            interaction.surface_press = Some(native_apps::SurfacePress {
+                                app: hit.app,
+                                button,
+                                cursor,
+                                pixel,
+                            });
                         }
                     } else {
                         let lock_aspect =
                             keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
                         interaction.grab = begin_grab(
-                            &mut model.0, hit, cursor, button, camera, lock_aspect, allowed,
+                            &mut model.0,
+                            hit,
+                            cursor,
+                            button,
+                            camera,
+                            lock_aspect,
+                            allowed,
                         );
                     }
                 } else if button == MouseButton::Left && !ctrl {
@@ -1406,14 +1470,31 @@ fn interact(
                 }
             }
             PointerAction::Release(button, cursor) => {
-                if let Some(press) = interaction.surface_press.filter(|press| press.button == button) {
+                if let Some(press) = interaction
+                    .surface_press
+                    .filter(|press| press.button == button)
+                {
                     interaction.surface_press = None;
                     // A click must release on the same unobscured content, with
                     // a small motion tolerance. No drag or chrome action leaks.
-                    if let Some(cursor) = cursor.filter(|cursor| cursor.distance(press.cursor) <= 8.0) {
-                        if hit_at(cursor, &model.0, &presentation, camera, &hits) == Some(Hit { app: press.app, part: Part::Surface })
-                            && content.iter().find(|(piece, _)| piece.app == press.app && matches!(piece.kind, PieceKind::Content))
-                                .and_then(|(_, transform)| native_apps::coords(camera, transform, cursor, true)).is_some()
+                    if let Some(cursor) =
+                        cursor.filter(|cursor| cursor.distance(press.cursor) <= 8.0)
+                    {
+                        if hit_at(cursor, &model.0, &presentation, camera, &hits)
+                            == Some(Hit {
+                                app: press.app,
+                                part: Part::Surface,
+                            })
+                            && content
+                                .iter()
+                                .find(|(piece, _)| {
+                                    piece.app == press.app
+                                        && matches!(piece.kind, PieceKind::Content)
+                                })
+                                .and_then(|(_, transform)| {
+                                    native_apps::coords(camera, transform, cursor, true)
+                                })
+                                .is_some()
                         {
                             apps.click(press);
                         }
@@ -1454,7 +1535,10 @@ fn interact(
         interaction.grab = None;
     }
     interaction.guides = Guides::default();
-    if interaction.surface_press.is_some_and(|press| !buttons.pressed(press.button)) {
+    if interaction
+        .surface_press
+        .is_some_and(|press| !buttons.pressed(press.button))
+    {
         interaction.surface_press = None;
     }
     if !buttons.pressed(MouseButton::Left) {
@@ -1475,7 +1559,8 @@ fn toggle_shadows(
     desk: Res<keyboard_desk::KeyboardDesk>,
     mut light: Query<&mut DirectionalLight, With<KeyLight>>,
 ) {
-    if desk.blocks_scene() || !keys.just_pressed(KeyCode::F8)
+    if desk.blocks_scene()
+        || !keys.just_pressed(KeyCode::F8)
         || !windows.single().is_ok_and(|window| window.focused)
         || interaction.grab.is_some()
         || interaction.press.held().is_some()

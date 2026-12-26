@@ -113,3 +113,9 @@ Initial source CI passed Linux compilation/tests and Windows compilation. These 
 ## M3.1 — Independent native application acceptance
 
 See [native application protocol and qualification](m3-native-apps.md). Retain the display-free two-PID protocol smoke output on Windows/Linux and the separate `native-apps` graphical lane's PNG/MP4, including pupil following, flags/reveal, minimisation retaining PID and game state, rotation, close/reopen and child crash isolation. Capture actual rendered Wyndlet output, not source-app mockups; record exact commit, driver/backend and hardware. Physical-GPU acceptance is separate.
+
+## M3.2 — Surface negotiation and damage
+
+Use the [native app protocol](m3-native-apps.md) display-free process smoke to verify both negotiated raster sizes, independent reconstruction of changed rectangles, unchanged acknowledgements, sequence and bounds validation, and application state surviving a density change. The native desktop smoke also captures actual maximise/restore at both densities and checks the same child PID and board appearance. Record byte counts separately from GPU-upload cost.
+
+The merged accessibility/native-app source at `b84997a` failed locked resolution before compilation. Do not remove `--locked` from builds. To repair a deliberately changed workspace graph, run `cargo metadata --format-version 1` with the pinned toolchain using the existing lockfile, inspect `git diff -- Cargo.lock`, then run `cargo metadata --format-version 1 --locked` and the normal locked checks. The dedicated CI lockfile job retains a Cargo-generated correction for review without committing it or claiming build success.

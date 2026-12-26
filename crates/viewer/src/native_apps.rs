@@ -1,7 +1,7 @@
 //! Process-backed surfaces. Only the fixed, reviewed sibling executables can
 //! be launched. Child IO and decoding never execute on the renderer thread.
 use crate::{DesktopCamera, Interaction, Model, PieceKind, WindowPiece, keyboard_desk::KeyboardDesk};
-use crate::presentation::Presentation;
+use crate::{camera_view::View, presentation::Presentation};
 use bevy::{asset::RenderAssetUsages, prelude::*, render::render_resource::{Extent3d, TextureDimension, TextureFormat}, window::PrimaryWindow};
 use std::{
     collections::VecDeque,
@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 use wyndlet_core::{AppId, Mode, surface_pixel};
-use wyndlet_surface::{Frame, HEIGHT, Input, WIDTH, read_frame, write_input};
+use wyndlet_surface::{Frame, HEIGHT, Input, Resolution, Update, WIDTH, read_frame, write_input};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 const POINTER_INTERVAL: Duration = Duration::from_millis(33);
@@ -140,7 +140,8 @@ fn run_child(path: PathBuf, stop: &AtomicBool, commands: Receiver<Input>, replie
     let result: Result<(), String> = (|| {
         replies.try_send(Reply::Started(pid)).map_err(|_| "viewer disconnected")?;
         let mut seq = 1_u32;
-        let mut input = Input::Render;
+        let mut input = Input::Configure(Resolution::Standard);
+        let mut resolution = None;
         loop {
             if stop.load(Ordering::Acquire) { return Ok(()); }
             write_input(&mut stdin, seq, input).map_err(|e| e.to_string())?;
@@ -154,7 +155,8 @@ fn run_child(path: PathBuf, stop: &AtomicBool, commands: Receiver<Input>, replie
                     Err(_) => return Err("application output disconnected".into()),
                 }
             };
-            if frame.seq != seq { return Err("out-of-order application frame".into()); }
+            frame.validate_reply(seq, input, resolution).map_err(|e| e.to_string())?;
+            resolution = Some(frame.size);
             let mut reply = Reply::Frame(frame);
             loop {
                 if stop.load(Ordering::Acquire) { return Ok(()); }
@@ -188,7 +190,7 @@ fn run_child(path: PathBuf, stop: &AtomicBool, commands: Receiver<Input>, replie
     result
 }
 
-enum ImageChange { Clear(bool), Pixels(Vec<u8>) }
+enum ImageChange { Clear(bool), Frame(Frame) }
 
 #[derive(Default)]
 struct Slot {
@@ -202,6 +204,13 @@ struct Slot {
     pointer: Option<Input>,
     last_pointer: Option<Input>,
     last_sent: Option<Instant>,
+    resolution: Resolution,
+    desired: Resolution,
+    last_payload: usize,
+    full_updates: u64,
+    damage_updates: u64,
+    unchanged_updates: u64,
+    total_payload: u64,
 }
 
 impl Slot {
@@ -210,6 +219,13 @@ impl Slot {
         self.stopped = true;
         self.pid = None;
         self.seq = 0;
+        self.resolution = Resolution::Standard;
+        self.desired = Resolution::Standard;
+        self.last_payload = 0;
+        self.full_updates = 0;
+        self.damage_updates = 0;
+        self.unchanged_updates = 0;
+        self.total_payload = 0;
         self.clicks.clear();
         self.pointer = None;
         self.last_pointer = None;
@@ -221,7 +237,7 @@ impl Slot {
         self.failed = true;
     }
 
-    fn poll(&mut self, app: AppId, mode: Mode, visible: bool) -> Option<ImageChange> {
+    fn poll(&mut self, app: AppId, mode: Mode, visible: bool, can_configure: bool) -> Option<ImageChange> {
         let mut change = None;
         if mode == Mode::Closed && (!self.stopped || self.failed) {
             self.stop();
@@ -251,7 +267,19 @@ impl Slot {
                 Ok(Reply::Frame(frame)) => {
                     self.seq = frame.seq;
                     self.inflight = false;
-                    change = Some(ImageChange::Pixels(frame.rgba));
+                    self.resolution = frame.size;
+                    self.last_payload = frame.payload_len();
+                    self.total_payload = self.total_payload.saturating_add(self.last_payload as u64);
+                    match &frame.update {
+                        Update::Full(_) => self.full_updates = self.full_updates.saturating_add(1),
+                        Update::Damage(..) => self.damage_updates = self.damage_updates.saturating_add(1),
+                        Update::Unchanged => self.unchanged_updates = self.unchanged_updates.saturating_add(1),
+                    }
+                    // A zero-payload acknowledgement advances the sequence but
+                    // does not mark a GPU image dirty.
+                    if !matches!(&frame.update, Update::Unchanged) {
+                        change = Some(ImageChange::Frame(frame));
+                    }
                 },
                 Ok(Reply::Failed(error)) => { failure = Some(error); break; },
                 Err(TryRecvError::Empty) => break,
@@ -265,6 +293,8 @@ impl Slot {
         if !visible { self.clicks.clear(); self.pointer = None; return change; }
         if self.inflight { return change; }
         let input = self.clicks.front().copied().or_else(|| {
+            (can_configure && self.desired != self.resolution).then_some(Input::Configure(self.desired))
+        }).or_else(|| {
             if self.last_sent.is_none_or(|t| t.elapsed() >= POINTER_INTERVAL) { self.pointer } else { None }
         });
         if let Some(input) = input {
@@ -272,7 +302,7 @@ impl Slot {
                 Ok(()) => {
                     self.inflight = true;
                     if self.clicks.front() == Some(&input) { self.clicks.pop_front(); }
-                    else { self.pointer = None; self.last_pointer = Some(input); self.last_sent = Some(Instant::now()); }
+                    else if !matches!(input, Input::Configure(_)) { self.pointer = None; self.last_pointer = Some(input); self.last_sent = Some(Instant::now()); }
                 },
                 Err(TrySendError::Full(_)) => {},
                 Err(TrySendError::Disconnected(_)) => {
@@ -303,11 +333,83 @@ impl NativeApps {
     pub fn report(&self) -> [(Option<u32>, u32, bool); 2] {
         self.0.each_ref().map(|slot| (slot.pid, slot.seq, slot.failed))
     }
+    pub fn surface_report(&self) -> [SurfaceReport; 2] {
+        self.0.each_ref().map(|slot| SurfaceReport {
+            width: slot.resolution.width(),
+            height: slot.resolution.height(),
+            last_payload: slot.last_payload,
+            full_updates: slot.full_updates,
+            damage_updates: slot.damage_updates,
+            unchanged_updates: slot.unchanged_updates,
+            total_payload: slot.total_payload,
+        })
+    }
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SurfaceReport {
+    width: u32,
+    height: u32,
+    last_payload: usize,
+    full_updates: u64,
+    damage_updates: u64,
+    unchanged_updates: u64,
+    total_payload: u64,
+}
+
+/// Use the longest projected horizontal and vertical edges, in physical
+/// pixels. Hysteresis avoids repeated Configure while near a tier boundary.
+fn choose_resolution(current: Resolution, extent: Vec2) -> Resolution {
+    if !extent.is_finite() || extent.min_element() <= 0.0 {
+        return current;
+    }
+    match current {
+        Resolution::Standard if extent.x > 560.0 || extent.y > 330.0 => Resolution::Double,
+        Resolution::Double if extent.x < 420.0 && extent.y < 245.0 => Resolution::Standard,
+        _ => current,
+    }
+}
+
+fn projected_extent(camera: (&Camera, &GlobalTransform), transform: &GlobalTransform, dpi: f32) -> Option<Vec2> {
+    let project = |x, y| {
+        camera.0.world_to_viewport(camera.1, transform.affine().transform_point3(Vec3::new(x, y, 0.0))).ok()
+    };
+    let a = project(-0.5, 0.5)?;
+    let b = project(0.5, 0.5)?;
+    let c = project(-0.5, -0.5)?;
+    let d = project(0.5, -0.5)?;
+    Some(Vec2::new(a.distance(b).max(c.distance(d)), a.distance(c).max(b.distance(d))) * dpi)
+}
+
+fn update_texture(image: &mut Image, frame: Frame) -> std::io::Result<()> {
+    let size = frame.size;
+    match frame.update {
+        Update::Full(pixels) => {
+            if image.texture_descriptor.size.width != size.width() || image.texture_descriptor.size.height != size.height() {
+                *image = Image::new(
+                    Extent3d { width: size.width(), height: size.height(), depth_or_array_layers: 1 },
+                    TextureDimension::D2, pixels, TextureFormat::Rgba8UnormSrgb, RenderAssetUsages::default(),
+                );
+            } else {
+                image.data = Some(pixels);
+            }
+        }
+        Update::Damage(rect, pixels) => {
+            if image.texture_descriptor.size.width != size.width() || image.texture_descriptor.size.height != size.height() {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "stale texture baseline"));
+            }
+            let dest = image.data.as_mut().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "missing texture baseline"))?;
+            Frame::apply_damage(size, rect, &pixels, dest)?;
+        }
+        Update::Unchanged => {}
+    }
+    Ok(())
 }
 
 pub(crate) fn update(
     mut apps: ResMut<NativeApps>, model: Res<Model>, presentation: Res<Presentation>,
-    interaction: Res<Interaction>, desk: Res<KeyboardDesk>, windows: Query<&Window, With<PrimaryWindow>>,
+    interaction: Res<Interaction>, desk: Res<KeyboardDesk>, view: Res<View>, windows: Query<&Window, With<PrimaryWindow>>,
     camera: Query<(&Camera, &GlobalTransform), With<DesktopCamera>>,
     pieces: Query<(&WindowPiece, &GlobalTransform)>, textures: Query<&NativeTexture>,
     mut images: ResMut<Assets<Image>>,
@@ -318,6 +420,19 @@ pub(crate) fn update(
         let app = texture.0;
         let visible = model.0.presented(app) && presentation.window(app).interactive();
         let Some(slot) = apps.slot(app) else { continue; };
+        // Density changes only when the shell and camera are settled and no
+        // input is captured. Logical click coordinates never change.
+        let can_configure = visible && !view.transitioning() && interaction.grab.is_none()
+            && interaction.surface_press.is_none() && interaction.press.held().is_none();
+        if can_configure {
+            if let (Ok(window), Ok(cam), Some((_, transform))) = (
+                windows.single(), camera.single(), pieces.iter().find(|(piece, _)| piece.app == app && matches!(piece.kind, PieceKind::Content)),
+            ) {
+                if let Some(extent) = projected_extent(cam, transform, window.scale_factor() as f32) {
+                    slot.desired = choose_resolution(slot.resolution, extent);
+                }
+            }
+        }
         if app == AppId::Xeyes && visible {
             let gaze = pointer.and_then(|cursor| {
                 let cam = camera.single().ok()?;
@@ -328,13 +443,46 @@ pub(crate) fn update(
             slot.pointer = (slot.last_pointer != Some(gaze)).then_some(gaze);
         }
         // Only mark a texture changed when a new frame or lifecycle update arrives.
-        if let Some(change) = slot.poll(app, model.0.window(app).mode, visible) {
+        if let Some(change) = slot.poll(app, model.0.window(app).mode, visible, can_configure) {
             if let Some(mut image) = images.get_mut(&texture.1) {
                 match change {
                     ImageChange::Clear(failed) => *image = placeholder(failed),
-                    ImageChange::Pixels(pixels) => image.data = Some(pixels),
+                    ImageChange::Frame(frame) => {
+                        if let Err(error) = update_texture(&mut image, frame) {
+                            slot.fail(app, &error.to_string());
+                            *image = placeholder(true);
+                        }
+                    }
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn density_hysteresis_and_invalid_projection() {
+        assert_eq!(choose_resolution(Resolution::Standard, Vec2::new(800.0, 400.0)), Resolution::Double);
+        assert_eq!(choose_resolution(Resolution::Double, Vec2::new(500.0, 290.0)), Resolution::Double);
+        assert_eq!(choose_resolution(Resolution::Standard, Vec2::new(500.0, 290.0)), Resolution::Standard);
+        assert_eq!(choose_resolution(Resolution::Double, Vec2::new(400.0, 200.0)), Resolution::Standard);
+        assert_eq!(choose_resolution(Resolution::Double, Vec2::splat(f32::NAN)), Resolution::Double);
+    }
+    #[test]
+    fn image_baseline_changes_density_and_applies_delta() {
+        use wyndlet_surface::DamageRect;
+        let size = Resolution::Double;
+        let mut image = placeholder(false);
+        let patch = || Frame { seq: 2, size, update: Update::Damage(DamageRect { x: 10, y: 4, width: 1, height: 1 }, vec![1, 2, 3, 255]) };
+        assert!(update_texture(&mut image, patch()).is_err());
+        update_texture(&mut image, Frame { seq: 1, size, update: Update::Full(vec![0; size.byte_len()]) }).unwrap();
+        assert_eq!(image.texture_descriptor.size.width, 960);
+        update_texture(&mut image, patch()).unwrap();
+        let offset = (4 * 960 + 10) * 4;
+        let data = image.data.as_ref().unwrap();
+        assert_eq!(&data[offset..offset+4], &[1, 2, 3, 255]);
+        assert_eq!(data.iter().filter(|&&v| v != 0).count(), 4);
     }
 }

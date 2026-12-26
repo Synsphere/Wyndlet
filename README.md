@@ -8,7 +8,7 @@ Wyndlet is a standalone native Rust windowing environment for the [Synsphere](ht
 
 The long-term goal is an extensible spatial desktop for local and remote Potbot applications via Xpra. The current priority is **building and qualifying the independent desktop with process-backed native applications**, before the optional Xpra backend is introduced.
 
-> **Status:** M3.1 source candidate, not a production release. The initial commit compiled on Linux and Windows in provisional CI. The reviewed CI-generated Cargo.lock is retained; exact-head locked builds, software-rendered smoke, physical-GPU graphical acceptance and performance measurements remain separate qualification gates. No Potbot, Xpra or Syn service is needed to run the desktop or its two native apps. Building requires a Rust toolchain and dependencies.
+> **Status:** M3.2 source candidate, not a production release. The initial commit compiled on Linux and Windows in provisional CI. The latest accessibility/native-app merge has a Cargo lockfile mismatch; a Cargo-generated correction must be reviewed and committed before locked builds pass. Exact-head locked builds, software-rendered smoke, physical-GPU graphical acceptance and performance measurements remain separate qualification gates. No Potbot, Xpra or Syn service is needed to run the desktop or its two native apps. Building requires a Rust toolchain and dependencies.
 
 ## Features in the current source
 
@@ -22,14 +22,14 @@ The long-term goal is an extensible spatial desktop for local and remote Potbot 
 - A GPU-independent Rust core for state, transforms and hit-testing.
 - Independent native Xeyes and Minesweeper processes, with private bounded surface/input IPC.
 
-### Native applications (M3.1)
+### Native applications (M3.1–M3.2)
 
 | App | Behaviour |
 | --- | --- |
 | Xeyes (`wyndlet-xeyes`) | Two pupils follow the pointer within the spatial desktop, including when it is over another window. |
 | Minesweeper (`wyndlet-minesweeper`) | Playable 9×9 board, ten mines, safe first reveal, flood fill, right-click flags, win/loss and New Game. |
 
-Each runs in its own native child process and draws its own pixels; the compositor owns only its local window geometry, input routing and texture. Minimise preserves the child and app state, Close stops the owned child, and reopening launches a fresh one. These original implementations need no X11 application server or Xpra. Fresh desktops open the two native apps. Press 5 or 6 to launch them from an existing layout. See [native app architecture and acceptance](docs/m3-native-apps.md).
+Each runs in its own native child process and draws its own pixels; the compositor owns only its local window geometry, input routing and texture. Minimise preserves the child and app state, Close stops the owned child, and reopening launches a fresh one. These original implementations need no X11 application server or Xpra. Fresh desktops open the two native apps. Press 5 or 6 to launch them from an existing layout. M3.2 negotiates standard/2× raster density and sends changed rectangles rather than complete pixels for every input. See [native app architecture and acceptance](docs/m3-native-apps.md).
 
 ### Static regression fixtures
 
@@ -68,9 +68,9 @@ Analytic ray-box picking compares hits in world-ray distance even with scaled ob
 | Scene and rendering | Bevy 0.20.1 / wgpu (repository pin) |
 | Local policy | wyndlet-core |
 | Desktop executable | wyndlet |
-| Native app surfaces | wyndlet-surface v1 (bounded full frames, input) |
+| Native app surfaces | wyndlet-surface v2 (negotiated density, bounded damage, input) |
 | Native apps | Independent Rust executable targets in wyndlet-native-apps |
-| Future live surfaces | Dynamic identities, damage and backend-neutral events/commands |
+| Future live surfaces | Dynamic identities, multiple surfaces, GPU partial uploads and backend-neutral events/commands |
 | Future Potbot adapter | Existing scoped Xpra decoder/transport, later native Rust |
 | Future remote workspaces | Existing Syn routes and admission controls |
 

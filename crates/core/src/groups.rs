@@ -176,7 +176,11 @@ impl Desktop {
         }
         if !self.selection.contains(id) {
             let group = self.group_members(id);
-            self.selection = if group.is_empty() { WindowSet::one(id) } else { group };
+            self.selection = if group.is_empty() {
+                WindowSet::one(id)
+            } else {
+                group
+            };
         }
         self.selection = self.selection().intersection(allowed);
     }
@@ -227,7 +231,14 @@ impl Desktop {
         if let Some((dx, dy)) = capture.bounded_delta(dx, dy) {
             for id in capture.members().iter() {
                 if let Some(pose) = capture.origins[id.index()] {
-                    self.set_pose(id, Pose { x: pose.x + dx, y: pose.y + dy, ..pose });
+                    self.set_pose(
+                        id,
+                        Pose {
+                            x: pose.x + dx,
+                            y: pose.y + dy,
+                            ..pose
+                        },
+                    );
                 }
             }
         }
@@ -240,7 +251,11 @@ impl Desktop {
         }
         // Back-to-front order makes cascaded title bars deterministic.
         let order = self.order;
-        for (i, id) in order.into_iter().filter(|&id| selected.contains(id)).enumerate() {
+        for (i, id) in order
+            .into_iter()
+            .filter(|&id| selected.contains(id))
+            .enumerate()
+        {
             self.set_pose(id, arrangement_pose(kind, i, selected.len()));
         }
     }
@@ -273,10 +288,17 @@ mod tests {
         d.toggle_selection(AppId::Terminal);
         d.group_selection();
         assert!(d.group_members(AppId::Terminal).is_empty());
-        assert_eq!(d.group_members(AppId::Files), d.group_members(AppId::Monitor));
+        assert_eq!(
+            d.group_members(AppId::Files),
+            d.group_members(AppId::Monitor)
+        );
         d.select_single(AppId::Monitor);
         d.ungroup_selection();
-        assert!(AppId::ALL.into_iter().all(|id| d.group_members(id).is_empty()));
+        assert!(
+            AppId::ALL
+                .into_iter()
+                .all(|id| d.group_members(id).is_empty())
+        );
     }
 
     #[test]
@@ -332,16 +354,26 @@ mod tests {
     fn tile_fits_every_selection_size_and_never_overlaps() {
         for count in 1..=APP_COUNT {
             let mut d = Desktop::default();
-            for id in AppId::NATIVE { d.dispatch(id, Action::Restore); }
+            for id in AppId::NATIVE {
+                d.dispatch(id, Action::Restore);
+            }
             let selected = WindowSet::from_filter(|id| id.index() < count);
             d.select_all(selected);
             d.arrange_selection(Arrangement::Tile, all());
-            let bounds: Vec<_> = selected.iter().map(|id| Bounds::for_pose(d.window(id).pose)).collect();
+            let bounds: Vec<_> = selected
+                .iter()
+                .map(|id| Bounds::for_pose(d.window(id).pose))
+                .collect();
             for (i, a) in bounds.iter().enumerate() {
                 assert!(a.left >= Bounds::DESK.left && a.right <= Bounds::DESK.right);
                 assert!(a.bottom >= Bounds::DESK.bottom && a.top <= Bounds::DESK.top);
                 for b in &bounds[i + 1..] {
-                    assert!(a.right < b.left || b.right < a.left || a.top < b.bottom || b.top < a.bottom);
+                    assert!(
+                        a.right < b.left
+                            || b.right < a.left
+                            || a.top < b.bottom
+                            || b.top < a.bottom
+                    );
                 }
             }
         }

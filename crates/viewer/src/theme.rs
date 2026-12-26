@@ -598,7 +598,10 @@ pub(crate) fn arguments(args: impl IntoIterator<Item = OsString>) -> Result<Laun
                 LayoutChoice::Explicit(PathBuf::from(path))
             };
         } else {
-            return Err(format!("Unknown Wyndlet argument: {}", arg.to_string_lossy()));
+            return Err(format!(
+                "Unknown Wyndlet argument: {}",
+                arg.to_string_lossy()
+            ));
         }
     }
     if check {
@@ -749,8 +752,14 @@ mod tests {
         assert!(parse(&["--theme", "a", "--theme", "b"]).is_err());
         assert!(parse(&["--check-theme", "a", "--acceptance-trace"]).is_err());
         use crate::session_layout::LayoutChoice;
-        assert!(matches!(parse(&["--acceptance-trace"]).unwrap(), Launch::Run(None, LayoutChoice::Disabled, false)));
-        assert!(matches!(parse(&["--acceptance-trace", "--layout", "demo.json"]).unwrap(), Launch::Run(None, LayoutChoice::Explicit(_), false)));
+        assert!(matches!(
+            parse(&["--acceptance-trace"]).unwrap(),
+            Launch::Run(None, LayoutChoice::Disabled, false)
+        ));
+        assert!(matches!(
+            parse(&["--acceptance-trace", "--layout", "demo.json"]).unwrap(),
+            Launch::Run(None, LayoutChoice::Explicit(_), false)
+        ));
         assert!(parse(&["--layout"]).is_err());
         assert!(parse(&["--layout", "a", "--no-layout"]).is_err());
         assert!(parse(&["--check-theme", "a", "--layout", "b"]).is_err());

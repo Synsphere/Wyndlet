@@ -13,8 +13,8 @@ use std::{
     time::{Duration, Instant},
 };
 use wyndlet_core::{
-    APP_COUNT, AppId, Desktop, Mode, Pose, WindowState, groups::WindowSet, snapshot::DesktopSnapshot,
-    spatial::DockSlot,
+    APP_COUNT, AppId, Desktop, Mode, Pose, WindowState, groups::WindowSet,
+    snapshot::DesktopSnapshot, spatial::DockSlot,
 };
 
 const PROFILE: &str = "wyndlet.layout/2";
@@ -50,7 +50,8 @@ impl Snapshot {
 
     fn restore(self) -> Result<(Desktop, View), String> {
         let desktop = Desktop::from_snapshot(self.desktop).map_err(str::to_owned)?;
-        let view = View::restored(self.camera_mode, self.orbits, self.radius).map_err(str::to_owned)?;
+        let view =
+            View::restored(self.camera_mode, self.orbits, self.radius).map_err(str::to_owned)?;
         Ok((desktop, view))
     }
 }
@@ -99,20 +100,37 @@ fn id_name(id: AppId) -> String {
         AppId::Notes => "notes",
         AppId::Xeyes => "xeyes",
         AppId::Minesweeper => "minesweeper",
-    }.to_owned()
+    }
+    .to_owned()
 }
 
 fn parse_id(name: &str) -> Result<AppId, String> {
-    AppId::ALL.into_iter().find(|&id| id_name(id) == name)
+    AppId::ALL
+        .into_iter()
+        .find(|&id| id_name(id) == name)
         .ok_or_else(|| format!("unknown window id: {name}"))
 }
 
 fn pose_array(pose: Pose) -> [f32; 6] {
-    [pose.x, pose.y, pose.yaw, pose.pitch, pose.width_scale, pose.height_scale]
+    [
+        pose.x,
+        pose.y,
+        pose.yaw,
+        pose.pitch,
+        pose.width_scale,
+        pose.height_scale,
+    ]
 }
 
 fn parse_pose([x, y, yaw, pitch, width_scale, height_scale]: [f32; 6]) -> Pose {
-    Pose { x, y, yaw, pitch, width_scale, height_scale }
+    Pose {
+        x,
+        y,
+        yaw,
+        pitch,
+        width_scale,
+        height_scale,
+    }
 }
 
 fn parse_mode(name: &str) -> Result<Mode, String> {
@@ -138,24 +156,30 @@ fn parse_slot(name: &str) -> Result<DockSlot, String> {
 impl Wire {
     fn from_snapshot(snapshot: &Snapshot) -> Self {
         let desktop = &snapshot.desktop;
-        let groups = AppId::ALL.into_iter().filter_map(|id| {
-            let group = desktop.groups[id.index()];
-            (group.iter().next() == Some(id)).then(|| group.iter().map(id_name).collect())
-        }).collect();
+        let groups = AppId::ALL
+            .into_iter()
+            .filter_map(|id| {
+                let group = desktop.groups[id.index()];
+                (group.iter().next() == Some(id)).then(|| group.iter().map(id_name).collect())
+            })
+            .collect();
         Self {
             profile: PROFILE.into(),
-            windows: AppId::ALL.into_iter().map(|id| {
-                let state = desktop.windows[id.index()];
-                SavedWindow {
-                    id: id_name(id),
-                    mode: format!("{:?}", state.mode),
-                    pose: pose_array(state.pose),
-                    dock: desktop.docking[id.index()].map(|(slot, pose)| SavedDock {
-                        slot: format!("{slot:?}"),
-                        floating_pose: pose_array(pose),
-                    }),
-                }
-            }).collect(),
+            windows: AppId::ALL
+                .into_iter()
+                .map(|id| {
+                    let state = desktop.windows[id.index()];
+                    SavedWindow {
+                        id: id_name(id),
+                        mode: format!("{:?}", state.mode),
+                        pose: pose_array(state.pose),
+                        dock: desktop.docking[id.index()].map(|(slot, pose)| SavedDock {
+                            slot: format!("{slot:?}"),
+                            floating_pose: pose_array(pose),
+                        }),
+                    }
+                })
+                .collect(),
             back_to_front: desktop.order.into_iter().map(id_name).collect(),
             focused: desktop.focused.map(id_name),
             groups,
@@ -173,13 +197,19 @@ impl Wire {
         if !legacy && self.profile != PROFILE {
             return Err(format!("unsupported layout profile: {}", self.profile));
         }
-        let count = if legacy { AppId::STATIC.len() } else { APP_COUNT };
+        let count = if legacy {
+            AppId::STATIC.len()
+        } else {
+            APP_COUNT
+        };
         if self.windows.len() != count || self.back_to_front.len() != count {
             return Err("layout window count does not match profile".into());
         }
         let parse = |name: &str| -> Result<AppId, String> {
             let id = parse_id(name)?;
-            if legacy && id.is_native() { return Err("native app in legacy layout".into()); }
+            if legacy && id.is_native() {
+                return Err("native app in legacy layout".into());
+            }
             Ok(id)
         };
         let mut desktop = Desktop::default().snapshot();
@@ -232,7 +262,10 @@ impl Wire {
         let snapshot = Snapshot {
             desktop,
             camera_mode,
-            orbits: [self.camera.perspective_orbit, self.camera.orthographic_orbit],
+            orbits: [
+                self.camera.perspective_orbit,
+                self.camera.orthographic_orbit,
+            ],
             radius: self.camera.radius,
         };
         // All model invariants and camera bounds must pass before returning.
@@ -245,7 +278,7 @@ fn read_snapshot(path: &Path) -> Result<Option<Snapshot>, String> {
     // Reject links, devices and named pipes before opening a user-selected path.
     match fs::symlink_metadata(path) {
         Ok(metadata) if !metadata.is_file() => return Err("layout is not a regular file".into()),
-        Ok(_) => {},
+        Ok(_) => {}
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.to_string()),
     }
@@ -258,7 +291,9 @@ fn read_snapshot(path: &Path) -> Result<Option<Snapshot>, String> {
         return Err("layout is not a regular file".into());
     }
     let mut data = Vec::new();
-    file.take(LIMIT + 1).read_to_end(&mut data).map_err(|e| e.to_string())?;
+    file.take(LIMIT + 1)
+        .read_to_end(&mut data)
+        .map_err(|e| e.to_string())?;
     if data.len() as u64 > LIMIT {
         return Err("layout exceeds 64 KiB".into());
     }
@@ -267,13 +302,17 @@ fn read_snapshot(path: &Path) -> Result<Option<Snapshot>, String> {
 }
 
 fn default_path() -> Option<PathBuf> {
-    let absolute_env = |name| std::env::var_os(name).map(PathBuf::from).filter(|p| p.is_absolute());
+    let absolute_env = |name| {
+        std::env::var_os(name)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+    };
     #[cfg(target_os = "windows")]
     let root = absolute_env("LOCALAPPDATA").map(|p| p.join("Wyndlet"));
     #[cfg(not(target_os = "windows"))]
-    let root = absolute_env("XDG_STATE_HOME").or_else(|| {
-        absolute_env("HOME").map(|p| p.join(".local/state"))
-    }).map(|p| p.join("wyndlet"));
+    let root = absolute_env("XDG_STATE_HOME")
+        .or_else(|| absolute_env("HOME").map(|p| p.join(".local/state")))
+        .map(|p| p.join("wyndlet"));
     root.map(|p| p.join("layout.json"))
 }
 
@@ -290,31 +329,46 @@ fn lock_path(path: &Path) -> Result<File, String> {
     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     let lock_file = sibling(path, ".lock");
     match fs::symlink_metadata(&lock_file) {
-        Ok(metadata) if !metadata.is_file() => return Err("layout lock is not a regular file".into()),
-        Ok(_) => {},
-        Err(error) if error.kind() == ErrorKind::NotFound => {},
+        Ok(metadata) if !metadata.is_file() => {
+            return Err("layout lock is not a regular file".into());
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
         Err(error) => return Err(error.to_string()),
     }
-    let lock = OpenOptions::new().read(true).write(true).create(true).truncate(false)
-        .open(lock_file).map_err(|e| e.to_string())?;
-    lock.try_lock().map_err(|e| format!("layout already in use or lock unavailable: {e:?}"))?;
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_file)
+        .map_err(|e| e.to_string())?;
+    lock.try_lock()
+        .map_err(|e| format!("layout already in use or lock unavailable: {e:?}"))?;
     Ok(lock)
 }
 
 fn atomic_save(path: &Path, snapshot: &Snapshot) -> Result<(), String> {
     // Do not replace a good file if a future model change breaks an invariant.
     snapshot.clone().restore()?;
-    let mut data = serde_json::to_vec_pretty(&Wire::from_snapshot(snapshot)).map_err(|e| e.to_string())?;
+    let mut data =
+        serde_json::to_vec_pretty(&Wire::from_snapshot(snapshot)).map_err(|e| e.to_string())?;
     data.push(b'\n');
     if data.len() as u64 > LIMIT {
         return Err("encoded layout exceeds limit".into());
     }
     // Same-directory replacement preserves the previous file if writing or
     // syncing fails. create_new avoids overwriting unrelated/stale scratch.
-    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default().as_nanos();
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
     let temp = sibling(path, &format!(".tmp-{}-{stamp}", std::process::id()));
-    let mut file = OpenOptions::new().write(true).create_new(true).open(&temp).map_err(|e| e.to_string())?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)
+        .map_err(|e| e.to_string())?;
     let result = file.write_all(&data).and_then(|()| file.sync_all());
     drop(file);
     let result = result.and_then(|()| fs::rename(&temp, path));
@@ -343,7 +397,10 @@ impl LayoutStore {
         Self::open_with_default(choice, Desktop::default())
     }
 
-    pub(crate) fn open_with_default(choice: LayoutChoice, desktop: Desktop) -> (Desktop, View, Self) {
+    pub(crate) fn open_with_default(
+        choice: LayoutChoice,
+        desktop: Desktop,
+    ) -> (Desktop, View, Self) {
         let view = View::default();
         let mut store = Self {
             writer: None,
@@ -386,26 +443,37 @@ impl LayoutStore {
                     restored
                 }
                 Err(error) => {
-                    eprintln!("Wyndlet layout {}: {error}; original retained, saving disabled", path.display());
+                    eprintln!(
+                        "Wyndlet layout {}: {error}; original retained, saving disabled",
+                        path.display()
+                    );
                     return (desktop, view, store);
                 }
             },
             Ok(None) => (desktop, view),
             Err(error) => {
-                eprintln!("Wyndlet layout {}: {error}; original retained, saving disabled", path.display());
+                eprintln!(
+                    "Wyndlet layout {}: {error}; original retained, saving disabled",
+                    path.display()
+                );
                 return (desktop, view, store);
             }
         };
         let (tx, rx) = mpsc::sync_channel::<Snapshot>(1);
-        let join = thread::Builder::new().name("wyndlet-layout".into()).spawn(move || {
-            let _lock = lock;
-            for snapshot in rx {
-                if let Err(error) = atomic_save(&path, &snapshot) {
-                    eprintln!("Wyndlet layout {}: {error}; automatic saving stopped", path.display());
-                    break;
+        let join = thread::Builder::new()
+            .name("wyndlet-layout".into())
+            .spawn(move || {
+                let _lock = lock;
+                for snapshot in rx {
+                    if let Err(error) = atomic_save(&path, &snapshot) {
+                        eprintln!(
+                            "Wyndlet layout {}: {error}; automatic saving stopped",
+                            path.display()
+                        );
+                        break;
+                    }
                 }
-            }
-        });
+            });
         match join {
             Ok(join) => store.writer = Some(Writer { tx, join }),
             Err(error) => eprintln!("Wyndlet layout writer unavailable: {error}"),
@@ -414,18 +482,23 @@ impl LayoutStore {
     }
 
     fn observe(&mut self, snapshot: Snapshot, busy: bool) {
-        if self.writer.is_none() { return; }
+        if self.writer.is_none() {
+            return;
+        }
         if snapshot != self.latest {
             self.latest = snapshot;
             self.changed = Instant::now();
         }
-        if busy || self.changed.elapsed() < DEBOUNCE || self.submitted.as_ref() == Some(&self.latest) {
+        if busy
+            || self.changed.elapsed() < DEBOUNCE
+            || self.submitted.as_ref() == Some(&self.latest)
+        {
             return;
         }
         if let Some(writer) = &self.writer {
             match writer.tx.try_send(self.latest.clone()) {
                 Ok(()) => self.submitted = Some(self.latest.clone()),
-                Err(TrySendError::Full(_)) => {}, // next idle frame submits newest snapshot
+                Err(TrySendError::Full(_)) => {} // next idle frame submits newest snapshot
                 Err(TrySendError::Disconnected(_)) => self.submitted = Some(self.latest.clone()),
             }
         }
@@ -453,12 +526,16 @@ pub(crate) fn observe(
     interaction: Res<Interaction>,
     presentation: Res<crate::presentation::Presentation>,
 ) {
-    if store.writer.is_none() { return; }
+    if store.writer.is_none() {
+        return;
+    }
     let busy = interaction.grab.is_some()
         || interaction.press.held().is_some()
         || interaction.surface_press.is_some()
         || view.transitioning()
-        || AppId::ALL.into_iter().any(|id| presentation.window(id).animating());
+        || AppId::ALL
+            .into_iter()
+            .any(|id| presentation.window(id).animating());
     store.observe(Snapshot::capture(&model.0, &view), busy);
 }
 
@@ -468,8 +545,12 @@ mod tests {
     use wyndlet_core::Action;
 
     fn sandbox() -> PathBuf {
-        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let root = std::env::temp_dir().join(format!("wyndlet-layout-{}-{stamp}", std::process::id()));
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("wyndlet-layout-{}-{stamp}", std::process::id()));
         fs::create_dir(&root).unwrap();
         root
     }
@@ -479,7 +560,8 @@ mod tests {
         let root = sandbox();
         let path = root.join("layout.json");
         let mut model = Desktop::default();
-        let view = View::restored(CameraMode::Orthographic, [[0.2, 0.1], [-0.2, 0.0]], 14.0).unwrap();
+        let view =
+            View::restored(CameraMode::Orthographic, [[0.2, 0.1], [-0.2, 0.0]], 14.0).unwrap();
         let first = Snapshot::capture(&model, &view);
         atomic_save(&path, &first).unwrap();
         assert_eq!(read_snapshot(&path).unwrap(), Some(first));
@@ -497,8 +579,10 @@ mod tests {
         let snapshot = Snapshot::capture(&old, &View::default());
         let mut wire = Wire::from_snapshot(&snapshot);
         wire.profile = LEGACY_PROFILE.into();
-        wire.windows.retain(|w| !parse_id(&w.id).unwrap().is_native());
-        wire.back_to_front.retain(|id| !parse_id(id).unwrap().is_native());
+        wire.windows
+            .retain(|w| !parse_id(&w.id).unwrap().is_native());
+        wire.back_to_front
+            .retain(|id| !parse_id(id).unwrap().is_native());
         let migrated = wire.decode().unwrap();
         assert_eq!(migrated, snapshot);
         let mut invalid = Wire::from_snapshot(&snapshot);
@@ -519,7 +603,10 @@ mod tests {
         wire.camera.radius = 100.0;
         assert!(wire.decode().is_err());
         let mut wire = Wire::from_snapshot(&snapshot);
-        wire.groups = vec![vec!["terminal".into(), "files".into()], vec!["files".into(), "notes".into()]];
+        wire.groups = vec![
+            vec!["terminal".into(), "files".into()],
+            vec!["files".into(), "notes".into()],
+        ];
         assert!(wire.decode().is_err());
     }
 

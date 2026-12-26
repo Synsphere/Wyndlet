@@ -22,7 +22,7 @@ The viewer supports `--acceptance-trace` for disposable graphical test fixtures.
 
 ## Native application surface boundary (M3.1)
 
-See [M3.1 native apps](m3-native-apps.md) for the two process-backed applications, inherited pipe protocol, supervision, lifecycle semantics and evidence gates. The viewer links only the wire protocol, not the app implementations. Full-frame IPC is the initial adapter, not yet an arbitrary dynamic registry or Xpra stream.
+See [M3.1 native apps](m3-native-apps.md) for the two process-backed applications, inherited pipe protocol, supervision, lifecycle semantics and evidence gates. The viewer links only the wire protocol, not the app implementations. M3.2 extends this initial adapter with negotiated raster density and bounded rectangular damage. It is not yet an arbitrary dynamic registry or Xpra stream, and partial GPU uploads remain future work.
 
 ## Future backend boundary (design only)
 

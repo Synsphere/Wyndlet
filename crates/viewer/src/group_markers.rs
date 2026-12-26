@@ -60,7 +60,13 @@ pub(crate) fn spawn(
     cube: &Handle<Mesh>,
     palette: &MarkerMaterials,
 ) {
-    for kind in [Kind::Left, Kind::Right, Kind::Top, Kind::Bottom, Kind::Badge] {
+    for kind in [
+        Kind::Left,
+        Kind::Right,
+        Kind::Top,
+        Kind::Bottom,
+        Kind::Badge,
+    ] {
         let entity = box_part(
             commands,
             root,
@@ -101,7 +107,11 @@ pub(crate) fn sync(
             } else {
                 selected.contains(marker.app) && visual.interactive()
             };
-        let visible = if show { Visibility::Inherited } else { Visibility::Hidden };
+        let visible = if show {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        };
         if *visibility != visible {
             *visibility = visible;
         }
@@ -137,7 +147,10 @@ pub(crate) fn sync(
             *transform = target;
         }
         let colour = if matches!(marker.kind, Kind::Badge) {
-            group.iter().next().map_or(&palette.selection, |id| &palette.groups[id.index()])
+            group
+                .iter()
+                .next()
+                .map_or(&palette.selection, |id| &palette.groups[id.index()])
         } else {
             &palette.selection
         };

@@ -298,7 +298,10 @@ pub(crate) fn controls(
     // The pointer handler runs first against the last presented camera. Keep
     // that camera and projection fixed while a drag or click owns input.
     // A mode key pressed during capture is ignored, not queued or replayed.
-    if interaction.grab.is_some() || interaction.press.held().is_some() || interaction.surface_press.is_some() {
+    if interaction.grab.is_some()
+        || interaction.press.held().is_some()
+        || interaction.surface_press.is_some()
+    {
         return;
     }
     let dt = time.delta_secs().min(0.05);
@@ -309,8 +312,11 @@ pub(crate) fn controls(
     let axis =
         |positive, negative| (keys.pressed(positive) as i32 - keys.pressed(negative) as i32) as f32;
     // Ctrl+arrow belongs to spatial docking, not camera orbit.
-    if !keys.pressed(KeyCode::ControlLeft) && !keys.pressed(KeyCode::ControlRight)
-        && !keys.pressed(KeyCode::AltLeft) && !keys.pressed(KeyCode::AltRight) {
+    if !keys.pressed(KeyCode::ControlLeft)
+        && !keys.pressed(KeyCode::ControlRight)
+        && !keys.pressed(KeyCode::AltLeft)
+        && !keys.pressed(KeyCode::AltRight)
+    {
         view.rotate(
             Vec2::new(
                 axis(KeyCode::ArrowRight, KeyCode::ArrowLeft),

@@ -1,29 +1,44 @@
 //! Tiny dependency-free raster helpers used only by native child binaries.
-use wyndlet_surface::{HEIGHT, WIDTH};
+use wyndlet_surface::Resolution;
 
 pub type Rgb = [u8; 3];
-pub struct Canvas<'a>(pub &'a mut [u8]);
+pub struct Canvas<'a> {
+    pixels: &'a mut [u8],
+    resolution: Resolution,
+}
 
-impl Canvas<'_> {
+impl<'a> Canvas<'a> {
+    pub fn new(pixels: &'a mut [u8], resolution: Resolution) -> Self {
+        assert_eq!(pixels.len(), resolution.byte_len());
+        Self { pixels, resolution }
+    }
     pub fn clear(&mut self, color: Rgb) {
-        for pixel in self.0.chunks_exact_mut(4) {
+        for pixel in self.pixels.chunks_exact_mut(4) {
             pixel.copy_from_slice(&[color[0], color[1], color[2], 255]);
         }
     }
 
     pub fn rect(&mut self, x: i32, y: i32, w: i32, h: i32, color: Rgb) {
-        for py in y.max(0)..(y + h).min(HEIGHT as i32) {
-            for px in x.max(0)..(x + w).min(WIDTH as i32) {
-                let index = (py as usize * WIDTH as usize + px as usize) * 4;
-                self.0[index..index + 4].copy_from_slice(&[color[0], color[1], color[2], 255]);
+        let scale = self.resolution.scale() as i32;
+        self.pixel_rect(x * scale, y * scale, w * scale, h * scale, color);
+    }
+
+    fn pixel_rect(&mut self, x: i32, y: i32, w: i32, h: i32, color: Rgb) {
+        let width = self.resolution.width() as usize;
+        for py in y.max(0)..(y + h).min(self.resolution.height() as i32) {
+            for px in x.max(0)..(x + w).min(width as i32) {
+                let index = (py as usize * width + px as usize) * 4;
+                self.pixels[index..index + 4].copy_from_slice(&[color[0], color[1], color[2], 255]);
             }
         }
     }
 
     pub fn ellipse(&mut self, cx: i32, cy: i32, rx: i32, ry: i32, color: Rgb) {
+        let scale = self.resolution.scale() as i32;
+        let (cx, cy, rx, ry) = (cx * scale, cy * scale, rx * scale, ry * scale);
         for dy in -ry..=ry {
             let dx = (rx as f32 * (1.0 - (dy as f32 / ry as f32).powi(2)).max(0.0).sqrt()) as i32;
-            self.rect(cx - dx, cy + dy, 2 * dx + 1, 1, color);
+            self.pixel_rect(cx - dx, cy + dy, 2 * dx + 1, 1, color);
         }
     }
 

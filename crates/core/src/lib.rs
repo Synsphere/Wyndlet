@@ -24,7 +24,14 @@ pub const APP_COUNT: usize = 6;
 impl AppId {
     pub const STATIC: [Self; 4] = [Self::Terminal, Self::Files, Self::Monitor, Self::Notes];
     pub const NATIVE: [Self; 2] = [Self::Xeyes, Self::Minesweeper];
-    pub const ALL: [Self; APP_COUNT] = [Self::Terminal, Self::Files, Self::Monitor, Self::Notes, Self::Xeyes, Self::Minesweeper];
+    pub const ALL: [Self; APP_COUNT] = [
+        Self::Terminal,
+        Self::Files,
+        Self::Monitor,
+        Self::Notes,
+        Self::Xeyes,
+        Self::Minesweeper,
+    ];
 
     pub const fn is_native(self) -> bool {
         matches!(self, Self::Xeyes | Self::Minesweeper)
@@ -244,7 +251,13 @@ impl Default for Desktop {
             mode: if i < 4 { Mode::Normal } else { Mode::Closed },
             pose: Pose {
                 x: if i % 2 == 0 { -2.48 } else { 2.48 },
-                y: if i >= 4 { 0.4 } else if i < 2 { 1.65 } else { -1.42 },
+                y: if i >= 4 {
+                    0.4
+                } else if i < 2 {
+                    1.65
+                } else {
+                    -1.42
+                },
                 yaw: if i % 2 == 0 { 0.12 } else { -0.12 },
                 pitch: if i < 2 { -0.045 } else { 0.045 },
                 width_scale: 1.0,
@@ -253,7 +266,14 @@ impl Default for Desktop {
         });
         Self {
             windows,
-            order: [AppId::Xeyes, AppId::Minesweeper, AppId::Terminal, AppId::Files, AppId::Monitor, AppId::Notes],
+            order: [
+                AppId::Xeyes,
+                AppId::Minesweeper,
+                AppId::Terminal,
+                AppId::Files,
+                AppId::Monitor,
+                AppId::Notes,
+            ],
             focused: Some(AppId::Notes),
             docking: [None; APP_COUNT],
             selection: WindowSet::default(),
@@ -423,9 +443,15 @@ impl Desktop {
 
     /// Cycle the stable app order, skipping hidden/closed windows in either direction.
     pub fn cycle_focus_direction(&mut self, backward: bool) {
-        let start = self.focused.map_or(if backward { 0 } else { APP_COUNT - 1 }, AppId::index);
+        let start = self
+            .focused
+            .map_or(if backward { 0 } else { APP_COUNT - 1 }, AppId::index);
         for step in 1..=APP_COUNT {
-            let index = if backward { (start + APP_COUNT - step) % APP_COUNT } else { (start + step) % APP_COUNT };
+            let index = if backward {
+                (start + APP_COUNT - step) % APP_COUNT
+            } else {
+                (start + step) % APP_COUNT
+            };
             let id = AppId::ALL[index];
             if self.window(id).mode.visible() {
                 self.focus(id);
@@ -539,13 +565,20 @@ mod tests {
     #[test]
     fn native_demo_has_two_distinct_visible_applications() {
         let mut desktop = Desktop::native_demo();
-        assert!(AppId::STATIC.into_iter().all(|id| desktop.window(id).mode == Mode::Closed));
+        assert!(
+            AppId::STATIC
+                .into_iter()
+                .all(|id| desktop.window(id).mode == Mode::Closed)
+        );
         assert!(AppId::NATIVE.into_iter().all(|id| desktop.presented(id)));
         assert_eq!(desktop.focused(), Some(AppId::Minesweeper));
         desktop.cycle_focus();
         assert_eq!(desktop.focused(), Some(AppId::Xeyes));
         let snapshot = desktop.snapshot();
-        assert_eq!(Desktop::from_snapshot(snapshot.clone()).unwrap().snapshot(), snapshot);
+        assert_eq!(
+            Desktop::from_snapshot(snapshot.clone()).unwrap().snapshot(),
+            snapshot
+        );
     }
 
     #[test]

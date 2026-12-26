@@ -2,7 +2,7 @@
 //! State is held exclusively in this process; minimise never resets it.
 use std::time::{SystemTime, UNIX_EPOCH};
 use wyndlet_native_apps::{Canvas, Rgb};
-use wyndlet_surface::{Input, serve};
+use wyndlet_surface::{Input, Resolution, serve};
 
 const SIDE: usize = 9;
 const CELLS: usize = SIDE * SIDE;
@@ -74,8 +74,8 @@ impl Game {
         let index = ((y - TOP) / CELL) as usize * SIDE + ((x - LEFT) / CELL) as usize;
         if right { self.toggle_flag(index); } else { self.reveal(index); }
     }
-    fn draw(&self, pixels: &mut [u8]) {
-        let mut c = Canvas(pixels);
+    fn draw(&self, resolution: Resolution, pixels: &mut [u8]) {
+        let mut c = Canvas::new(pixels, resolution);
         c.clear([17, 29, 42]);
         let text = [227, 237, 245];
         c.text(14, 15, "MINESWEEPER", 3, [132, 229, 215]);
@@ -126,7 +126,7 @@ impl Game {
 fn main() -> std::io::Result<()> {
     let seed = SystemTime::now().duration_since(UNIX_EPOCH).map_or(1, |t| t.as_nanos() as u64) ^ u64::from(std::process::id());
     let mut game = Game::new(seed);
-    serve(|input, pixels| { game.input(input); game.draw(pixels); })
+    serve(|input, resolution, pixels| { game.input(input); game.draw(resolution, pixels); })
 }
 
 #[cfg(test)]

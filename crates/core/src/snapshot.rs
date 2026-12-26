@@ -1,5 +1,7 @@
 //! Renderer-independent, validated desktop snapshots. No file or JSON dependency.
-use crate::{APP_COUNT, AppId, Desktop, Mode, Pose, WindowState, groups::WindowSet, spatial::DockSlot};
+use crate::{
+    APP_COUNT, AppId, Desktop, Mode, Pose, WindowState, groups::WindowSet, spatial::DockSlot,
+};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct DesktopSnapshot {
@@ -31,19 +33,24 @@ impl Desktop {
             }
             seen.insert(id);
         }
-        if snapshot.windows.iter().any(|w| w.pose != w.pose.constrained()) {
+        if snapshot
+            .windows
+            .iter()
+            .any(|w| w.pose != w.pose.constrained())
+        {
             return Err("invalid window pose");
         }
-        let maximised = WindowSet::from_filter(|id| {
-            snapshot.windows[id.index()].mode == Mode::Maximised
-        });
-        let expected_focus = snapshot.order.iter().rev().copied().find(|id| {
-            snapshot.windows[id.index()].mode.visible()
-        });
+        let maximised =
+            WindowSet::from_filter(|id| snapshot.windows[id.index()].mode == Mode::Maximised);
+        let expected_focus = snapshot
+            .order
+            .iter()
+            .rev()
+            .copied()
+            .find(|id| snapshot.windows[id.index()].mode.visible());
         if maximised.len() > 1
             || snapshot.focused != expected_focus
-            || (!maximised.is_empty()
-                && !snapshot.focused.is_some_and(|id| maximised.contains(id)))
+            || (!maximised.is_empty() && !snapshot.focused.is_some_and(|id| maximised.contains(id)))
         {
             return Err("inconsistent focus or maximised state");
         }
@@ -59,7 +66,9 @@ impl Desktop {
             if !group.is_empty()
                 && (group.len() < 2
                     || !group.contains(id)
-                    || group.iter().any(|other| snapshot.groups[other.index()] != group))
+                    || group
+                        .iter()
+                        .any(|other| snapshot.groups[other.index()] != group))
             {
                 return Err("inconsistent window group");
             }
