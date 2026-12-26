@@ -190,10 +190,11 @@ struct Instance {
     hover_sent: Option<(u64, RootInput)>,
     ordinary_press: Option<(Hit,RootInput)>,
     popup_dismiss: bool,
+    tooltip: HoverTooltip,
 }
 impl Instance {
     fn new(root: Source, endpoint: String, profile: Option<Arc<Profile>>) -> Self {
-        Self { root, endpoint, profile, worker: None, scene: None, epoch: 0, pid: None, busy: false, failed: false, last_poll: Instant::now(), displayed: None, retained: RetainedScene::default(), drag: None, input: VecDeque::new(), input_reply: None, hover_sent: None, ordinary_press: None, popup_dismiss: false }
+        Self { root, endpoint, profile, worker: None, scene: None, epoch: 0, pid: None, busy: false, failed: false, last_poll: Instant::now(), displayed: None, retained: RetainedScene::default(), drag: None, input: VecDeque::new(), input_reply: None, hover_sent: None, ordinary_press: None, popup_dismiss: false, tooltip: HoverTooltip::default() }
     }
     pub(crate) fn reset(&mut self) { self.clear(true); }
     fn clear(&mut self, terminate: bool) {
@@ -207,6 +208,7 @@ impl Instance {
         self.hover_sent = None;
         self.ordinary_press = None;
         self.popup_dismiss = false;
+        self.tooltip.dwell.clear();
     }
     // Cancel at the original revision only. Retry on backpressure; never
     // rebase an old press onto a newly recycled card slot.
@@ -706,6 +708,69 @@ fn image_kind(preview: &Preview) -> VisualKind {
     VisualKind::Image { aspect: f32::from(preview.width)/f32::from(preview.height) }
 }
 
+// Passive host-local decoration: no Hit, no child request, no revision,
+// no scene-node budget. Use only the current admitted card label/preview.
+type TooltipKey = (u64,u64,u16);
+type TooltipCandidate = (TooltipKey,[f32;2],[f32;2]);
+#[derive(Default)]
+struct HoverTooltip {
+    dwell: wyndlet_surface::spatial_controls::HoverDwell3D<TooltipKey>,
+    shown: Option<(TooltipKey,WindowLayout)>,
+    entities: Vec<Entity>,
+}
+impl HoverTooltip {
+    fn hide(&mut self, commands: &mut Commands) {
+        for entity in self.entities.drain(..) { commands.entity(entity).despawn(); }
+        self.shown=None;
+    }
+    fn update(&mut self, commands: &mut Commands, candidate: Option<TooltipCandidate>,
+        scene: Option<&Scene>, root: Option<Entity>, layout: WindowLayout, assets: Option<&SharedAssets>,
+        now: Instant, meshes: &mut Assets<Mesh>, materials: &mut Assets<StandardMaterial>, images: &mut Assets<Image>) {
+        let ready=self.dwell.observe(candidate.map(|(key,client,_)|(key,client)),now,Duration::from_millis(450),4.);
+        let Some((key,_,anchor))=candidate.filter(|_|ready) else {self.hide(commands);return;};
+        let Some((root,assets))=root.zip(assets) else {self.hide(commands);return;};
+        let Some(node)=scene.filter(|s|s.revision==key.1).and_then(|s|s.nodes.iter().find(|n|n.id==u32::from(key.2))) else {self.hide(commands);return;};
+        if self.shown==Some((key,layout)) {return;}
+        self.hide(commands);
+        let size=if node.preview.is_some() {[340,228]} else {[340,48]};
+        let Some(popup)=wyndlet_surface::spatial_controls::Popover3D::place(anchor,[10,8,980,542],size) else {return;};
+        let [x,y,w,h]=popup.bounds().map(f32::from);
+        // Keep the decoration at the front of the existing Cog volume.
+        let pose=Pose {center:[x+w/2.-500.,280.-y-h/2.,174.],orientation:Rigid::IDENTITY,extent:[w/2.,h/2.,4.]};
+        let material=materials.add(StandardMaterial {base_color:Color::srgb(0.08,0.14,0.19),unlit:true,..default()});
+        self.entities.push(commands.spawn((Name::new("Spatial hover popover"),Mesh3d(assets.cube.clone()),MeshMaterial3d(material),
+            visual_transform(pose,VisualKind::Solid,layout),ChildOf(root),NotShadowCaster,NotShadowReceiver)).id());
+        if !node.label.is_empty() {
+            let mesh=meshes.add(crate::geometry::lettering(&node.label,0.01,0.004));
+            self.entities.push(commands.spawn((Name::new("Spatial hover label"),Mesh3d(mesh),MeshMaterial3d(assets.white.clone()),
+                visual_transform(pose,label_kind(node),layout),ChildOf(root),NotShadowCaster,NotShadowReceiver)).id());
+        }
+        if let Some(preview)=&node.preview {
+            let material=preview_material(preview,materials,images);
+            self.entities.push(commands.spawn((Name::new("Spatial hover image"),Mesh3d(assets.quad.clone()),MeshMaterial3d(material),
+                visual_transform(pose,image_kind(preview),layout),ChildOf(root),NotShadowCaster,NotShadowReceiver)).id());
+        }
+        self.shown=Some((key,layout));
+    }
+}
+impl Instance {
+    fn tooltip_candidate(&self, id: AppId, interaction: &crate::Interaction) -> Option<TooltipCandidate> {
+        if self.root.cog!=Cog::MediaSlide || self.failed || self.busy || self.drag.is_some() || self.ordinary_press.is_some()
+            || self.popup_dismiss || !self.input.is_empty() || self.retained.motion.is_some()
+            || interaction.grab.is_some() || interaction.press.held().is_some() || interaction.surface_press.is_some() {return None;}
+        let scene=self.scene.as_ref()?;
+        if self.displayed!=Some((self.epoch,scene.revision,false)) || scene.nodes.iter().any(|n|n.id==323 && n.actionable) {return None;}
+        let (revision,RootInput::Mouse {node,click:false,client,canvas,..})=self.hover_sent? else {return None;};
+        if revision!=scene.revision || !(100..=111).contains(&node) && !(200..=206).contains(&node) {return None;}
+        if interaction.hovered!=Some(Hit {app:id,part:Part::Spatial {epoch:self.epoch,revision,node:u32::from(node)}}) {return None;}
+        // Reject stale hover samples if the queue was full or input lost focus.
+        if interaction.pointer.cursor()?.distance(Vec2::from_array(client))>0.5 {return None;}
+        let card=scene.nodes.iter().find(|n|n.id==u32::from(node) && n.actionable)?;
+        if card.label.is_empty() && card.preview.is_none() {return None;}
+        Some(((self.epoch,revision,node),client,canvas))
+    }
+}
+
 impl RetainedScene {
     fn reset(&mut self, commands: &mut Commands) {
         self.removed += self.objects.len() as u64;
@@ -852,7 +917,7 @@ impl RetainedScene {
     }
 }
 
-pub(crate) fn sync(mut commands: Commands, mut apps: ResMut<SpatialApp>, presentation: Res<Presentation>, settings: Res<crate::theme::ThemeConfig>, time: Res<Time>, roots: Query<(Entity, &WindowRoot)>, mut visuals: Query<&mut Transform, With<SpatialVisual>>, mut meshes: ResMut<Assets<Mesh>>, mut materials: ResMut<Assets<StandardMaterial>>, mut images: ResMut<Assets<Image>>) {
+pub(crate) fn sync(mut commands: Commands, mut apps: ResMut<SpatialApp>, presentation: Res<Presentation>, interaction: Res<crate::Interaction>, capture: Res<crate::app_input::Capture>, desk: Res<crate::keyboard_desk::KeyboardDesk>, settings: Res<crate::theme::ThemeConfig>, time: Res<Time>, roots: Query<(Entity, &WindowRoot)>, mut visuals: Query<&mut Transform, With<SpatialVisual>>, mut meshes: ResMut<Assets<Mesh>>, mut materials: ResMut<Assets<StandardMaterial>>, mut images: ResMut<Assets<Image>>) {
     for id in COG_SHELLS {
     let Some(app) = apps.get_mut(id) else { continue; };
     let layout = presentation.window(id).current.layout;
@@ -874,6 +939,12 @@ pub(crate) fn sync(mut commands: Commands, mut apps: ResMut<SpatialApp>, present
         app.displayed = Some(target);
     }
     app.retained.animate(time.delta_secs(),installed,layout,&mut visuals,&mut commands,&mut meshes);
+    let candidate=if presentation.window(id).interactive() && !capture.blocks_shortcuts() && !desk.blocks_scene() {
+        app.tooltip_candidate(id,&interaction)
+    } else {None};
+    let root=roots.iter().find_map(|(entity, root)| (root.0==id).then_some(entity));
+    app.tooltip.update(&mut commands,candidate,app.scene.as_deref(),root,layout,app.retained.assets.as_ref(),
+        Instant::now(),&mut meshes,&mut materials,&mut images);
     }
 }
 

@@ -61,6 +61,40 @@ impl PopupMenu3D {
     }
 }
 
+/// Single-panel placement for passive tooltips and other popovers. The
+/// supplied logical rectangle is bounded by the same policy as menus.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Popover3D { rect: [u16;4] }
+impl Popover3D {
+    pub fn place(anchor: [f32;2], viewport: [u16;4], size: [u16;2]) -> Option<Self> {
+        Some(Self {rect:PopupMenu3D::place(anchor,viewport,size,1,0)?.bounds()})
+    }
+    pub fn bounds(self) -> [u16;4] { self.rect }
+}
+
+/// Revision/identity-aware hover intent. Motion outside the screen-space
+/// slop restarts dwell; absent, invalid or replaced targets clear it.
+/// The caller supplies a monotonic clock, making this independently testable.
+pub struct HoverDwell3D<K> { candidate: Option<(K,[f32;2],std::time::Instant)> }
+impl<K> Default for HoverDwell3D<K> {
+    fn default() -> Self { Self {candidate:None} }
+}
+impl<K: Copy + Eq> HoverDwell3D<K> {
+    pub fn clear(&mut self) { self.candidate=None; }
+    pub fn observe(&mut self, target: Option<(K,[f32;2])>, now: std::time::Instant,
+        delay: std::time::Duration, slop: f32) -> bool {
+        let Some((key,point))=target.filter(|(_,p)|p.iter().all(|x|x.is_finite())) else {
+            self.clear(); return false;
+        };
+        if !slop.is_finite() || slop<0. {self.clear();return false;}
+        if self.candidate.is_none_or(|(old,origin,since)|old!=key || now<since
+            || (point[0]-origin[0]).hypot(point[1]-origin[1])>slop) {
+            self.candidate=Some((key,point,now));
+        }
+        self.candidate.is_some_and(|(_,_,since)|now.saturating_duration_since(since)>=delay)
+    }
+}
+
 /// Keyboard focus for a popup, dropdown or submenu. Disabled rows never
 /// receive focus; an empty menu has no active row. No scene or OS dependency.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -95,6 +129,36 @@ impl MenuFocus3D {
 #[cfg(test)]
 mod popup_tests {
     use super::*;
+    #[test]
+    fn hover_dwell_restarts_on_motion_revision_and_exit() {
+        use std::time::{Duration,Instant};
+        let t=Instant::now(); let delay=Duration::from_millis(450);
+        let mut hover=HoverDwell3D::default();
+        let a=Some(((1u64,1u64,100u16),[20.,20.]));
+        let b=Some(((1,2,100),[20.,20.]));
+        assert!(!hover.observe(a,t,delay,4.));
+        assert!(!hover.observe(a,t+Duration::from_millis(449),delay,4.));
+        assert!(hover.observe(a,t+delay,delay,4.));
+        let moved=Some(((1,1,100),[25.,20.]));
+        assert!(!hover.observe(moved,t+delay,delay,4.));
+        assert!(hover.observe(moved,t+delay*2,delay,4.));
+        assert!(!hover.observe(b,t+delay*2,delay,4.));
+        assert!(!hover.observe(None,t+delay*3,delay,4.));
+        assert!(!hover.observe(b,t+delay*3,delay,4.));
+        assert!(!hover.observe(Some(((1,2,100),[f32::NAN,0.])),t+delay*4,delay,4.));
+    }
+    #[test]
+    fn popover_bounds_and_invalid_geometry() {
+        for x in [-1000.,0.,10.,500.,989.,1000.,10000.] {
+            for y in [-1000.,0.,8.,280.,549.,560.,10000.] {
+                let [x,y,w,h]=Popover3D::place([x,y],[10,8,980,542],[340,228]).unwrap().bounds();
+                assert!(x>=10 && y>=8 && x+w<=990 && y+h<=550);
+                assert_eq!([w,h],[340,228]);
+            }
+        }
+        assert!(Popover3D::place([0.,0.],[0,0,100,100],[101,20]).is_none());
+        assert!(Popover3D::place([f32::INFINITY,0.],[0,0,100,100],[20,20]).is_none());
+    }
     #[test]
     fn cascading_menu_flips_and_never_overlaps_parent() {
         let viewport=[10,8,980,542];
