@@ -27,6 +27,13 @@ fn layout_control(id:u32)->bool {matches!(id,TRACK_SCROLL|HEADER_SPLIT|TRACK_HEI
 const DARK: [u8; 3] = [32, 49, 67];
 const CONTROL: [u8; 3] = [49, 82, 109];
 const GOLD: [u8; 3] = [204, 153, 63];
+const LOOP_TOGGLE:u32=13;
+const SNAP_TOGGLE:u32=14;
+const RANGE_CLEAR:u32=15;
+// The existing transport is polled, not an audio callback. Do not promise
+// frame-sized audition loops until the audio transport supports them.
+const MIN_LOOP_SECONDS:f64=0.1;
+const SNAP_RADIUS:f64=8.;
 const COLORS: [[u8;3];5] = [[53,124,154],[74,144,112],[151,94,164],[174,109,65],[103,120,182]];
 
 fn bad(message: impl Into<String>) -> io::Error { io::Error::new(io::ErrorKind::InvalidData, message.into()) }
@@ -266,21 +273,30 @@ fn tune(j:&J)->io::Result<Timeline> {
 #[derive(Clone,Debug)]
 enum Select { Seek(f64), Event(usize,usize), Bin(usize,f64,f64,usize) }
 #[derive(Clone,Debug)]
-struct Scrub { pointer:u32, before:f64, resume:bool, selection:Option<Select> }
+struct Scrub {
+    pointer:u32, before:f64, resume:bool, selection:Option<Select>,
+    range_anchor:Option<f64>, previous_range:Option<(f64,f64)>, previous_loop:bool,
+}
 #[derive(Clone,Copy,Debug)]
 enum LayoutAnchor { Scroll(ScrollBar3D,f32), Header(SplitPane3D,f32), Height }
 #[derive(Clone,Copy,Debug)]
 struct LayoutDrag { target:u32, anchor:LayoutAnchor, before:(f64,u16,u16) }
-struct Browser { timeline: Timeline, first: f64, span: f64, cursor:f64, page:usize, selected:Option<Select>, actions:BTreeMap<u32,Select>, transport:Transport, cues:Option<usize>, undo:Vec<Vec<Event>>, scrub:Option<Scrub>, track_offset:f64, header_width:u16, track_height:u16, layout_drag:Option<LayoutDrag> }
+struct Browser { timeline: Timeline, first: f64, span: f64, cursor:f64, page:usize, selected:Option<Select>, actions:BTreeMap<u32,Select>, transport:Transport, cues:Option<usize>, undo:Vec<Vec<Event>>, scrub:Option<Scrub>, track_offset:f64, header_width:u16, track_height:u16, layout_drag:Option<LayoutDrag>,
+    range:Option<(f64,f64)>, loop_enabled:bool, snap_enabled:bool, snap_points:Vec<f64>,
+}
 fn solid(id:u32,rect:[u16;4],title:&str,colour:[u8;3],actionable:bool,depth:u16,elevation:u16)->Node { Node {id,parent:0,rect,actionable,depth,elevation,yaw:0,colour,label:label(title),preview:None} }
 // The ruler uses the same bounded preview texture as other native controls.
 // Its visible playhead does not own a separate collider or block dragging.
-fn ruler_preview(fraction:Option<f64>)->Preview {
+fn ruler_preview(fraction:Option<f64>, range:Option<(f64,f64)>, looping:bool)->Preview {
     const WIDTH:usize=256; const HEIGHT:usize=6;
     let marker=fraction.map(|f|(f.clamp(0.,1.)*(WIDTH-1) as f64).round() as usize);
     let mut rgba=Vec::with_capacity(WIDTH*HEIGHT*4);
     for y in 0..HEIGHT {for x in 0..WIDTH {
         let rgb=if marker.is_some_and(|m|m.abs_diff(x)<=1) {GOLD}
+            else if range.is_some_and(|(a,b)| {
+                let t=x as f64/(WIDTH-1) as f64;
+                t>=a && t<=b
+            }) {if looping {[56,152,113]} else {[44,108,145]}}
             else if y>=HEIGHT/2 && (x%32==0 || x==WIDTH-1) {[155,180,195]}
             else {[27,43,59]};
         rgba.extend_from_slice(&[rgb[0],rgb[1],rgb[2],255]);
@@ -288,7 +304,22 @@ fn ruler_preview(fraction:Option<f64>)->Preview {
     Preview {width:WIDTH as u16,height:HEIGHT as u16,rgba}
 }
 impl Browser {
-    fn new(timeline:Timeline)->Self { let span=timeline.duration; Self {timeline,first:0.,span,cursor:0.,page:0,selected:None,actions:BTreeMap::new(),transport:Transport::new(span),cues:None,undo:vec![],scrub:None,track_offset:0.,header_width:200,track_height:132,layout_drag:None} }
+    fn new(timeline:Timeline)->Self {
+        let span=timeline.duration;
+        // Source events are immutable. Index their exact times once, not on
+        // every captured move. Envelope buckets are display-only, not cues.
+        let mut snap_points=vec![0.,span];
+        for lane in &timeline.lanes {
+            for e in &lane.events {
+                if !matches!(e.kind,Kind::Wave(_)) {
+                    snap_points.extend([e.start.clamp(0.,span),e.end.clamp(0.,span)]);
+                }
+            }
+        }
+        snap_points.sort_by(f64::total_cmp);snap_points.dedup();
+        Self {timeline,first:0.,span,cursor:0.,page:0,selected:None,actions:BTreeMap::new(),transport:Transport::new(span),cues:None,undo:vec![],scrub:None,track_offset:0.,header_width:200,track_height:132,layout_drag:None,
+            range:None,loop_enabled:false,snap_enabled:true,snap_points}
+    }
     fn clamp(&mut self) { self.span=self.span.clamp(self.timeline.duration.min(0.05),self.timeline.duration); self.first=self.first.clamp(0.,(self.timeline.duration-self.span).max(0.)); }
     fn track_pitch(&self)->u16 {self.track_height+TRACK_GAP}
     fn total_track_pixels(&self)->usize {
@@ -374,6 +405,60 @@ impl Browser {
     }
     fn remember(&mut self, lane:usize) { if self.undo.len()==32 {self.undo.remove(0);} self.undo.push(self.timeline.lanes[lane].events.clone()); }
     fn quantize(&self, value:f64)->f64 {let step=self.timeline.edit_step; (value/step).round().max(0.).min((self.timeline.duration/step).floor())*step}
+    fn pointer_time(&self, offset:f32)->f64 {
+        let width=f64::from(TIMELINE_RIGHT-self.header_width);
+        let time=(self.first+(f64::from(offset)/width).clamp(0.,1.)*self.span).clamp(0.,self.timeline.duration);
+        if self.snap_enabled {
+            let i=self.snap_points.partition_point(|&t|t<time);
+            let visible=|t:&f64|*t>=self.first && *t<=self.first+self.span;
+            let before=i.checked_sub(1).and_then(|j|self.snap_points.get(j)).copied().filter(visible);
+            let after=self.snap_points.get(i).copied().filter(visible);
+            let nearest=match (before,after) {
+                (Some(a),Some(b))=>Some(if time-a<=b-time {a}else{b}),
+                (a,b)=>a.or(b),
+            };
+            if let Some(t)=nearest.filter(|t|(t-time).abs()<=self.span*SNAP_RADIUS/width) {return t;}
+        }
+        // Retain sample/frame quantisation even with event snapping disabled.
+        self.quantize(time)
+    }
+    fn loop_bounds(&self)->Option<(f64,f64)> {
+        self.range.filter(|(a,b)|a.is_finite() && b.is_finite() && *a>=0. && *b<=self.timeline.duration && b-a>=MIN_LOOP_SECONDS)
+    }
+    fn clear_range(&mut self) {self.range=None;self.loop_enabled=false;}
+    fn range_fraction(&self)->Option<(f64,f64)> {
+        let (a,b)=self.range?;
+        if b<self.first || a>self.first+self.span {return None;}
+        Some((((a-self.first)/self.span).clamp(0.,1.),((b-self.first)/self.span).clamp(0.,1.)))
+    }
+    fn play_transport(&mut self) {
+        if self.loop_enabled {
+            if let Some((a,b))=self.loop_bounds() {
+                let at=self.transport.pos();
+                if at<a || at>=b {self.transport.pause();self.transport.seek(a);}
+            }
+        }
+        self.transport.play();
+    }
+    fn loop_restart((a,b):(f64,f64),at:f64)->Option<f64> {
+        if at<a {return Some(a);}
+        if at<b {return None;}
+        let next=a+(at-b).rem_euclid(b-a);
+        Some(if next>=b {a}else{next})
+    }
+    fn tick_transport(&mut self)->f64 {
+        let playing=self.transport.playing();
+        let at=self.transport.tick();
+        if playing && self.loop_enabled {
+            if let Some(next)=self.loop_bounds().and_then(|range|Self::loop_restart(range,at)) {
+                // Carry polling overshoot into the next pass. This also
+                // restarts playback at the natural end of the source.
+                self.transport.pause();self.transport.seek(next);self.transport.play();
+                return self.transport.pos();
+            }
+        }
+        at
+    }
     fn seek_cursor(&mut self, time:f64) {
         let at=self.quantize(time); self.transport.seek(at); self.cursor=at;
         self.selected=Some(Select::Seek(at));
@@ -392,8 +477,14 @@ impl Browser {
     }
     fn finish_scrub(&mut self,cancel:bool,resume:bool) {
         if let Some(held)=self.scrub.take() {
-            if cancel {self.transport.seek(held.before);self.cursor=held.before;self.selected=held.selection;}
-            if resume && held.resume && self.cursor<self.timeline.duration {self.transport.play();}
+            if cancel {
+                self.transport.seek(held.before);self.cursor=held.before;self.selected=held.selection;
+                self.range=held.previous_range;self.loop_enabled=held.previous_loop;
+            } else if held.range_anchor.is_some() {
+                if self.range.is_none_or(|(a,b)|b<=a) {self.clear_range();}
+                if self.loop_bounds().is_none() {self.loop_enabled=false;}
+            }
+            if resume && held.resume && (self.cursor<self.timeline.duration || self.loop_enabled) {self.play_transport();}
         }
     }
     fn pointer(&mut self,frame:PointerFrame) {
@@ -404,7 +495,9 @@ impl Browser {
         match e.kind {
             PointerKind::Down if self.scrub.is_none() && s.button==0 && s.buttons==1 && frame.geometry.is_some()=>{
                 let resume=self.transport.playing();self.transport.pause();
-                self.scrub=Some(Scrub {pointer:s.pointer_id,before:self.transport.pos(),resume,selection:self.selected.clone()});
+                let range_anchor=if s.modifiers&1!=0 {frame.geometry.map(|g|self.pointer_time(g.offset[0]))}else{None};
+                self.scrub=Some(Scrub {pointer:s.pointer_id,before:self.transport.pos(),resume,selection:self.selected.clone(),
+                    range_anchor,previous_range:self.range,previous_loop:self.loop_enabled});
             }
             PointerKind::Move if matching && s.buttons==1=>{},
             PointerKind::Up if matching && s.button==0 && s.buttons==0=>{},
@@ -414,13 +507,20 @@ impl Browser {
         if let Some(g)=frame.geometry {
             // The ruler face fills the same horizontal extent as its solid
             // and the timeline lanes, so visual time and hit time agree.
-            let fraction=(f64::from(g.offset[0])/f64::from(TIMELINE_RIGHT-self.header_width)).clamp(0.,1.);
-            self.seek_cursor(self.first+fraction*self.span);
+            let at=self.pointer_time(g.offset[0]);
+            if let Some(anchor)=self.scrub.as_ref().and_then(|h|h.range_anchor) {
+                self.range=Some((anchor.min(at),anchor.max(at)));
+                self.selected=None;
+            } else {
+                // A saved source anchor can be more precise than the nominal
+                // adapter edit step. Do not quantize it a second time.
+                self.transport.seek(at);self.cursor=at;self.selected=Some(Select::Seek(at));
+            }
         }
         if e.kind==PointerKind::Up {self.finish_scrub(false,true);}
     }
     fn root_input(&mut self,event:RootInput) {
-        self.cursor=self.transport.tick();
+        self.cursor=self.tick_transport();
         match event {
             RootInput::Wheel {region,mode,delta,modifiers,..} if modifiers&14==0=>{
                 let scale=match mode {DeltaMode::Pixel=>1./120.,DeltaMode::Line=>1.,DeltaMode::Page=>6.};
@@ -442,6 +542,7 @@ impl Browser {
                 NavigationKey::PageUp=>self.activate(4),NavigationKey::PageDown=>self.activate(5),
                 NavigationKey::Home=>self.seek_visible(0.),NavigationKey::End=>self.seek_visible(self.timeline.duration),
                 NavigationKey::Space if !repeat=>self.activate(8),
+                NavigationKey::Backspace if !repeat=>self.clear_range(),
                 _=>{},
             },
             _=>{},
@@ -449,13 +550,16 @@ impl Browser {
         self.clamp();
     }
     fn activate(&mut self,id:u32) {
-        self.cursor=self.transport.tick();
+        self.cursor=self.tick_transport();
         match id {
             1=>{self.first=0.;self.span=self.timeline.duration;},
             2|3=>{let center=self.cursor.clamp(self.first,self.first+self.span); self.span*=if id==2{0.5}else{2.}; self.first=center-self.span/2.;},
             4=>self.first-=self.span/2., 5=>self.first+=self.span/2.,
             6=>self.scroll_tracks(self.track_offset-self.track_stride()),7=>self.scroll_tracks(self.track_offset+self.track_stride()),
-            8=>self.transport.toggle(),
+            8=>if self.transport.playing(){self.transport.pause();}else{self.play_transport();},
+            LOOP_TOGGLE=>{if self.loop_bounds().is_some(){self.loop_enabled=!self.loop_enabled;}},
+            SNAP_TOGGLE=>self.snap_enabled=!self.snap_enabled,
+            RANGE_CLEAR=>self.clear_range(),
             9=>{
                 if self.cues.is_none() && self.timeline.lanes.len()<MAX_LANES {self.cues=Some(self.timeline.lanes.len());self.timeline.lanes.push(Lane{title:"Scratch cues".into(),events:vec![]});}
                 if let Some(l)=self.cues { if self.timeline.lanes[l].events.len()<256 && self.timeline.lanes.iter().map(|lane|lane.events.len()).sum::<usize>()<MAX_EVENTS {self.remember(l);let at=self.quantize(self.cursor);let i=self.timeline.lanes[l].events.len();self.timeline.lanes[l].events.push(event(at,at,"Cue",format!("Local cue {at:.6}s"),Kind::Point));self.selected=Some(Select::Event(l,i));self.reveal_track(l);} }
@@ -465,14 +569,17 @@ impl Browser {
             wire::POLL_NODE=>{},
             _=>if let Some(s)=self.actions.get(&id).cloned() { self.cursor=match &s {Select::Seek(t)=>*t,Select::Event(l,i)=>self.timeline.lanes[*l].events[*i].start,Select::Bin(_,a,b,_)=> (a+b)/2.};self.transport.seek(self.cursor);self.selected=Some(s); },
         }
-        self.cursor=self.transport.tick();self.clamp();
+        self.cursor=self.tick_transport();self.clamp();
     }
     fn scene(&mut self,revision:u64)->Scene {
-        self.cursor=self.transport.tick();self.actions.clear(); let mut nodes=vec![];
+        self.cursor=self.tick_transport();self.actions.clear(); let mut nodes=vec![];
         self.scroll_tracks(self.track_offset);
         let x=self.header_width;let w=TIMELINE_RIGHT-x;
         let last=(self.first+self.span).min(self.timeline.duration);
-        nodes.push(solid(if self.transport.playing(){wire::POLL_NODE}else{20},[10,10,620,42],&format!("{} | SOURCE READ ONLY",self.timeline.title),DARK,false,12,0));
+        nodes.push(solid(if self.transport.playing(){wire::POLL_NODE}else{20},[10,10,300,42],&format!("{} | SOURCE READ ONLY",self.timeline.title),DARK,false,12,0));
+        nodes.push(solid(LOOP_TOGGLE,[320,10,100,42],if self.loop_enabled {"LOOP ON"}else{"LOOP OFF"},if self.loop_enabled {GOLD}else{CONTROL},self.loop_bounds().is_some(),18,0));
+        nodes.push(solid(SNAP_TOGGLE,[430,10,100,42],if self.snap_enabled {"SNAP ON"}else{"SNAP OFF"},if self.snap_enabled {GOLD}else{CONTROL},true,18,0));
+        nodes.push(solid(RANGE_CLEAR,[540,10,90,42],if self.range.is_some(){"CLEAR RANGE"}else{"SHIFT+DRAG"},CONTROL,self.range.is_some(),18,0));
         nodes.push(solid(pointer::ROOT_INPUT_NODE,[800,10,190,42],"TIMELINE INPUT1",DARK,false,8,0));
         nodes.push(solid(TRACK_HEIGHT,[640,10,150,42],&format!("DRAG HEIGHT {}",self.track_height),CONTROL,true,18,0));
         nodes.push(solid(HEADER_SPLIT,[x-10,112,10,TRACK_BOTTOM-112],"",CONTROL,true,26,0));
@@ -491,7 +598,7 @@ impl Browser {
         }
         let mut ruler=solid(SCRUB,[x,132,w,24],"",CONTROL,true,14,0);
         let fraction=(self.cursor-self.first)/self.span;
-        ruler.preview=Some(ruler_preview((0. ..=1.).contains(&fraction).then_some(fraction)));
+        ruler.preview=Some(ruler_preview((0. ..=1.).contains(&fraction).then_some(fraction),self.range_fraction(),self.loop_enabled));
         self.actions.insert(SCRUB,Select::Seek(self.first+self.span/2.));
         nodes.push(ruler);
         nodes.push(solid(21,[10,112,x-20,35],&format!("{:.3}s",self.cursor),GOLD,false,20,0));
@@ -550,7 +657,9 @@ impl Browser {
             Some(Select::Event(l,i))=>{let e=&self.timeline.lanes[*l].events[*i];format!("{} | {}",e.detail,e.title)},
             Some(Select::Bin(l,a,b,n))=>format!("{}: {n} items / {a:.3}-{b:.3}s - ZOOM IN",self.timeline.lanes[*l].title),
             Some(Select::Seek(s))=>format!("Cursor {s:.6} s | {}",self.transport.label()),
-            None=>format!("{} | {}",self.transport.label(),self.timeline.clock),
+            None=>if let Some((a,b))=self.range {
+                format!("RANGE {a:.6}-{b:.6}s | {:.6}s{}",b-a,if self.loop_enabled {" LOOP"}else{""})
+            } else {format!("{} | {}",self.transport.label(),self.timeline.clock)},
         };
         nodes.push(solid(22,[10,458,980,42],&detail,DARK,false,10,0));
         nodes.push(solid(23,[10,510,335,40],&format!("{:.2}-{:.2}s / track {} / page {}",self.first,last,self.track_offset as usize/usize::from(self.track_pitch())+1,self.page+1),DARK,false,8,0));
@@ -618,6 +727,53 @@ fn main()->io::Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn range_drag_snaps_and_restores_on_cancel() {
+        let mut t=Timeline::new("Ranges".into(),"Seconds".into(),10.).unwrap();
+        t.edit_step=0.01;
+        t.lane("Beats",vec![event(2.05,2.05,"Beat","Saved",Kind::Point),event(7.0,7.0,"Beat","Saved",Kind::Point)]).unwrap();
+        t.lane("Envelope",vec![event(4.05,4.05,"Wave","Display",Kind::Wave(0.5))]).unwrap();
+        let mut b=Browser::new(t);
+        let frame=|kind,button,buttons,offset,mods|PointerFrame {revision:1,event:wyndlet_surface::spatial_pointer::Event {
+            kind,target:Target(SCRUB),related_target:None,sample:wyndlet_surface::spatial_pointer::Sample {pointer_id:1,pointer_type:PointerType::Mouse,is_primary:true,
+            client:[0.;2],canvas:[0.;2],button,buttons,pressure:if buttons==0 {0.}else{0.5},width:1.,height:1.,tilt_x:0,tilt_y:0,twist:0,modifiers:mods,timestamp_ms:0.}},
+            geometry:Some(pointer::HitGeometry {offset:[offset,0.],position:[0.;3],normal:[0.,0.,1.]})};
+        assert_eq!(b.pointer_time(156.),2.05);
+        assert_eq!(b.pointer_time(312.),4.0); // display envelope is not a snap point
+        b.pointer(frame(PointerKind::Down,0,1,546.,1));
+        b.pointer(frame(PointerKind::Move,-1,1,156.,0)); // modifiers latched at press
+        assert_eq!(b.range,Some((2.05,7.0)));assert_eq!(b.cursor,0.);
+        let scene=b.scene(2);scene.validate().unwrap();
+        assert_eq!(pointer::capture_intent(&scene).unwrap(),pointer::CaptureIntent::Requested(Target(SCRUB)));
+        b.pointer(frame(PointerKind::Up,0,0,156.,0));
+        b.activate(LOOP_TOGGLE);assert!(b.loop_enabled);
+        b.pointer(frame(PointerKind::Down,0,1,312.,1));
+        b.pointer(frame(PointerKind::Cancel,-1,0,0.,0));
+        assert_eq!(b.range,Some((2.05,7.0)));assert!(b.loop_enabled);
+        b.activate(SNAP_TOGGLE);assert_eq!(b.pointer_time(156.),2.0);
+        b.activate(RANGE_CLEAR);assert!(b.range.is_none()&&!b.loop_enabled);
+        b.scene(3).validate().unwrap();
+    }
+
+    #[test]
+    fn looping_restarts_after_transport_end_and_clear_stops_wrapping() {
+        let t=Timeline::new("Loop".into(),"Seconds".into(),10.).unwrap();
+        let mut b=Browser::new(t);
+        b.range=Some((2.,4.));b.activate(LOOP_TOGGLE);
+        b.transport.seek(8.);b.activate(8);
+        assert!(b.transport.playing());assert!((2. ..4.).contains(&b.transport.pos()));
+        // Simulate a delayed poll beyond the selected end; no sleeping needed.
+        b.transport.seek(5.);let at=b.tick_transport();assert!((2.9..4.).contains(&at));
+        b.activate(RANGE_CLEAR);b.transport.seek(5.);
+        assert!(b.tick_transport()>=5.);b.transport.pause();
+        // The same wrap calculation handles a natural end at duration.
+        assert_eq!(Browser::loop_restart((9.,10.),10.),Some(9.));
+        assert_eq!(Browser::loop_restart((2.,4.),5.),Some(3.));
+        assert_eq!(Browser::loop_restart((2.,4.),9.),Some(3.));
+        assert_eq!(Browser::loop_restart((2.,4.),1.),Some(2.));
+        assert_eq!(Browser::loop_restart((2.,4.),3.),None);
+    }
 
     #[test]
     fn track_viewport_preserves_budget_and_clips_partial_rows() {
