@@ -328,12 +328,15 @@ type TimeRange = (f64,f64);
 // Source timestamps, parameter values and provenance remain immutable.
 // Store timing and value overrides in one atomic history record.
 #[derive(Clone,Debug)]
-enum Undo { CueLane(usize,Vec<Event>), Item(ItemKey,Option<TimeRange>,Option<Kind>) }
+enum Undo { CueLane(usize,Vec<Event>), Item(ItemKey,Option<TimeRange>,Option<Kind>), Group(Vec<Undo>) }
+const GROUP_TOGGLE:u32=17;
+const MAX_GROUP_ITEMS:usize=256;
 #[derive(Clone,Copy,Debug)]
 struct ItemDrag { target:u32, key:ItemKey, before:TimeRange, preview:TimeRange, press:f32, resume:bool,
     before_kind:Kind, preview_kind:Kind, press_y:f32 }
 struct Browser { timeline: Timeline, first: f64, span: f64, cursor:f64, page:usize, selected:Option<Select>, actions:BTreeMap<u32,Select>, transport:Transport, cues:Option<usize>, undo:Vec<Undo>, scrub:Option<Scrub>, track_offset:f64, header_width:u16, track_height:u16, layout_drag:Option<LayoutDrag>,
     local_times:BTreeMap<ItemKey,TimeRange>, local_values:BTreeMap<ItemKey,Kind>, item_drag:Option<ItemDrag>, redo:Vec<Undo>,
+    group:BTreeSet<ItemKey>, group_before:BTreeMap<ItemKey,TimeRange>, group_delta:f64, group_overflow:bool,
     range:Option<(f64,f64)>, loop_enabled:bool, snap_enabled:bool, snap_points:Vec<f64>,
 }
 fn solid(id:u32,rect:[u16;4],title:&str,colour:[u8;3],actionable:bool,depth:u16,elevation:u16)->Node { Node {id,parent:0,rect,actionable,depth,elevation,yaw:0,colour,label:label(title),preview:None} }
@@ -370,7 +373,8 @@ impl Browser {
         }
         snap_points.sort_by(f64::total_cmp);snap_points.dedup();
         Self {timeline,first:0.,span,cursor:0.,page:0,selected:None,actions:BTreeMap::new(),transport:Transport::new(span),cues:None,undo:vec![],scrub:None,track_offset:0.,header_width:200,track_height:132,layout_drag:None,
-            range:None,loop_enabled:false,snap_enabled:true,snap_points,local_times:BTreeMap::new(),local_values:BTreeMap::new(),item_drag:None,redo:vec![]}
+            range:None,loop_enabled:false,snap_enabled:true,snap_points,local_times:BTreeMap::new(),local_values:BTreeMap::new(),item_drag:None,redo:vec![],
+            group:BTreeSet::new(),group_before:BTreeMap::new(),group_delta:0.,group_overflow:false}
     }
     fn clamp(&mut self) { self.span=self.span.clamp(self.timeline.duration.min(0.05),self.timeline.duration); self.first=self.first.clamp(0.,(self.timeline.duration-self.span).max(0.)); }
     fn track_pitch(&self)->u16 {self.track_height+TRACK_GAP}
@@ -483,26 +487,66 @@ impl Browser {
                 };
                 Undo::Item(key,previous,previous_kind)
             }
+            Undo::Group(changes)=>Undo::Group(changes.into_iter().rev().map(|change|self.swap_history(change)).collect()),
         }
     }
     fn undo_edit(&mut self) {
         let Some(change)=self.undo.pop() else {return;};
         let inverse=self.swap_history(change);
         Self::push_history(&mut self.redo,inverse);
-        self.selected=None;
+        self.selected=None;self.clear_group();
     }
     fn redo_edit(&mut self) {
         let Some(change)=self.redo.pop() else {return;};
         let inverse=self.swap_history(change);
         Self::push_history(&mut self.undo,inverse);
-        self.selected=None;
+        self.selected=None;self.clear_group();
     }
     fn selected_item(&self)->Option<ItemKey> {
         let Some(Select::Event(l,i))=self.selected.as_ref() else {return None;};
         let e=self.timeline.lanes.get(*l)?.events.get(*i)?;
         (!matches!(e.kind,Kind::Wave(_))).then_some((*l,*i))
     }
+    fn clear_group(&mut self) {self.group.clear();self.group_overflow=false;}
+    fn group_active(&self)->bool {self.group.len()>1 && self.selected_item().is_some_and(|key|self.group.contains(&key))}
+    fn toggle_group(&mut self) {
+        if !self.group.is_empty() {self.clear_group();return;}
+        self.group_overflow=false;
+        let Some((a,b))=self.range.filter(|(a,b)|b>a) else {return;};
+        let mut group=BTreeSet::new();
+        for (l,lane) in self.timeline.lanes.iter().enumerate() {
+            for (i,e) in lane.events.iter().enumerate() {
+                if matches!(e.kind,Kind::Wave(_)) {continue;}
+                let key=(l,i);let (start,end)=self.event_times(key);
+                // Half-open selection: include points at the left edge, and
+                // duration-bearing items overlapping the interior.
+                if start<b && (end>a || start>=a) {
+                    group.insert(key);
+                    if group.len()>MAX_GROUP_ITEMS {self.group_overflow=true;return;}
+                }
+            }
+        }
+        if let Some(&key)=group.iter().next() {
+            let primary=self.selected_item().filter(|k|group.contains(k)).unwrap_or(key);
+            self.selected=Some(Select::Event(primary.0,primary.1));
+            self.reveal_track(primary.0);
+        }
+        self.group=group;
+    }
+    fn group_shift(&self,anchor:TimeRange,delta:f32)->f64 {
+        if !delta.is_finite() || delta.abs()<0.5 || self.group_before.is_empty() {return 0.;}
+        let earliest=self.group_before.values().map(|r|r.0).fold(f64::INFINITY,f64::min);
+        let latest=self.group_before.values().map(|r|r.1).fold(f64::NEG_INFINITY,f64::max);
+        let lo=-earliest.max(0.);let hi=(self.timeline.duration-latest).max(0.);
+        let request=anchor.0+f64::from(delta)*self.span/f64::from(TIMELINE_RIGHT-self.header_width);
+        // Snap only the primary anchor, never quantize members separately.
+        (self.snap_in_bounds(request,anchor.0+lo,anchor.0+hi)-anchor.0).clamp(lo,hi)
+    }
+    fn shifted(&self,times:TimeRange)->TimeRange {
+        ((times.0+self.group_delta).clamp(0.,self.timeline.duration),(times.1+self.group_delta).clamp(0.,self.timeline.duration))
+    }
     fn event_times(&self,key:ItemKey)->TimeRange {
+        if let Some(&times)=self.group_before.get(&key) {return self.shifted(times);}
         if let Some(d)=self.item_drag.filter(|d|d.key==key) {return d.preview;}
         if let Some(&times)=self.local_times.get(&key) {return times;}
         let e=&self.timeline.lanes[key.0].events[key.1]; (e.start,e.end)
@@ -566,7 +610,28 @@ impl Browser {
     }
     fn finish_item_drag(&mut self,cancel:bool,resume:bool) {
         let Some(d)=self.item_drag.take() else {return;};
-        if !cancel && (d.preview!=d.before || d.preview_kind!=d.before_kind) {
+        if !self.group_before.is_empty() {
+            let before=std::mem::take(&mut self.group_before);
+            if !cancel && self.group_delta!=0. {
+                let mut changes=Vec::new();
+                if let Some(l)=self.cues.filter(|l|before.keys().any(|k|k.0==*l)) {
+                    changes.push(Undo::CueLane(l,self.timeline.lanes[l].events.clone()));
+                }
+                for (key,times) in before {
+                    let shifted=self.shifted(times);
+                    if self.cues==Some(key.0) {
+                        let e=&mut self.timeline.lanes[key.0].events[key.1];
+                        e.start=shifted.0;e.end=shifted.1;e.detail=format!("Local cue {:.6}s",e.start);
+                    } else {
+                        let e=&self.timeline.lanes[key.0].events[key.1];
+                        let old=if shifted==(e.start,e.end) {self.local_times.remove(&key)} else {self.local_times.insert(key,shifted)};
+                        changes.push(Undo::Item(key,old,self.local_values.get(&key).copied()));
+                    }
+                }
+                self.push_undo(Undo::Group(changes));
+            }
+            self.group_delta=0.;
+        } else if !cancel && (d.preview!=d.before || d.preview_kind!=d.before_kind) {
             if self.cues==Some(d.key.0) {
                 self.remember(d.key.0);
                 let e=&mut self.timeline.lanes[d.key.0].events[d.key.1];
@@ -593,9 +658,13 @@ impl Browser {
         match e.kind {
             PointerKind::Down if self.item_drag.is_none() && sample.button==0 && sample.buttons==1=>{
                 let Some((key,g))=self.selected_item().zip(frame.geometry) else {return;};
-                if target!=MOVE_ITEM && !self.can_trim(key) {return;}
+                if target!=MOVE_ITEM && (!self.can_trim(key) || self.group_active()) {return;}
                 let before=self.event_times(key);
                 let before_kind=self.event_kind(key);
+                if target==MOVE_ITEM && self.group_active() {
+                    self.group_before=self.group.iter().map(|&key|(key,self.event_times(key))).collect();
+                    self.group_delta=0.;
+                }
                 let resume=self.transport.playing();self.transport.pause();
                 self.item_drag=Some(ItemDrag {target,key,before,preview:before,press:g.offset[0],resume,
                     before_kind,preview_kind:before_kind,press_y:g.offset[1]});
@@ -607,9 +676,12 @@ impl Browser {
         }
         if let (Some(g),Some(d))=(frame.geometry,self.item_drag) {
             let delta=g.offset[0]-d.press;
-            let preview=if d.target==MOVE_ITEM {self.item_preview(d.before,delta)}
-                else {self.trim_preview(d.target,d.before,delta)};
-            let kind=if d.target==MOVE_ITEM {d.before_kind.vertical(g.offset[1]-d.press_y,self.track_height)}else{d.before_kind};
+            let (preview,kind)=if !self.group_before.is_empty() {
+                self.group_delta=self.group_shift(d.before,delta);
+                (self.shifted(d.before),d.before_kind)
+            } else if d.target==MOVE_ITEM {
+                (self.item_preview(d.before,delta),d.before_kind.vertical(g.offset[1]-d.press_y,self.track_height))
+            } else {(self.trim_preview(d.target,d.before,delta),d.before_kind)};
             if let Some(active)=&mut self.item_drag {active.preview=preview;active.preview_kind=kind;}
         }
         if e.kind==PointerKind::Up {self.finish_item_drag(false,true);}
@@ -635,7 +707,7 @@ impl Browser {
     fn loop_bounds(&self)->Option<(f64,f64)> {
         self.range.filter(|(a,b)|a.is_finite() && b.is_finite() && *a>=0. && *b<=self.timeline.duration && b-a>=MIN_LOOP_SECONDS)
     }
-    fn clear_range(&mut self) {self.range=None;self.loop_enabled=false;}
+    fn clear_range(&mut self) {self.range=None;self.loop_enabled=false;self.clear_group();}
     fn range_fraction(&self)->Option<(f64,f64)> {
         let (a,b)=self.range?;
         if b<self.first || a>self.first+self.span {return None;}
@@ -671,7 +743,7 @@ impl Browser {
     }
     fn seek_cursor(&mut self, time:f64) {
         let at=self.quantize(time); self.transport.seek(at); self.cursor=at;
-        self.selected=Some(Select::Seek(at));
+        self.selected=Some(Select::Seek(at));self.clear_group();
     }
     fn seek_visible(&mut self, time:f64) {
         self.seek_cursor(time);
@@ -694,6 +766,7 @@ impl Browser {
                 if self.range.is_none_or(|(a,b)|b<=a) {self.clear_range();}
                 if self.loop_bounds().is_none() {self.loop_enabled=false;}
             }
+            if !cancel {self.clear_group();}
             if resume && held.resume && (self.cursor<self.timeline.duration || self.loop_enabled) {self.play_transport();}
         }
     }
@@ -771,16 +844,20 @@ impl Browser {
             8=>if self.transport.playing(){self.transport.pause();}else{self.play_transport();},
             LOOP_TOGGLE=>{if self.loop_bounds().is_some(){self.loop_enabled=!self.loop_enabled;}},
             SNAP_TOGGLE=>self.snap_enabled=!self.snap_enabled,
-            RANGE_CLEAR=>self.clear_range(),
+            RANGE_CLEAR=>{self.clear_range();self.clear_group();},
+            GROUP_TOGGLE=>self.toggle_group(),
             9=>{
+                self.clear_group();
                 if self.cues.is_none() && self.timeline.lanes.len()<MAX_LANES {self.cues=Some(self.timeline.lanes.len());self.timeline.lanes.push(Lane{title:"Scratch cues".into(),events:vec![]});}
                 if let Some(l)=self.cues { if self.timeline.lanes[l].events.len()<256 && self.timeline.lanes.iter().map(|lane|lane.events.len()).sum::<usize>()<MAX_EVENTS {self.remember(l);let at=self.quantize(self.cursor);let i=self.timeline.lanes[l].events.len();self.timeline.lanes[l].events.push(event(at,at,"Cue",format!("Local cue {at:.6}s"),Kind::Point));self.selected=Some(Select::Event(l,i));self.reveal_track(l);} }
             }
-            10|11=>if let (Some(l),Some(Select::Event(sl,i)))=(self.cues,self.selected.clone()) { if l==sl && i<self.timeline.lanes[l].events.len(){self.remember(l);let delta=if id==10{-self.timeline.edit_step}else{self.timeline.edit_step};let at=self.quantize(self.timeline.lanes[l].events[i].start+delta);let e=&mut self.timeline.lanes[l].events[i];e.start=at;e.end=at;e.detail=format!("Local cue {at:.6}s");self.transport.seek(at);self.cursor=at;} },
+            10|11 if !self.group_active()=>if let (Some(l),Some(Select::Event(sl,i)))=(self.cues,self.selected.clone()) { if l==sl && i<self.timeline.lanes[l].events.len(){self.remember(l);let delta=if id==10{-self.timeline.edit_step}else{self.timeline.edit_step};let at=self.quantize(self.timeline.lanes[l].events[i].start+delta);let e=&mut self.timeline.lanes[l].events[i];e.start=at;e.end=at;e.detail=format!("Local cue {at:.6}s");self.transport.seek(at);self.cursor=at;} },
             12=>self.undo_edit(),
             REDO=>self.redo_edit(),
             wire::POLL_NODE=>{},
-            _=>if let Some(s)=self.actions.get(&id).cloned() { self.cursor=match &s {Select::Seek(t)=>*t,Select::Event(l,i)=>self.event_times((*l,*i)).0,Select::Bin(_,a,b,_)=> (a+b)/2.};self.transport.seek(self.cursor);self.selected=Some(s); },
+            _=>if let Some(s)=self.actions.get(&id).cloned() {
+                if !matches!(&s,Select::Event(l,i) if self.group.contains(&(*l,*i))) {self.clear_group();}
+                self.cursor=match &s {Select::Seek(t)=>*t,Select::Event(l,i)=>self.event_times((*l,*i)).0,Select::Bin(_,a,b,_)=> (a+b)/2.};self.transport.seek(self.cursor);self.selected=Some(s); },
         }
         self.cursor=self.tick_transport();self.clamp();
     }
@@ -789,7 +866,9 @@ impl Browser {
         self.scroll_tracks(self.track_offset);
         let x=self.header_width;let w=TIMELINE_RIGHT-x;
         let last=(self.first+self.span).min(self.timeline.duration);
-        nodes.push(solid(if self.transport.playing(){wire::POLL_NODE}else{20},[10,10,300,42],&format!("{} | SOURCE READ ONLY",self.timeline.title),DARK,false,12,0));
+        nodes.push(solid(if self.transport.playing(){wire::POLL_NODE}else{20},[10,10,170,42],&format!("{} | SOURCE READ ONLY",self.timeline.title),DARK,false,12,0));
+        let group_label=if self.group_overflow {"GROUP >256".into()} else if self.group.is_empty() {"GROUP RANGE".into()}else{format!("GROUP {} / CLEAR",self.group.len())};
+        nodes.push(solid(GROUP_TOGGLE,[190,10,120,42],&group_label,if self.group.is_empty(){CONTROL}else{GOLD},self.range.is_some()||!self.group.is_empty(),18,0));
         nodes.push(solid(LOOP_TOGGLE,[320,10,100,42],if self.loop_enabled {"LOOP ON"}else{"LOOP OFF"},if self.loop_enabled {GOLD}else{CONTROL},self.loop_bounds().is_some(),18,0));
         nodes.push(solid(SNAP_TOGGLE,[430,10,100,42],if self.snap_enabled {"SNAP ON"}else{"SNAP OFF"},if self.snap_enabled {GOLD}else{CONTROL},true,18,0));
         nodes.push(solid(RANGE_CLEAR,[540,10,90,42],if self.range.is_some(){"CLEAR RANGE"}else{"SHIFT+DRAG"},CONTROL,self.range.is_some(),18,0));
@@ -818,7 +897,7 @@ impl Browser {
         let rows=self.visible_tracks();
         let selected_item=self.selected_item();
         let can_move=selected_item.is_some();
-        let can_trim=selected_item.is_some_and(|key|self.can_trim(key));
+        let can_trim=!self.group_active() && selected_item.is_some_and(|key|self.can_trim(key));
         let mut body_emitted=false;
         // Reserve the footer including redo, both trim controls, and a
         // fallback move handle even if the selected body moves offscreen.
@@ -847,7 +926,8 @@ impl Browser {
                     let title=if let Some(v)=amp{format!("{v:.2}")}else{format!("{count} items")};
                     if let Some(rect)=Self::clip_track(left,y+i32::from(h-height),right-left-4,height) {
                         self.actions.insert(id,Select::Bin(li,a,b,count));
-                        nodes.push(solid(id,rect,&title,color,true,20+(count.min(12) as u16)*2,0));
+                        let grouped=selected.iter().any(|(i,_,_)|self.group.contains(&(li,*i)));
+                        nodes.push(solid(id,rect,&title,if grouped{[109,166,213]}else{color},true,20+(count.min(12) as u16)*2,0));
                     }
                 }
             } else {
@@ -874,12 +954,14 @@ impl Browser {
                         body_emitted|=direct;
                         let moved=self.local_times.contains_key(&key) || kind!=e.kind || self.item_drag.is_some_and(|d|d.key==key&&d.before!=d.preview);
                         let title=if kind!=e.kind {kind.value_label().unwrap_or_else(||e.title.clone())}else{e.title.clone()};
-                        nodes.push(solid(id,rect,&title,if chosen{GOLD}else if moved{[48,147,133]}else{color},true,depth,if chosen{18}else{0}));
+                        nodes.push(solid(id,rect,&title,if chosen{GOLD}else if self.group.contains(&key){[109,166,213]}else if moved{[48,147,133]}else{color},true,depth,if chosen{18}else{0}));
                     }
                 }
             }
         }
-        let detail=match &self.selected {
+        let detail=if self.group_active() {
+            format!("GROUP {} ITEMS | MOVE TOGETHER | DELTA {:+.6}s",self.group.len(),self.group_delta)
+        } else {match &self.selected {
             Some(Select::Event(l,i))=>{
                 let e=&self.timeline.lanes[*l].events[*i];let key=(*l,*i);
                 let kind=self.event_kind(key);
@@ -894,7 +976,7 @@ impl Browser {
             None=>if let Some((a,b))=self.range {
                 format!("RANGE {a:.6}-{b:.6}s | {:.6}s{}",b-a,if self.loop_enabled {" LOOP"}else{""})
             } else {format!("{} | {}",self.transport.label(),self.timeline.clock)},
-        };
+        }};
         let fallback=can_move && !body_emitted;
         let detail_width=980-220*(fallback as u16)-260*(can_trim as u16);
         nodes.push(solid(22,[10,458,detail_width,42],&detail,DARK,false,10,0));
@@ -904,7 +986,7 @@ impl Browser {
             // visible time window or into a dense aggregate bin.
             let (l,i)=selected_item.expect("selected item");
             self.actions.insert(MOVE_ITEM,Select::Event(l,i));
-            let title=if self.event_kind((l,i)).editable_value(){"DRAG TIME / VALUE"}else{"DRAG LOCAL MOVE"};
+            let title=if self.group_active(){"DRAG GROUP"}else if self.event_kind((l,i)).editable_value(){"DRAG TIME / VALUE"}else{"DRAG LOCAL MOVE"};
             nodes.push(solid(MOVE_ITEM,[control_x,458,210,42],title,CONTROL,true,18,0));
             control_x+=220;
         }
@@ -917,7 +999,7 @@ impl Browser {
         nodes.push(solid(23,[10,510,335,40],&format!("{:.2}-{:.2}s / track {} / page {}",self.first,last,self.track_offset as usize/usize::from(self.track_pitch())+1,self.page+1),DARK,false,8,0));
         let cue_selected=matches!((&self.selected,self.cues),(Some(Select::Event(l,_)),Some(c)) if *l==c);
         for (i,(id,title)) in [(8,if self.transport.playing(){"PAUSE"}else{"PLAY"}),(9,"ADD CUE"),(10,"CUE -"),(11,"CUE +"),(12,"UNDO"),(REDO,"REDO")].into_iter().enumerate(){
-            let enabled=match id{10|11=>cue_selected,12=>!self.undo.is_empty(),REDO=>!self.redo.is_empty(),_=>true};
+            let enabled=match id{10|11=>cue_selected&&!self.group_active(),12=>!self.undo.is_empty(),REDO=>!self.redo.is_empty(),_=>true};
             nodes.push(solid(id,[350+i as u16*107,510,102,40],title,if enabled{CONTROL}else{DARK},enabled,18,0));
         }
         let capture=pointer::capture_marker(self.scrub.as_ref().map(|_|Target(SCRUB))
@@ -981,6 +1063,52 @@ fn main()->io::Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn range_group_drag_is_atomic_and_keeps_spacing() {
+        let mut t=Timeline::new("Group".into(),"Seconds".into(),10.).unwrap();
+        t.edit_step=0.01;
+        t.lane("Clips",vec![event(2.,4.,"Clip","Source",Kind::Block)]).unwrap();
+        t.lane("MIDI",vec![event(3.,3.5,"Note","Source",Kind::Note(60)),event(5.,5.,"Edge","Source",Kind::Point)]).unwrap();
+        t.lane("Wave",vec![event(1.,4.,"Wave","Display",Kind::Wave(0.5))]).unwrap();
+        let mut b=Browser::new(t);b.snap_enabled=false;
+        b.transport.seek(4.5);b.activate(9);let cue=(b.cues.unwrap(),0);
+        b.selected=None;b.range=Some((1.,5.));b.activate(GROUP_TOGGLE);
+        assert_eq!(b.group.len(),3);assert!(b.group.contains(&cue));
+        assert!(!b.group.contains(&(1,1)));assert!(!b.group.contains(&(2,0)));
+        let frame=|kind,button,buttons,offset|PointerFrame {revision:1,event:wyndlet_surface::spatial_pointer::Event {
+            kind,target:Target(MOVE_ITEM),related_target:None,sample:wyndlet_surface::spatial_pointer::Sample {pointer_id:1,pointer_type:PointerType::Mouse,is_primary:true,
+            client:[0.;2],canvas:[0.;2],button,buttons,pressure:if buttons==0 {0.}else{0.5},width:1.,height:1.,tilt_x:0,tilt_y:0,twist:0,modifiers:0,timestamp_ms:0.}},
+            geometry:Some(pointer::HitGeometry {offset,position:[0.;3],normal:[0.,0.,1.]})};
+        let scene=b.scene(1);scene.validate().unwrap();
+        let down=frame(PointerKind::Down,0,1,[10.,10.]);assert!(down.admitted(&scene));
+        let history=b.undo.len();b.pointer(down);
+        b.pointer(frame(PointerKind::Move,-1,1,[166.,-50.]));
+        assert_eq!(b.event_times((0,0)),(4.,6.));assert_eq!(b.event_times((1,0)),(5.,5.5));
+        assert_eq!(b.event_times(cue),(6.5,6.5));assert_eq!(b.event_kind((1,0)),Kind::Note(60));
+        assert!(b.local_times.is_empty());assert_eq!(b.undo.len(),history);
+        assert_eq!(pointer::capture_intent(&b.scene(2)).unwrap(),pointer::CaptureIntent::Requested(Target(MOVE_ITEM)));
+        b.pointer(frame(PointerKind::Cancel,-1,0,[166.,-50.]));
+        assert_eq!(b.event_times((0,0)),(2.,4.));assert_eq!(b.event_times(cue),(4.5,4.5));
+        assert_eq!(b.undo.len(),history);assert!(b.group_before.is_empty());
+        b.pointer(down);b.pointer(frame(PointerKind::Up,0,0,[166.,-50.]));
+        assert_eq!(b.event_times((0,0)),(4.,6.));assert_eq!(b.undo.len(),history+1);
+        assert_eq!(b.timeline.lanes[0].events[0].start,2.);
+        b.activate(12);assert_eq!(b.event_times((0,0)),(2.,4.));assert_eq!(b.event_times(cue),(4.5,4.5));
+        b.activate(REDO);assert_eq!(b.event_times((0,0)),(4.,6.));assert_eq!(b.event_times(cue),(6.5,6.5));
+        b.scene(3).validate().unwrap();
+    }
+
+    #[test]
+    fn range_group_refuses_unbounded_selection() {
+        let mut t=Timeline::new("Dense".into(),"Seconds".into(),10.).unwrap();
+        t.lane("Points",(0..257).map(|i|event(i as f64/100.,i as f64/100.,"Point","Source",Kind::Point)).collect()).unwrap();
+        let mut b=Browser::new(t);b.range=Some((0.,3.));b.activate(GROUP_TOGGLE);
+        assert!(b.group.is_empty() && b.group_overflow);
+        b.range=Some((0.,1.));b.activate(GROUP_TOGGLE);
+        assert_eq!(b.group.len(),100);assert!(!b.group_overflow);
+        b.scene(1).validate().unwrap();
+    }
 
     #[test]
     fn typed_vertical_edits_are_bounded_and_atomic_with_time() {
