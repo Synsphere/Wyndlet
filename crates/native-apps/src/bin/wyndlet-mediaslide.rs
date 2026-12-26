@@ -1,13 +1,19 @@
 //! Native, read-only directory interface Cog. Owns navigation, selection,
 //! pagination and preview decoding in this independent process. Wyndlet gets
 //! declarative solid nodes, not paths, file handles or application code.
-use std::{ffi::OsString, fs, io::{self, Cursor, Read}, path::{Path, PathBuf}};
+use std::{collections::BTreeMap, ffi::OsString, fs, io::{self, Cursor, Read}, path::{Path, PathBuf}, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
 use wyndlet_surface::spatial_ui::{self as wire, Command, Group, Node, Preview, Scene};
 
 const MAX_ENTRIES: usize = 4096;
 const MAX_SCAN: usize = 16384;
 const MAX_FILE_BYTES: u64 = 12 * 1024 * 1024;
 const PAGE: usize = 6;
+const TREE_ROWS: usize = 7;
+const MAX_TREE_BRANCHES: usize = 64;
+const MAX_TREE_DEPTH: usize = 32;
+const MAX_TREE_ROWS: usize = 8192;
+const MAX_HISTORY: usize = 128;
+const SLIDE_INTERVAL: Duration = Duration::from_secs(3);
 const CARD: [u8; 3] = [41, 68, 89];
 const ACTIVE: [u8; 3] = [35, 113, 121];
 const FOLDER: [u8; 3] = [134, 93, 44];
@@ -17,7 +23,58 @@ const DARK: [u8; 3] = [23, 36, 52];
 enum Mode { List, Details, Thumbnails, Slide }
 const MODES: [Mode; 4] = [Mode::List, Mode::Details, Mode::Thumbnails, Mode::Slide];
 #[derive(Debug)]
-struct Entry { path: PathBuf, name: OsString, directory: bool, bytes: u64 }
+struct Entry { path: PathBuf, name: OsString, directory: bool, bytes: u64, modified: Option<SystemTime> }
+
+// Separate tree expansion from gallery navigation. Store real paths, not
+// display names, and bind row actions to the last emitted scene.
+#[derive(Default)]
+struct FolderTree {
+    branches: BTreeMap<PathBuf, FolderBranch>,
+    offset: usize,
+    visible: Vec<PathBuf>,
+    rows: usize,
+    reveal_pending: bool,
+}
+struct FolderBranch { children: Vec<PathBuf>, capped: bool }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Sort { #[default] NameAsc, NameDesc, SizeAsc, SizeDesc, TypeAsc, TypeDesc, ModifiedAsc, ModifiedDesc }
+impl Sort {
+    fn next(self) -> Self {
+        match self { Self::NameAsc => Self::NameDesc, Self::NameDesc => Self::SizeAsc,
+            Self::SizeAsc => Self::SizeDesc, Self::SizeDesc => Self::TypeAsc,
+            Self::TypeAsc => Self::TypeDesc, Self::TypeDesc => Self::ModifiedAsc,
+            Self::ModifiedAsc => Self::ModifiedDesc, Self::ModifiedDesc => Self::NameAsc }
+    }
+    fn label(self) -> &'static str {
+        match self { Self::NameAsc => "NAME A-Z", Self::NameDesc => "NAME Z-A",
+            Self::SizeAsc => "SIZE ASC", Self::SizeDesc => "SIZE DESC",
+            Self::TypeAsc => "TYPE A-Z", Self::TypeDesc => "TYPE Z-A",
+            Self::ModifiedAsc => "DATE ASC", Self::ModifiedDesc => "DATE DESC" }
+    }
+}
+struct View {
+    tree: bool,
+    options: bool,
+    info: bool,
+    nav_hidden: bool,
+    stage_hidden: bool,
+    stage_full: bool,
+    size: u8,
+    spacing: u8,
+    sort: Sort,
+}
+impl Default for View {
+    fn default() -> Self {
+        Self { tree: true, options: false, info: false, nav_hidden: false,
+            stage_hidden: false, stage_full: false, size: 1, spacing: 1, sort: Sort::default() }
+    }
+}
+#[derive(Default)]
+struct History { back: Vec<PathBuf>, forward: Vec<PathBuf> }
+fn push_history(stack: &mut Vec<PathBuf>, path: PathBuf) {
+    if stack.len() >= MAX_HISTORY { stack.remove(0); }
+    stack.push(path);
+}
 struct Browser {
     root: PathBuf,
     directory: PathBuf,
@@ -27,7 +84,11 @@ struct Browser {
     mode: Mode,
     tilted: bool,
     status: String,
-    preview_cache: std::collections::BTreeMap<PathBuf, Option<Preview>>,
+    preview_cache: BTreeMap<PathBuf, Option<Preview>>,
+    tree: FolderTree,
+    view: View,
+    history: History,
+    slideshow: Option<Instant>,
 }
 
 // Current extruded font is ASCII. Preserve the actual OsString/PathBuf for
@@ -67,13 +128,112 @@ fn scan(root: &Path, dir: &Path) -> io::Result<(Vec<Entry>, bool)> {
             if meta.file_attributes() & 0x400 != 0 { continue; }
         }
         if meta.file_type().is_symlink() || (!meta.is_file() && !meta.is_dir()) { continue; }
-        result.push(Entry { path, name: item.file_name(), directory: meta.is_dir(), bytes: meta.len() });
+        result.push(Entry { path, name: item.file_name(), directory: meta.is_dir(), bytes: meta.len(), modified: meta.modified().ok() });
     }
     result.sort_by(|a,b| b.directory.cmp(&a.directory).then_with(|| a.name.to_string_lossy().to_lowercase().cmp(&b.name.to_string_lossy().to_lowercase())).then_with(|| a.name.cmp(&b.name)));
     Ok((result, capped))
 }
+fn scan_folders(root: &Path, dir: &Path) -> io::Result<FolderBranch> {
+    let dir = inside(root, dir)?;
+    let mut children = Vec::new();
+    let mut capped = false;
+    for (count, item) in fs::read_dir(dir)?.enumerate() {
+        if count >= MAX_SCAN || children.len() >= MAX_ENTRIES { capped = true; break; }
+        let Ok(item) = item else { continue; };
+        let Ok(meta) = fs::symlink_metadata(item.path()) else { continue; };
+        if !meta.is_dir() || meta.file_type().is_symlink() { continue; }
+        #[cfg(windows)] {
+            use std::os::windows::fs::MetadataExt;
+            if meta.file_attributes() & 0x400 != 0 { continue; }
+        }
+        children.push(item.path());
+    }
+    children.sort_by(|a,b| a.file_name().unwrap_or_default().to_string_lossy().to_lowercase()
+        .cmp(&b.file_name().unwrap_or_default().to_string_lossy().to_lowercase()).then_with(|| a.cmp(b)));
+    Ok(FolderBranch { children, capped })
+}
+impl FolderTree {
+    fn expand(&mut self, root: &Path, path: &Path) -> io::Result<()> {
+        if self.branches.contains_key(path) { return Ok(()); }
+        if self.branches.len() >= MAX_TREE_BRANCHES { return Err(invalid("tree branch limit; collapse a folder")); }
+        let relative = path.strip_prefix(root).map_err(|_| invalid("outside selected root"))?;
+        if relative.components().count() >= MAX_TREE_DEPTH { return Err(invalid("tree depth limit")); }
+        let branch = scan_folders(root, path)?;
+        self.branches.insert(path.to_path_buf(), branch);
+        Ok(())
+    }
+    fn toggle(&mut self, root: &Path, path: &Path) -> io::Result<()> {
+        if self.branches.contains_key(path) {
+            // Reclaim the entire collapsed subtree and its cached children.
+            self.branches.retain(|key,_| !key.starts_with(path));
+            Ok(())
+        } else { self.expand(root, path) }
+    }
+    fn reveal(&mut self, root: &Path, path: &Path) -> io::Result<()> {
+        self.reveal_pending = true;
+        let mut ancestors: Vec<_> = path.ancestors().take_while(|p| p.starts_with(root)).collect();
+        ancestors.reverse();
+        for ancestor in ancestors { self.expand(root, ancestor)?; }
+        Ok(())
+    }
+    fn flatten(&self, root: &Path) -> (Vec<(PathBuf,usize)>, bool) {
+        fn visit(tree: &FolderTree, path: &Path, depth: usize, out: &mut Vec<(PathBuf,usize)>, capped: &mut bool) {
+            if out.len() >= MAX_TREE_ROWS { *capped = true; return; }
+            out.push((path.to_path_buf(), depth));
+            if depth >= MAX_TREE_DEPTH { return; }
+            if let Some(branch) = tree.branches.get(path) {
+                *capped |= branch.capped;
+                for child in &branch.children {
+                    if out.len() >= MAX_TREE_ROWS { *capped = true; break; }
+                    visit(tree, child, depth+1, out, capped);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        let mut capped = false;
+        visit(self, root, 0, &mut out, &mut capped);
+        (out,capped)
+    }
+}
+fn sort_entries(entries: &mut [Entry], sort: Sort) {
+    use std::cmp::Ordering;
+    fn name(a: &Entry, b: &Entry) -> Ordering {
+        a.name.to_string_lossy().to_lowercase().cmp(&b.name.to_string_lossy().to_lowercase()).then_with(|| a.name.cmp(&b.name))
+    }
+    entries.sort_by(|a,b| b.directory.cmp(&a.directory).then_with(|| {
+        match sort {
+            Sort::NameAsc => name(a,b), Sort::NameDesc => name(b,a),
+            Sort::SizeAsc => a.bytes.cmp(&b.bytes), Sort::SizeDesc => b.bytes.cmp(&a.bytes),
+            Sort::TypeAsc => a.path.extension().cmp(&b.path.extension()), Sort::TypeDesc => b.path.extension().cmp(&a.path.extension()),
+            Sort::ModifiedAsc => a.modified.cmp(&b.modified), Sort::ModifiedDesc => b.modified.cmp(&a.modified),
+        }.then_with(|| name(a,b))
+    }));
+}
+fn is_png(path: &Path) -> bool {
+    path.extension().and_then(|ext|ext.to_str()).is_some_and(|ext|ext.eq_ignore_ascii_case("png"))
+}
+fn modified_date(time: Option<SystemTime>) -> String {
+    // UTC date without a platform-specific time library. Civil date conversion
+    // uses Gregorian 400-year eras and supports pre-1970 timestamps too.
+    let Some(time)=time else {return "-".into();};
+    let days=match time.duration_since(UNIX_EPOCH) {
+        Ok(d)=>(d.as_secs()/86400) as i64,
+        Err(e)=>-((e.duration().as_secs()/86400) as i64)-i64::from(e.duration().as_secs()%86400!=0 || e.duration().subsec_nanos()!=0),
+    };
+    let z=days+719468;
+    let era=z.div_euclid(146097);
+    let doe=z-era*146097;
+    let yoe=(doe-doe/1460+doe/36524-doe/146096)/365;
+    let mut y=yoe+era*400;
+    let doy=doe-(365*yoe+yoe/4-yoe/100);
+    let mp=(5*doy+2)/153;
+    let d=doy-(153*mp+2)/5+1;
+    let m=mp+if mp<10 {3} else {-9};
+    y+=i64::from(m<=2);
+    format!("{y:04}-{m:02}-{d:02}")
+}
 fn png_preview(root: &Path, path: &Path) -> Option<Preview> {
-    if !path.extension()?.to_str()?.eq_ignore_ascii_case("png") { return None; }
+    if !is_png(path) { return None; }
     let path = inside(root, path).ok()?;
     let meta = fs::metadata(&path).ok()?;
     if !meta.is_file() || meta.len() > MAX_FILE_BYTES { return None; }
@@ -93,50 +253,162 @@ impl Browser {
     fn new(root: PathBuf) -> io::Result<Self> {
         let root = root.canonicalize()?;
         if !root.is_dir() { return Err(invalid("root must be a directory")); }
-        let mut browser = Self { directory: root.clone(), root, entries: Vec::new(), selected: None, page: 0, mode: Mode::Thumbnails, tilted: false, status: String::new(), preview_cache: Default::default() };
+        let mut browser = Self { directory: root.clone(), root, entries: Vec::new(), selected: None, page: 0, mode: Mode::Thumbnails, tilted: false, status: String::new(), preview_cache: Default::default(), tree: Default::default(), view: Default::default(), history: Default::default(), slideshow: None };
         browser.reload(browser.root.clone())?;
+        browser.reveal_directory();
         Ok(browser)
     }
     fn reload(&mut self, dir: PathBuf) -> io::Result<()> {
         let (entries, capped) = scan(&self.root, &dir)?;
         self.directory = inside(&self.root, &dir)?;
         self.entries = entries;
+        sort_entries(&mut self.entries, self.view.sort);
         self.selected = (!self.entries.is_empty()).then_some(0);
         self.page = 0;
         self.preview_cache.clear();
         self.status = if capped { "SCAN LIMIT REACHED".into() } else { format!("{} ITEMS", self.entries.len()) };
         Ok(())
     }
-    fn pages(&self) -> usize { self.entries.len().div_ceil(PAGE).max(1) }
+    fn page_len(&self) -> usize {
+        match self.mode {
+            Mode::List | Mode::Details => PAGE,
+            Mode::Thumbnails | Mode::Slide => [8, PAGE, 4][self.view.size as usize],
+        }
+    }
+    fn pages(&self) -> usize { self.entries.len().div_ceil(self.page_len()).max(1) }
     fn select(&mut self, index: usize) {
-        if index < self.entries.len() { self.selected = Some(index); self.page = index / PAGE; }
+        if index < self.entries.len() { self.selected = Some(index); self.page = index / self.page_len(); }
+    }
+    fn repage(&mut self) { self.page = self.selected.map_or(0, |i| i / self.page_len()); }
+    fn set_mode(&mut self, mode: Mode) {
+        self.mode = mode;
+        if mode != Mode::Slide { self.view.stage_full = false; }
+        self.repage();
+    }
+    fn reveal_directory(&mut self) {
+        if let Err(e) = self.tree.reveal(&self.root, &self.directory) {
+            self.status = format!("TREE: {}", e);
+        }
+    }
+    fn navigate(&mut self, path: PathBuf) {
+        if path == self.directory { self.reveal_directory(); return; }
+        let previous = self.directory.clone();
+        match self.reload(path) {
+            Ok(()) => { push_history(&mut self.history.back, previous); self.history.forward.clear(); self.reveal_directory(); }
+            Err(e) => self.status = format!("ERROR {:?}", e.kind()),
+        }
+    }
+    fn history_step(&mut self, back: bool) {
+        let path = if back { self.history.back.last() } else { self.history.forward.last() }.cloned();
+        let Some(path) = path else { return; };
+        let previous = self.directory.clone();
+        match self.reload(path) {
+            Ok(()) => {
+                if back { self.history.back.pop(); push_history(&mut self.history.forward, previous); }
+                else { self.history.forward.pop(); push_history(&mut self.history.back, previous); }
+                self.reveal_directory();
+            }
+            Err(e) => self.status = format!("ERROR {:?}", e.kind()),
+        }
+    }
+    fn selected_path(&self) -> Option<PathBuf> {
+        self.selected.and_then(|i| self.entries.get(i)).map(|entry| entry.path.clone())
+    }
+    fn restore_selection(&mut self, path: Option<PathBuf>) {
+        if let Some(path) = path {
+            if let Some(i) = self.entries.iter().position(|entry| entry.path == path) { self.select(i); }
+        }
+    }
+    fn refresh(&mut self) {
+        let path = self.selected_path();
+        match self.reload(self.directory.clone()) {
+            Ok(()) => {
+                self.restore_selection(path);
+                // Refresh the current branch without discarding unrelated expansion state.
+                self.tree.branches.remove(&self.directory);
+                self.reveal_directory();
+            }
+            Err(e) => self.status = format!("ERROR {:?}", e.kind()),
+        }
+    }
+    fn sort_by(&mut self, sort: Sort) {
+        let path = self.selected_path();
+        self.view.sort = sort;
+        sort_entries(&mut self.entries, sort);
+        self.restore_selection(path);
+    }
+    fn next_image(&self, from: usize) -> Option<usize> {
+        self.entries.iter().enumerate().skip(from).find(|(_,entry)| !entry.directory && is_png(&entry.path)).map(|(i,_)|i)
+    }
+    fn toggle_slideshow(&mut self, now: Instant) {
+        if self.slideshow.take().is_some() { return; }
+        if self.mode!=Mode::Slide || self.view.stage_hidden { return; }
+        if let Some(i)=self.next_image(self.selected.unwrap_or(0)).or_else(||self.next_image(0)) {
+            self.select(i);
+            self.slideshow=Some(now);
+        }
+    }
+    fn tick_slideshow(&mut self, now: Instant) {
+        if !self.slideshow.is_some_and(|start|now.saturating_duration_since(start)>=SLIDE_INTERVAL) { return; }
+        if let Some(i)=self.selected.and_then(|i|self.next_image(i+1)) {
+            self.select(i);
+            self.slideshow=Some(now);
+        } else { self.slideshow=None; }
     }
     fn activate(&mut self, id: u32) {
+        // Manual navigation, sorting and mode changes stop auto-advance. Pure
+        // presentation changes may be made while the slideshow is running.
+        if !matches!(id,12..=14 | 16 | 19 | 24..=28 | 31 | 220..=226 | 240..=241 | wire::POLL_NODE) {
+            self.slideshow=None;
+        }
         match id {
-            1..=4 => { self.mode = MODES[id as usize - 1]; if let Some(i) = self.selected { self.page = i / PAGE; } }
+            1..=4 => self.set_mode(MODES[id as usize - 1]),
             5 if self.directory != self.root => {
-                if let Some(parent) = self.directory.parent().map(Path::to_path_buf) {
-                    if let Err(e) = self.reload(parent) { self.status = format!("ERROR {:?}", e.kind()); }
-                }
+                if let Some(parent) = self.directory.parent().map(Path::to_path_buf) { self.navigate(parent); }
             }
             6 | 7 => {
                 let page = if id == 6 { self.page.saturating_sub(1) } else { (self.page + 1).min(self.pages() - 1) };
-                if page != self.page { self.select(page * PAGE); }
+                if page != self.page { self.select(page * self.page_len()); }
             }
             8 => {
                 if let Some(entry) = self.selected.and_then(|i| self.entries.get(i)) {
-                    if entry.directory {
-                        let path = entry.path.clone();
-                        if let Err(e) = self.reload(path) { self.status = format!("ERROR {:?}", e.kind()); }
-                    } else { self.mode = Mode::Slide; }
+                    if entry.directory { self.navigate(entry.path.clone()); }
+                    else { self.set_mode(Mode::Slide); self.view.stage_hidden = false; }
                 }
             }
-            9 => { if let Err(e) = self.reload(self.directory.clone()) { self.status = format!("ERROR {:?}", e.kind()); } }
+            9 => self.refresh(),
             10 | 11 => {
                 if let Some(i) = self.selected { self.select(if id == 10 { i.saturating_sub(1) } else { i.saturating_add(1).min(self.entries.len() - 1) }); }
             }
             12 if self.mode == Mode::Slide => self.tilted = !self.tilted,
-            100..=105 => self.select(self.page * PAGE + (id - 100) as usize),
+            13 => self.view.tree = !self.view.tree,
+            14 => self.view.options = !self.view.options,
+            15 => { self.view.stage_hidden = !self.view.stage_hidden; self.view.stage_full = false; }
+            16 => self.view.info = !self.view.info,
+            17 => self.history_step(true),
+            18 => self.history_step(false),
+            19 if self.mode == Mode::Slide => { self.view.stage_full = !self.view.stage_full; self.view.stage_hidden = false; }
+            23 => self.sort_by(self.view.sort.next()),
+            24 => { self.view.size = self.view.size.saturating_sub(1); self.repage(); }
+            25 => { self.view.size = (self.view.size + 1).min(2); self.repage(); }
+            26 => self.view.spacing = self.view.spacing.saturating_sub(1),
+            27 => self.view.spacing = (self.view.spacing + 1).min(4),
+            28 => self.view.nav_hidden = !self.view.nav_hidden,
+            29 => self.select(0),
+            30 if !self.entries.is_empty() => self.select(self.entries.len()-1),
+            31 => self.toggle_slideshow(Instant::now()),
+            wire::POLL_NODE => self.tick_slideshow(Instant::now()),
+            100..=107 => self.select(self.page * self.page_len() + (id - 100) as usize),
+            200..=206 => {
+                if let Some(path) = self.tree.visible.get((id-200) as usize).cloned() { self.navigate(path); }
+            }
+            220..=226 => {
+                if let Some(path) = self.tree.visible.get((id-220) as usize).cloned() {
+                    if let Err(e) = self.tree.toggle(&self.root, &path) { self.status = format!("TREE: {}",e); }
+                }
+            }
+            240 => { self.tree.reveal_pending = false; self.tree.offset = self.tree.offset.saturating_sub(self.tree.rows.max(1)); }
+            241 => { self.tree.reveal_pending = false; self.tree.offset = self.tree.offset.saturating_add(self.tree.rows.max(1)); }
             _ => {}
         }
     }
@@ -156,78 +428,176 @@ impl Browser {
         }
         let mut nodes = Vec::new();
         let mut groups = Vec::new();
+        let stage = self.mode == Mode::Slide && !self.view.stage_hidden;
+        if !stage { self.slideshow=None; }
+        let full = stage && self.view.stage_full;
+        let tree_visible = self.view.tree && !full;
+        let info_visible = self.view.info && !full;
         let gallery = matches!(self.mode, Mode::Thumbnails | Mode::Slide);
-        if gallery {
-            let tilted = self.mode == Mode::Slide && self.tilted;
-            groups.push(Group { id: 1000, parent: 0,
-                pivot: if self.mode == Mode::Slide {[500,418,35]} else {[500,295,35]},
-                translation: [0,0,if tilted {12} else {0}],
-                angles: [0,if tilted {12} else {0},0] });
+        // Navigation and view controls share the toolbar to stay within the
+        // bounded scene budget. They are native solid activation targets.
+        let nav_height = if self.view.nav_hidden { 32 } else { 48 };
+        let toolbar = if self.view.nav_hidden {
+            vec![(28, "SHOW NAV".into(), true, false), (13, "TREE".into(), !full, tree_visible), (19, "EXPAND / EXIT".into(), stage, full)]
+        } else if self.view.options {
+            vec![(14, "BROWSE".into(), true, false),
+                (23, self.view.sort.label().into(), true, false),
+                (24, format!("SIZE - ({})",self.view.size+1), self.view.size>0, false),
+                (25, format!("SIZE + ({})",self.view.size+1), self.view.size<2, false),
+                (26, format!("GAP - ({})",self.view.spacing), self.view.spacing>0, false),
+                (27, format!("GAP + ({})",self.view.spacing), self.view.spacing<4, false),
+                (16, "INFO".into(), !full, info_visible),
+                (15, if self.view.stage_hidden {"SHOW STAGE"} else {"HIDE STAGE"}.into(), self.mode==Mode::Slide, self.view.stage_hidden),
+                (19, if full {"EXIT FULL"} else {"EXPAND"}.into(), stage, full),
+                (28, "HIDE NAV".into(), true, false)]
+        } else {
+            let mut t: Vec<(u32,String,bool,bool)> = MODES.into_iter().enumerate().map(|(i,mode)|
+                (i as u32+1,["LIST","DETAILS","THUMBNAILS","SLIDE"][i].into(),true,self.mode==mode)).collect();
+            t.extend([(17,"BACK".into(),!self.history.back.is_empty(),false),
+                (18,"FORWARD".into(),!self.history.forward.is_empty(),false),
+                (5,"UP".into(),self.directory!=self.root,false), (9,"SCAN".into(),true,false),
+                (13,"TREE".into(),!full,tree_visible), (14,"VIEW OPTIONS".into(),true,false)]);
+            t
+        };
+        let step = 980 / toolbar.len() as u16;
+        for (i,(id,title,enabled,active)) in toolbar.into_iter().enumerate() {
+            nodes.push(node(id,[10+i as u16*step,8,step-4,nav_height], &title,if active {ACTIVE} else {CARD},enabled,16));
         }
-        for (i, mode) in MODES.into_iter().enumerate() {
-            nodes.push(node(i as u32 + 1, [10 + i as u16 * 200, 10, 190, 58], ["LIST", "DETAILS", "THUMBNAILS", "SLIDE"][i], if self.mode == mode { ACTIVE } else { CARD }, true, 18));
-        }
-        nodes.push(node(5, [810,10,84,58], "UP", CARD, self.directory != self.root, 18));
-        nodes.push(node(9, [904,10,86,58], "SCAN", CARD, true, 18));
+        let path_y = 14+nav_height;
         let rel = self.directory.strip_prefix(&self.root).unwrap_or(Path::new(""));
         let location = if rel.as_os_str().is_empty() { "ROOT".to_string() } else { format!("ROOT / {}", rel.display()) };
-        nodes.push(node(20, [10,78,980,42], &location, DARK, false, 8));
-        let start = self.page * PAGE;
-        let end = (start + PAGE).min(self.entries.len());
-        for index in start..end {
-            let i = (index - start) as u16;
-            let entry = &self.entries[index];
-            let name = entry.name.to_string_lossy();
-            let selected = self.selected == Some(index);
-            let colour = if selected { ACTIVE } else if entry.directory { FOLDER } else { CARD };
-            let (rect, title, depth) = match self.mode {
-                Mode::List => ([10, 130+i*56, 980, 49], format!("{} {}", if entry.directory { "DIR" } else { "FILE" }, label(&name, 45)), 14),
-                Mode::Details => ([10,130+i*56,980,49], format!("{}   {}", label(&name, 29), if entry.directory { "DIRECTORY".into() } else { format!("{} B",entry.bytes) }), 14),
-                Mode::Thumbnails => ([10+(i%3)*330,130+(i/3)*170,320,160], if entry.directory { format!("DIR - {}", label(&name, 19)) } else { label(&name, 25) }, if selected { 45 } else { 25 }),
-                Mode::Slide => ([10+i*165, 370, 155, 96], if entry.directory { format!("DIR - {}", label(&name, 12)) } else { label(&name, 18) }, if selected { 38 } else { 18 }),
-            };
-            let mut card = node(100+u32::from(i), rect, &title, colour, true, depth);
-            if matches!(self.mode, Mode::Thumbnails | Mode::Slide) {
-                card.preview = self.preview(index);
-                if self.mode == Mode::Slide && !selected {
-                    // Real turned cards: rotate only where the enclosing depth
-                    // remains inside the declared local content volume.
-                    card.yaw = if self.selected.is_some_and(|s| s > index) { 15 } else { -15 };
-                    card.elevation = 25;
-                }
-            }
-            if gallery {
-                // An independently lifted selection is nested under the shared
-                // gallery/filmstrip pose. Group IDs are never action IDs.
-                let id = 1100 + u32::from(i);
-                let [x,y,w,h] = card.rect;
-                groups.push(Group { id, parent: 1000, pivot: [x+w/2,y+h/2,25],
-                    translation: [0,0,if selected {24} else {0}],
-                    // Keep the original node-local yaw; the group adds pitch.
-                    // For selected cards the lift keeps all rear corners clear.
-                    angles: [0,if selected {-6} else {0},0] });
-                card.parent = id;
-            }
-            nodes.push(card);
-        }
-        if self.mode == Mode::Slide {
-            nodes.push(node(12,[10,288,150,62], if self.tilted {"FLAT"} else {"TILT"}, if self.tilted {ACTIVE} else {CARD}, true, 20));
+        nodes.push(node(20,[10,path_y,980,32],&location,DARK,false,8));
+        let top = path_y+40;
+        let bottom = 486u16;
+        let left = if tree_visible {252u16} else {10};
+        let right = if info_visible {810u16} else {990};
+        let width = right-left;
+        let height = bottom-top;
+        let mut gallery_top = top;
+        let mut gallery_height = height;
+        // Stage and strip occupy separate volumes. Full stage retains item
+        // navigation and a way out, but removes the strip and side panels.
+        if stage {
+            let strip = if full { 0 } else { 110 };
+            let stage_height = height-strip-if full {0} else {8};
             if let Some(i) = self.selected {
                 let entry = &self.entries[i];
-                let title = format!("{} - {}", label(&entry.name.to_string_lossy(), 35), if entry.directory { "DIR".into() } else { format!("{} B", entry.bytes) });
-                let mut stage = node(21, [170,130,660,228], &title, if entry.directory { FOLDER } else { DARK }, false, 50);
-                stage.preview = self.preview(i);
-                nodes.push(stage);
-                nodes.push(node(10,[10,165,150,112], "PREV ITEM", CARD, i > 0, 20));
-                nodes.push(node(11,[840,165,150,112], "NEXT ITEM", CARD, i+1 < self.entries.len(), 20));
-            }
+                let title = format!("{} - {}",label(&entry.name.to_string_lossy(),35),if entry.directory {"DIR".into()} else {format!("{} B",entry.bytes)});
+                let mut large = node(21,[left+70,top,width-140,stage_height],&title,if entry.directory {FOLDER} else {DARK},false,50);
+                large.preview = self.preview(i);
+                nodes.push(large);
+                nodes.push(node(10,[left,top+48,64,64],"PREV",CARD,i>0,20));
+                nodes.push(node(11,[right-64,top+48,64,64],"NEXT",CARD,i+1<self.entries.len(),20));
+            } else { nodes.push(node(21,[left+70,top,width-140,stage_height],"EMPTY FOLDER",DARK,false,8)); }
+            if !full { nodes.push(node(12,[left,top+120,64,46],if self.tilted {"FLAT"} else {"TILT"},if self.tilted {ACTIVE} else {CARD},true,16)); }
+            let playing=self.slideshow.is_some();
+            nodes.push(node(31,[right-64,top+120,64,46],if playing {"STOP"} else {"PLAY SLIDES"},if playing {ACTIVE} else {CARD},playing || self.next_image(0).is_some(),16));
+            gallery_top = top+stage_height+if full {0} else {8};
+            gallery_height = strip;
         }
-        nodes.push(node(6,[10,480,145,70], "PREV PAGE", CARD, self.page > 0, 20));
-        nodes.push(node(7,[165,480,145,70], "NEXT PAGE", CARD, self.page+1 < self.pages(), 20));
-        nodes.push(node(22,[320,480,490,70], &format!("PAGE {}/{} - {}", self.page+1, self.pages(), self.status), DARK, false, 8));
-        nodes.push(node(8,[820,480,170,70], "OPEN", ACTIVE, self.selected.is_some(), 30));
+        if !full {
+            let len = self.page_len();
+            let start = self.page * len;
+            let end = (start+len).min(self.entries.len());
+            let filmstrip = stage;
+            let tilted = filmstrip && self.tilted;
+            if gallery {
+                groups.push(Group { id:1000,parent:0,pivot:[left+width/2,gallery_top+gallery_height/2,35],
+                    translation:[0,0,if tilted {12} else {0}],angles:[0,if tilted {12} else {0},0] });
+            }
+            let columns = if filmstrip {len as u16} else if gallery { (len/2) as u16 } else {1};
+            let rows = if filmstrip {1} else if gallery {2} else {len as u16};
+            let gap = if gallery {4+u16::from(self.view.spacing)*4} else {4};
+            let cell_w = width/columns;
+            let cell_h = gallery_height/rows;
+            let card_w = cell_w-gap;
+            let card_h = cell_h-gap;
+            for index in start..end {
+                let i = (index-start) as u16;
+                let entry = &self.entries[index];
+                let name = entry.name.to_string_lossy();
+                let selected = self.selected==Some(index);
+                let colour = if selected {ACTIVE} else if entry.directory {FOLDER} else {CARD};
+                let rect = [left+(i%columns)*cell_w+gap/2,gallery_top+(i/columns)*cell_h+gap/2,card_w,card_h];
+                let title = match self.mode {
+                    Mode::List => format!("{} {}",if entry.directory {"DIR"} else {"FILE"},label(&name,45)),
+                    Mode::Details => format!("{} | {} | {} | {}",label(&name,18),if entry.directory {"DIR".into()} else {label(&entry.path.extension().unwrap_or_default().to_string_lossy(),6)},if entry.directory {"-".into()} else {format!("{} B",entry.bytes)},modified_date(entry.modified)),
+                    _ => if entry.directory {format!("DIR - {}",label(&name,19))} else {label(&name,25)},
+                };
+                let depth = if gallery {if selected {if filmstrip {38} else {45}} else {if filmstrip {18} else {25}}} else {14};
+                let mut card = node(100+u32::from(i),rect,&title,colour,true,depth);
+                if gallery {
+                    card.preview = self.preview(index);
+                    if filmstrip && !selected {
+                        // Narrow cards can turn further; keep rear corners
+                        // above the canvas even at maximum strip width.
+                        card.yaw = if self.selected.is_some_and(|s| s>index) {8} else {-8};
+                        card.elevation = 30;
+                    }
+                    let id = 1100+u32::from(i);
+                    groups.push(Group {id,parent:1000,pivot:[rect[0]+rect[2]/2,rect[1]+rect[3]/2,25],
+                        translation:[0,0,if selected {24} else {0}],angles:[0,if selected {-6} else {0},0]});
+                    card.parent=id;
+                }
+                nodes.push(card);
+            }
+            if start==end && !stage { nodes.push(node(21,[left,top,width,height],"EMPTY FOLDER",DARK,false,8)); }
+        }
+        if info_visible {
+            nodes.push(node(300,[820,top,170,34],"SELECTED ITEM",DARK,false,8));
+            if let Some(entry) = self.selected.and_then(|i| self.entries.get(i)) {
+                nodes.push(node(301,[820,top+40,170,62],&entry.name.to_string_lossy(),DARK,false,8));
+                let kind = if entry.directory {"DIRECTORY".into()} else {format!("{} FILE",entry.path.extension().unwrap_or_default().to_string_lossy())};
+                nodes.push(node(302,[820,top+108,170,50],&kind,DARK,false,8));
+                let size = if entry.directory {"SIZE: -".into()} else {format!("{} BYTES",entry.bytes)};
+                nodes.push(node(303,[820,top+164,170,50],&size,DARK,false,8));
+                nodes.push(node(304,[820,top+220,170,50],&format!("UTC {}",modified_date(entry.modified)),DARK,false,8));
+            } else { nodes.push(node(301,[820,top+40,170,62],"NO SELECTION",DARK,false,8)); }
+        }
+        // Transport is selection navigation, not a claim of audio/video decoding.
+        let footer = [(29,"FIRST"),(6,"PREV PAGE"),(7,"NEXT PAGE"),(30,"LAST"),(8,"OPEN")];
+        let enabled = [self.selected.is_some_and(|i| i>0),self.page>0,self.page+1<self.pages(),self.selected.is_some_and(|i| i+1<self.entries.len()),self.selected.is_some()];
+        for (i,(id,title)) in footer.into_iter().enumerate() {
+            nodes.push(node(id,[10+i as u16*105,498,100,52],title,if id==8 {ACTIVE} else {CARD},enabled[i],20));
+        }
+        // The existing polling sentinel is opt-in and occupies the status
+        // card; it is never an actionable pointer target.
+        let playing=self.slideshow.is_some();
+        nodes.push(node(if playing {wire::POLL_NODE} else {22},[535,498,455,52],&format!("{}PAGE {}/{} - {}",if playing {"PLAYING - "} else {""},self.page+1,self.pages(),self.status),DARK,false,8));
+        // Always compute the number of tree slots after laying out the gallery.
+        // The wire budget is shared by every cog; don't weaken it for one app.
+        self.tree.visible.clear();
+        if tree_visible {
+            let (flat,capped) = self.tree.flatten(&self.root);
+            let slots = TREE_ROWS.min(wire::MAX_NODES.saturating_sub(nodes.len()+3)/2);
+            self.tree.rows = slots;
+            if self.tree.reveal_pending && slots>0 {
+                if let Some(index) = flat.iter().position(|(path,_)| path==&self.directory) {
+                    if index<self.tree.offset || index>=self.tree.offset+slots { self.tree.offset=index.saturating_sub(slots-1); }
+                }
+                self.tree.reveal_pending=false;
+            }
+            self.tree.offset=self.tree.offset.min(flat.len().saturating_sub(slots.max(1)));
+            let caption=if capped {"FILESYSTEM (LIMIT)"} else {"FILESYSTEM"};
+            nodes.push(node(242,[10,top,232,30],caption,DARK,false,8));
+            let row_step=(height-76)/(slots.max(1) as u16);
+            for (i,(path,depth)) in flat.iter().skip(self.tree.offset).take(slots).enumerate() {
+                let expanded=self.tree.branches.contains_key(path);
+                let indent=(*depth).min(5) as u16*12;
+                let x=10+indent;
+                let y=top+36+i as u16*row_step;
+                let name=path.file_name().unwrap_or_else(||path.as_os_str()).to_string_lossy();
+                let can_expand=expanded || (*depth<MAX_TREE_DEPTH && self.tree.branches.len()<MAX_TREE_BRANCHES);
+                nodes.push(node(220+i as u32,[x,y,28,row_step-4],if expanded {"-"} else {"+"},CARD,can_expand,12));
+                nodes.push(node(200+i as u32,[x+32,y,200-indent,row_step-4],&label(&name,25),if path==&self.directory {ACTIVE} else {FOLDER},true,14));
+                self.tree.visible.push(path.clone());
+            }
+            nodes.push(node(240,[10,bottom-34,112,32],"TREE UP",CARD,self.tree.offset>0,12));
+            nodes.push(node(241,[130,bottom-34,112,32],"TREE DOWN",CARD,self.tree.offset+slots<flat.len(),12));
+        }
         Scene { revision, groups, nodes }
     }
+
 }
 
 fn main() -> io::Result<()> {
@@ -249,7 +619,9 @@ fn serve_connection(browser: &mut Browser, mut input: impl io::Read, mut output:
     let mut current: Option<Scene> = None;
     while let Some(command) = wire::read_command(&mut input)? {
         let revision = if let Some(scene) = &current {
-            if !scene.actionable(command) { return Err(invalid("stale or disabled spatial action")); }
+            let poll=scene.revision==command.revision && command.node==wire::POLL_NODE &&
+                scene.nodes.iter().any(|n|n.id==wire::POLL_NODE && !n.actionable);
+            if !scene.actionable(command) && !poll { return Err(invalid("stale or disabled spatial action")); }
             browser.activate(command.node);
             scene.revision.checked_add(1).ok_or_else(|| invalid("scene revision exhausted"))?
         } else {
@@ -268,7 +640,7 @@ mod tests {
     use super::*;
     #[test]
     fn modes_share_selection_and_all_scenes_are_bounded() {
-        let mut browser = Browser { root: PathBuf::from("root"), directory: PathBuf::from("root"), entries: (0..13).map(|i| Entry {path: PathBuf::from(format!("root/file-{i}.txt")), name: format!("file-{i}.txt").into(), directory: false, bytes: i }).collect(), selected: Some(0), page: 0, mode: Mode::Thumbnails, tilted: false, status: "13 ITEMS".into(), preview_cache: Default::default() };
+        let mut browser = Browser { root: PathBuf::from("root"), directory: PathBuf::from("root"), entries: (0..13).map(|i| Entry {path: PathBuf::from(format!("root/file-{i}.txt")), name: format!("file-{i}.txt").into(), directory: false, bytes: i, modified: None }).collect(), selected: Some(0), page: 0, mode: Mode::Thumbnails, tilted: false, status: "13 ITEMS".into(), preview_cache: Default::default(), tree: Default::default(), view: Default::default(), history: Default::default(), slideshow: None };
         browser.activate(7); browser.activate(102);
         assert_eq!(browser.selected, Some(8));
         for mode in 1..=4 { browser.activate(mode); browser.scene(u64::from(mode)).validate().unwrap(); assert_eq!(browser.selected, Some(8)); }
@@ -276,7 +648,7 @@ mod tests {
     }
     #[test]
     fn all_selection_positions_and_tilt_modes_stay_inside_volume() {
-        let mut browser = Browser { root: PathBuf::from("root"), directory: PathBuf::from("root"), entries: (0..13).map(|i| Entry {path: PathBuf::from(format!("root/file-{i}.txt")), name: format!("file-{i}.txt").into(), directory: false, bytes: i }).collect(), selected: Some(0), page: 0, mode: Mode::Thumbnails, tilted: false, status: "13 ITEMS".into(), preview_cache: Default::default() };
+        let mut browser = Browser { root: PathBuf::from("root"), directory: PathBuf::from("root"), entries: (0..13).map(|i| Entry {path: PathBuf::from(format!("root/file-{i}.txt")), name: format!("file-{i}.txt").into(), directory: false, bytes: i, modified: None }).collect(), selected: Some(0), page: 0, mode: Mode::Thumbnails, tilted: false, status: "13 ITEMS".into(), preview_cache: Default::default(), tree: Default::default(), view: Default::default(), history: Default::default(), slideshow: None };
         for mode in MODES {
             browser.mode = mode;
             for selected in 0..browser.entries.len() {
@@ -292,6 +664,113 @@ mod tests {
                 }
             }
         }
+    }
+
+    struct Fixture(PathBuf);
+    impl Fixture {
+        fn new() -> Self {
+            use std::sync::atomic::{AtomicU64,Ordering};
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let stamp=SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+            let path=std::env::temp_dir().join(format!("wyndlet-mediaslide-{}-{}-{}",std::process::id(),stamp,NEXT.fetch_add(1,Ordering::Relaxed)));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for Fixture { fn drop(&mut self) { let _=fs::remove_dir_all(&self.0); } }
+    #[test]
+    fn tree_expansion_is_independent_and_navigation_is_root_scoped() {
+        let fixture=Fixture::new();
+        fs::create_dir_all(fixture.0.join("alpha/child")).unwrap();
+        fs::create_dir_all(fixture.0.join("beta/deep")).unwrap();
+        fs::write(fixture.0.join("alpha/file.txt"),b"a").unwrap();
+        let mut browser=Browser::new(fixture.0.clone()).unwrap();
+        browser.scene(1).validate().unwrap();
+        assert_eq!(browser.tree.branches.len(),1);
+        let slot=browser.tree.visible.iter().position(|p| p.ends_with("alpha")).unwrap() as u32;
+        browser.activate(220+slot);
+        assert_eq!(browser.directory,browser.root);
+        assert!(browser.tree.branches.contains_key(&browser.root.join("alpha")));
+        assert!(!browser.tree.branches.contains_key(&browser.root.join("beta")));
+        browser.scene(2).validate().unwrap();
+        let slot=browser.tree.visible.iter().position(|p| p.ends_with("child")).unwrap() as u32;
+        browser.activate(200+slot);
+        assert!(browser.directory.ends_with("alpha/child"));
+        browser.activate(17); assert_eq!(browser.directory,browser.root);
+        browser.activate(18); assert!(browser.directory.ends_with("alpha/child"));
+        let before=browser.directory.clone();
+        browser.navigate(browser.root.parent().unwrap().to_path_buf());
+        assert_eq!(browser.directory,before);
+        browser.tree.toggle(&browser.root,&browser.root.join("alpha")).unwrap();
+        assert!(!browser.tree.branches.keys().any(|p|p.starts_with(browser.root.join("alpha"))));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn tree_does_not_follow_symlinks() {
+        let fixture=Fixture::new();
+        let outside=Fixture::new();
+        std::os::unix::fs::symlink(&outside.0,fixture.0.join("escape")).unwrap();
+        let mut browser=Browser::new(fixture.0.clone()).unwrap();
+        assert!(!browser.tree.flatten(&browser.root).0.iter().any(|(p,_)|p.ends_with("escape")));
+        assert!(browser.tree.expand(&browser.root,&browser.root.join("escape")).is_err());
+    }
+    #[test]
+    fn controls_preserve_identity_and_scene_budget_across_layouts() {
+        let fixture=Fixture::new();
+        for i in 0..14 { fs::write(fixture.0.join(format!("file-{i:02}.txt")),vec![0u8;i+1]).unwrap(); }
+        for i in 0..12 { fs::create_dir(fixture.0.join(format!("folder-{i:02}"))).unwrap(); }
+        let mut browser=Browser::new(fixture.0.clone()).unwrap();
+        browser.select(15);
+        let selected=browser.selected_path();
+        browser.activate(23); browser.activate(24); browser.activate(27);
+        assert_eq!(browser.selected_path(),selected);
+        assert_eq!(browser.page,browser.selected.unwrap()/browser.page_len());
+        for mode in MODES {
+            browser.set_mode(mode);
+            for size in 0..=2 {
+                browser.view.size=size; browser.repage();
+                for flags in 0..128u8 {
+                    browser.view.tree=flags&1!=0; browser.view.info=flags&2!=0;
+                    browser.view.options=flags&4!=0; browser.view.nav_hidden=flags&8!=0;
+                    browser.view.stage_hidden=flags&16!=0; browser.view.stage_full=flags&32!=0;
+                    browser.tilted=flags&64!=0;
+                    for spacing in [0,4] {
+                        browser.view.spacing=spacing;
+                        let scene=browser.scene(1);
+                        scene.validate().unwrap_or_else(|e|panic!("{mode:?}, size {size}, flags {flags}, spacing {spacing}: {e}"));
+                        assert_eq!(browser.selected_path(),selected);
+                        assert!(scene.nodes.len()<=wire::MAX_NODES);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn slideshow_skips_directories_and_non_images_and_stops_at_end() {
+        let fixture=Fixture::new();
+        fs::create_dir(fixture.0.join("dir.png")).unwrap();
+        for name in ["a.png","b.txt","c.PNG"] { fs::write(fixture.0.join(name),b"fixture").unwrap(); }
+        let mut browser=Browser::new(fixture.0.clone()).unwrap();
+        browser.set_mode(Mode::Slide);
+        let start=Instant::now();
+        browser.toggle_slideshow(start);
+        assert!(browser.selected_path().unwrap().ends_with("a.png"));
+        let scene=browser.scene(1); scene.validate().unwrap();
+        assert!(scene.nodes.iter().any(|n|n.id==wire::POLL_NODE && !n.actionable));
+        browser.tick_slideshow(start+Duration::from_secs(1));
+        assert!(browser.selected_path().unwrap().ends_with("a.png"));
+        browser.tick_slideshow(start+SLIDE_INTERVAL);
+        assert!(browser.selected_path().unwrap().ends_with("c.PNG"));
+        browser.tick_slideshow(start+SLIDE_INTERVAL*2);
+        assert!(browser.slideshow.is_none());
+        assert!(!browser.scene(2).nodes.iter().any(|n|n.id==wire::POLL_NODE));
+    }
+    #[test]
+    fn date_labels_are_utc() {
+        assert_eq!(modified_date(Some(UNIX_EPOCH)),"1970-01-01");
+        assert_eq!(modified_date(Some(UNIX_EPOCH-Duration::from_millis(1))),"1969-12-31");
+        assert_eq!(modified_date(Some(UNIX_EPOCH+Duration::from_secs(951782400))),"2000-02-29");
     }
 
 }
