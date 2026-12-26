@@ -574,7 +574,7 @@ fn update_instance(app: &mut Instance, closed: bool, quiet: bool) {
             let revision = scene.revision;
             if scene.nodes.iter().any(|n| n.id == wire::POLL_NODE && !n.actionable) && app.displayed == Some((app.epoch, revision, false)) {
                 if app.worker.as_ref().is_some_and(|w| w.tx.try_send(Request::Activation(Command { revision, node: wire::POLL_NODE })).is_ok()) {
-                    if scrolling { app.input_reply=revision.checked_add(1); }
+                    if scrolling || scene.nodes.iter().any(|n|n.id==wire::POLL_NODE && n.label.starts_with("PREVIEWS - ")) { app.input_reply=revision.checked_add(1); }
                     app.last_poll = Instant::now(); app.busy = true;
                 }
             }

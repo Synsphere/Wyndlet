@@ -12,6 +12,9 @@ use wyndlet_surface::{
     spatial_pointer_wire::{self as pointer, PointerFrame, Request, RootInput, ScrollRegion, DeltaMode, NavigationKey},
 };
 
+mod mediaslide_preview;
+use mediaslide_preview::PreviewCache;
+
 const MAX_ENTRIES: usize = 4096;
 const MAX_SCAN: usize = 16384;
 const MAX_FILE_BYTES: u64 = 12 * 1024 * 1024;
@@ -164,7 +167,7 @@ struct Browser {
     mode: Mode,
     tilted: bool,
     status: String,
-    preview_cache: BTreeMap<PathBuf, Option<Preview>>,
+    preview_cache: PreviewCache,
     tree: FolderTree,
     view: View,
     history: History,
@@ -837,14 +840,10 @@ impl Browser {
     fn preview(&mut self, index: usize) -> Option<Preview> {
         let item = self.entries.get(index)?;
         if item.directory { return None; }
-        let path = item.path.clone();
-        if !self.preview_cache.contains_key(&path) {
-            if self.preview_cache.len() >= 16 { self.preview_cache.clear(); }
-            self.preview_cache.insert(path.clone(), png_preview(&self.root, &path));
-        }
-        self.preview_cache.get(&path).cloned().flatten()
+        self.preview_cache.get(&self.root,&item.path)
     }
     fn scene(&mut self, revision: u64) -> Scene {
+        self.preview_cache.begin_frame();
         fn node(id: u32, rect: [u16;4], title: &str, color: [u8;3], action: bool, depth: u16) -> Node {
             Node { id, parent: 0, rect, label: label(title, wire::MAX_LABEL), actionable: action, colour: color, depth, elevation: 3, yaw: 0, preview: None }
         }
@@ -1074,13 +1073,14 @@ impl Browser {
         // card; it is never an actionable pointer target.
         let playing=self.slideshow.is_some();
         let scrolling=self.scrolling();
+        let previews=self.preview_cache.waiting();
         let position=if self.view.gallery_smooth.is_some() && !self.view.visible_gallery.is_empty() {
             format!("ITEMS {}-{}/{}",self.view.visible_gallery[0]+1,self.view.visible_gallery.last().unwrap()+1,self.entries.len())
         } else if self.view.gallery_offset.is_some() && !self.entries.is_empty() {
             let window=self.gallery_view().window().range;
             format!("ITEMS {}-{}/{}",window.start+1,window.end,self.entries.len())
         } else { format!("PAGE {}/{}",self.page+1,self.pages()) };
-        nodes.push(node(if playing || scrolling {wire::POLL_NODE} else {22},[535,498,455,52],&format!("{}{} - {}",if scrolling {"SCROLLING - "} else if playing {"PLAYING - "} else {""},position,self.status),DARK,false,8));
+        nodes.push(node(if playing || scrolling || previews {wire::POLL_NODE} else {22},[535,498,455,52],&format!("{}{} - {}",if scrolling {"SCROLLING - "} else if playing {"PLAYING - "} else if previews {"PREVIEWS - "} else {""},position,self.status),DARK,false,8));
         // Always compute the number of tree slots after laying out the gallery.
         // The wire budget is shared by every cog; don't weaken it for one app.
         self.tree.visible.clear();
@@ -2026,7 +2026,7 @@ mod tests {
         browser.advance_scroll(2.);
         assert!(!browser.scrolling());
         let scene=browser.scene(3);
-        assert!(!scene.nodes.iter().any(|n|n.id==wire::POLL_NODE));
+        assert!(!scene.nodes.iter().any(|n|n.id==wire::POLL_NODE && n.label.starts_with("SCROLLING - ")));
         assert_eq!(browser.selected,Some(0));
         assert!(browser.view.gallery_smooth.unwrap().position()>0.);
     }
@@ -2214,7 +2214,7 @@ mod tests {
         assert!(browser.selected_path().unwrap().ends_with("c.PNG"));
         browser.tick_slideshow(start+SLIDE_INTERVAL*2);
         assert!(browser.slideshow.is_none());
-        assert!(!browser.scene(2).nodes.iter().any(|n|n.id==wire::POLL_NODE));
+        assert!(!browser.scene(2).nodes.iter().any(|n|n.id==wire::POLL_NODE && n.label.starts_with("PLAYING - ")));
     }
     #[test]
     fn date_labels_are_utc() {
