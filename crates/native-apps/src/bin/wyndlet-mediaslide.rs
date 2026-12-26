@@ -4,7 +4,8 @@
 use std::{collections::BTreeMap, ffi::OsString, fs, io::{self, Cursor, Read}, path::{Path, PathBuf}, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
 use wyndlet_surface::{
     spatial_ui::{self as wire, Command, Group, Node, Preview, Scene},
-    spatial_controls::{Axis, ScrollBar3D, ScrollView3D, SplitPane3D},
+    spatial_controls::{Axis, ClippedRect3D, ScrollBar3D, ScrollView3D, SmoothScroll3D, SplitPane3D, VirtualStrip3D},
+    spatial_graph::{self as graph, Rigid},
     spatial_pointer::{Kind, PointerType},
     spatial_pointer_wire::{self as pointer, PointerFrame, Request, RootInput, ScrollRegion, DeltaMode, NavigationKey},
 };
@@ -40,7 +41,7 @@ fn drag_control(id: u32) -> bool {
 #[derive(Clone, Copy)]
 enum DragAnchor {
     Slider,
-    Scroll { bar: ScrollBar3D, grab: f32, axis: Axis },
+    Scroll { bar: ScrollBar3D, grab: f32, axis: Axis, continuous: bool },
     Split { pane: SplitPane3D, press: f32 },
 }
 #[derive(Clone, Copy)]
@@ -94,6 +95,7 @@ struct FolderTree {
     visible: Vec<PathBuf>,
     rows: usize,
     reveal_pending: bool,
+    smooth: Option<SmoothScroll3D>,
 }
 struct FolderBranch { children: Vec<PathBuf>, capped: bool }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -125,12 +127,16 @@ struct View {
     tree_edge: u16,
     info_width: u16,
     gallery_offset: Option<usize>,
+    gallery_smooth: Option<SmoothScroll3D>,
+    visible_gallery: Vec<usize>,
+    scroll_tick: Option<Instant>,
 }
 impl Default for View {
     fn default() -> Self {
         Self { tree: true, options: false, info: false, nav_hidden: false,
             stage_hidden: false, stage_full: false, size: 1, spacing: 1, sort: Sort::default(),
-            tree_edge: 252, info_width: 180, gallery_offset: None }
+            tree_edge: 252, info_width: 180, gallery_offset: None, gallery_smooth: None,
+            visible_gallery: Vec::new(), scroll_tick: None }
     }
 }
 #[derive(Default)]
@@ -330,6 +336,9 @@ impl Browser {
         self.selected = (!self.entries.is_empty()).then_some(0);
         self.page = 0;
         self.view.gallery_offset = None;
+        self.view.gallery_smooth = None;
+        self.view.visible_gallery.clear();
+        self.tree.smooth = None;
         self.preview_cache.clear();
         self.status = if capped { "SCAN LIMIT REACHED".into() } else { format!("{} ITEMS", self.entries.len()) };
         Ok(())
@@ -341,7 +350,31 @@ impl Browser {
         }
     }
     fn pages(&self) -> usize { self.entries.len().div_ceil(self.page_len()).max(1) }
+    /// Scroll by rows in list/grid mode and by columns in the filmstrip.
+    /// Reserve at least one tree row, even in the densest scene. A filmstrip
+    /// with both sidebars may use one fewer whole card to allow an edge card.
+    fn smooth_shape(&self) -> (usize, usize, Axis) {
+        let len=self.page_len();
+        let stage=self.mode==Mode::Slide && !self.view.stage_hidden;
+        let gallery=matches!(self.mode,Mode::Thumbnails|Mode::Slide);
+        if stage {
+            let toolbar=if self.view.nav_hidden {3} else if self.view.options {8} else {10};
+            let reserve=toolbar+2+5+1+6+(if self.view.info {3} else {0})+(if self.view.tree {5} else {0});
+            let capacity=wire::MAX_NODES.saturating_sub(reserve);
+            (len.min(capacity.saturating_sub(1).max(1)),1,Axis::Horizontal)
+        } else if gallery { (len/2,2,Axis::Vertical) }
+        else { (1,len,Axis::Vertical) }
+    }
+    fn smooth_units(&self) -> (usize,usize,usize) {
+        let (cols,rows,axis)=self.smooth_shape();
+        if axis==Axis::Horizontal { (self.entries.len(),cols,1) }
+        else { (self.entries.len().div_ceil(cols),rows,cols) }
+    }
     fn gallery_start(&self) -> usize {
+        if let Some(scroll)=self.view.gallery_smooth {
+            let (_,_,stride)=self.smooth_units();
+            return (scroll.position().floor() as usize).saturating_mul(stride).min(self.entries.len());
+        }
         self.view.gallery_offset.unwrap_or(self.page.saturating_mul(self.page_len())).min(self.entries.len())
     }
     fn gallery_view(&self) -> ScrollView3D {
@@ -351,7 +384,8 @@ impl Browser {
         let view=self.gallery_view();
         let offset=view.at(offset).offset;
         // An unchanged thumb press must not reposition a legacy partial page.
-        if offset==view.offset { return; }
+        if offset==view.offset && self.view.gallery_smooth.is_none() { return; }
+        self.view.gallery_smooth=None;
         self.slideshow=None;
         self.view.gallery_offset=Some(offset);
         self.page=offset/self.page_len();
@@ -362,15 +396,18 @@ impl Browser {
     }
     fn set_tree_offset(&mut self, offset: usize) {
         self.tree.reveal_pending=false;
+        self.tree.smooth=None;
         self.tree.offset=self.tree_view().at(offset).offset;
     }
     fn select(&mut self, index: usize) {
         if index < self.entries.len() {
             self.selected=Some(index); self.page=index/self.page_len(); self.view.gallery_offset=None;
+            self.view.gallery_smooth=None;
         }
     }
     fn repage(&mut self) {
         self.page=self.selected.map_or(0,|i|i/self.page_len()); self.view.gallery_offset=None;
+        self.view.gallery_smooth=None;
     }
     fn set_mode(&mut self, mode: Mode) {
         self.mode = mode;
@@ -378,6 +415,7 @@ impl Browser {
         self.repage();
     }
     fn reveal_directory(&mut self) {
+        self.tree.smooth=None;
         if let Err(e) = self.tree.reveal(&self.root, &self.directory) {
             self.status = format!("TREE: {}", e);
         }
@@ -461,22 +499,80 @@ impl Browser {
         self.slideshow = None;
         self.select(next);
     }
-    fn root_input(&mut self, event: RootInput, wheel: &mut WheelRemainder, scene: &Scene) {
+    fn scrolling(&self) -> bool {
+        self.tree.smooth.is_some_and(SmoothScroll3D::active)
+            || self.view.gallery_smooth.is_some_and(SmoothScroll3D::active)
+    }
+    fn stop_scroll(&mut self) {
+        if let Some(scroll)=&mut self.tree.smooth { scroll.stop(); }
+        if let Some(scroll)=&mut self.view.gallery_smooth { scroll.stop(); }
+        self.view.scroll_tick=None;
+    }
+    fn advance_scroll(&mut self, seconds: f64) {
+        if self.tree.smooth.is_some() {
+            let (flat,_)=self.tree.flatten(&self.root);
+            let max=flat.len().saturating_sub(self.tree.rows.max(1)) as f64;
+            let scroll=self.tree.smooth.as_mut().unwrap();
+            scroll.advance(seconds,max);
+            self.tree.offset=scroll.position().floor() as usize;
+        }
+        let (total,visible,stride)=self.smooth_units();
+        let page_len=self.page_len();
+        if let Some(scroll)=&mut self.view.gallery_smooth {
+            scroll.advance(seconds,total.saturating_sub(visible) as f64);
+            self.page=(scroll.position().floor() as usize * stride)/page_len;
+        }
+    }
+    fn tick_scroll(&mut self, now: Instant) {
+        if let Some(last)=self.view.scroll_tick {
+            self.advance_scroll(now.saturating_duration_since(last).as_secs_f64().min(0.25));
+        }
+        self.view.scroll_tick=self.scrolling().then_some(now);
+    }
+    fn scroll_wheel(&mut self, region: ScrollRegion, mode: DeltaMode, delta: [f32;2], scene: &Scene) {
+        let now=Instant::now();
+        self.tick_scroll(now);
+        let was_active=self.scrolling();
+        if region==ScrollRegion::Tree {
+            let Some(bar)=scene.nodes.iter().find(|n|n.id==TREE_SCROLL) else { return; };
+            let (flat,_)=self.tree.flatten(&self.root);
+            let visible=self.tree.rows.max(1);
+            let max=flat.len().saturating_sub(visible) as f64;
+            let pitch=(usize::from(bar.rect[3])/visible).max(1);
+            let amount=wheel_cells(delta[1],mode,pitch,visible);
+            if amount==0. || max==0. { return; }
+            let initial=self.tree.offset as f64;
+            let scroll=self.tree.smooth.get_or_insert_with(||SmoothScroll3D::new(initial,max));
+            scroll.nudge(amount,max);
+            self.tree.reveal_pending=false;
+        } else {
+            let Some(bar)=scene.nodes.iter().find(|n|n.id==GALLERY_SCROLL) else { return; };
+            let (cols,rows,axis)=self.smooth_shape();
+            let (total,visible,stride)=self.smooth_units();
+            let max=total.saturating_sub(visible) as f64;
+            let top=14+(if self.view.nav_hidden {32} else {48})+40;
+            let pitch=if axis==Axis::Horizontal {usize::from(bar.rect[2])/cols}
+                else {(usize::from(bar.rect[1]).saturating_sub(top+6))/rows};
+            let raw=if axis==Axis::Horizontal && delta[0].abs()>delta[1].abs() {delta[0]} else {delta[1]};
+            let amount=wheel_cells(raw,mode,pitch.max(1),visible);
+            if amount==0. || max==0. { return; }
+            let initial=self.gallery_start() as f64/stride as f64;
+            let scroll=self.view.gallery_smooth.get_or_insert_with(||SmoothScroll3D::new(initial.floor(),max));
+            scroll.nudge(amount,max);
+            self.slideshow=None;
+        }
+        // Give the first sample immediate visual feedback. Subsequent updates
+        // use elapsed monotonic time, including OS-provided trackpad momentum.
+        if !was_active { self.advance_scroll(1./60.); }
+        self.view.scroll_tick=self.scrolling().then_some(now);
+    }
+    fn root_input(&mut self, event: RootInput, scene: &Scene) {
         match event {
             RootInput::Wheel { region, mode, delta, modifiers, .. } => {
-                if modifiers & 14 != 0 { return; }
-                // The viewer may have queued this region before the next scene
-                // arrived. Never scroll a hidden tree or a full-stage gallery.
-                if region == ScrollRegion::Tree && !scene.nodes.iter().any(|n| n.id == 242) { return; }
-                if region == ScrollRegion::Gallery && !scene.nodes.iter().any(|n| matches!(n.id, GALLERY_SCROLL | 100..=107)) { return; }
-                let steps = wheel.steps(region, mode, delta);
-                if region == ScrollRegion::Tree {
-                    if steps != 0 { self.set_tree_offset(self.tree_view().scroll(steps as isize).offset); }
-                } else if steps != 0 {
-                    self.set_gallery_offset(self.gallery_view().scroll(steps as isize).offset);
-                }
+                if modifiers & 14 == 0 { self.scroll_wheel(region,mode,delta,scene); }
             }
             RootInput::Key { key, down: true, repeat, modifiers } if modifiers & 14 == 0 => {
+                self.stop_scroll();
                 let columns = if self.mode == Mode::Thumbnails || (self.mode == Mode::Slide && self.view.stage_hidden) {
                     (self.page_len() / 2) as i32
                 } else { 1 };
@@ -504,10 +600,15 @@ impl Browser {
             SIZE_SLIDER | GAP_SLIDER => Some(DragAnchor::Slider),
             TREE_SCROLL | GALLERY_SCROLL => {
                 let axis=if id==TREE_SCROLL { Axis::Vertical } else { Axis::Horizontal };
-                let view=if id==TREE_SCROLL { self.tree_view() } else { self.gallery_view() };
-                let bar=ScrollBar3D::new(view,axis,w,h);
+                let (view,scroll)=if id==TREE_SCROLL { (self.tree_view(),self.tree.smooth) }
+                    else if let Some(scroll)=self.view.gallery_smooth {
+                        let (total,visible,_)=self.smooth_units();
+                        (ScrollView3D::new(total,visible,scroll.position().floor() as usize),Some(scroll))
+                    } else { (self.gallery_view(),None) };
+                let shown=scroll.map_or(view.offset as f64,SmoothScroll3D::position);
+                let bar=ScrollBar3D::new(view,axis,w,h).with_offset(shown);
                 let coordinate=if axis==Axis::Vertical {offset[1]} else {offset[0]};
-                Some(DragAnchor::Scroll {bar,grab:bar.grab(coordinate),axis})
+                Some(DragAnchor::Scroll {bar,grab:bar.grab(coordinate),axis,continuous:scroll.is_some()})
             }
             TREE_SPLIT => Some(DragAnchor::Split {pane:SplitPane3D::new(self.view.tree_edge,TREE_MIN,TREE_MAX,false),press:offset[0]}),
             INFO_SPLIT => Some(DragAnchor::Split {pane:SplitPane3D::new(self.view.info_width,INFO_MIN,INFO_MAX,true),press:offset[0]}),
@@ -522,6 +623,7 @@ impl Browser {
         let anchor=match e.kind {
             Kind::Down if held.is_none() && s.button==0 && s.buttons&1!=0 => {
                 let Some(g)=frame.geometry else { return; };
+                self.stop_scroll();
                 let Some(anchor)=self.drag_anchor(id,node,g.offset) else { return; };
                 *held=Some(HeldControl {key,anchor}); Some(anchor)
             }
@@ -537,10 +639,25 @@ impl Browser {
                 DragAnchor::Slider => {
                     if let Some(max)=slider_max(id) { self.set_slider(id,slider_value(g.offset[0],node.rect[2],max)); }
                 }
-                DragAnchor::Scroll {bar,grab,axis} => {
+                DragAnchor::Scroll {bar,grab,axis,continuous} => {
                     let coordinate=if axis==Axis::Vertical {g.offset[1]} else {g.offset[0]};
-                    let offset=bar.offset_at(coordinate,grab);
-                    if id==TREE_SCROLL { self.set_tree_offset(offset); } else { self.set_gallery_offset(offset); }
+                    if continuous {
+                        let offset=bar.offset_at_fractional(coordinate,grab);
+                        if id==TREE_SCROLL {
+                            let max=self.tree_view().max_offset() as f64;
+                            self.tree.smooth=Some(SmoothScroll3D::new(offset,max));
+                            self.tree.offset=offset.floor() as usize;
+                            self.tree.reveal_pending=false;
+                        } else {
+                            let (total,visible,stride)=self.smooth_units();
+                            self.view.gallery_smooth=Some(SmoothScroll3D::new(offset,total.saturating_sub(visible) as f64));
+                            self.page=(offset.floor() as usize*stride)/self.page_len();
+                            self.slideshow=None;
+                        }
+                    } else {
+                        let offset=bar.offset_at(coordinate,grab);
+                        if id==TREE_SCROLL { self.set_tree_offset(offset); } else { self.set_gallery_offset(offset); }
+                    }
                 }
                 DragAnchor::Split {pane,press} => {
                     let value=pane.resized(g.offset[0]-press);
@@ -550,6 +667,7 @@ impl Browser {
         }
     }
     fn activate(&mut self, id: u32) {
+        if id!=wire::POLL_NODE { self.stop_scroll(); }
         // Manual navigation, sorting and mode changes stop auto-advance. Pure
         // presentation changes may be made while the slideshow is running.
         if !matches!(id,12..=14 | 16 | 19 | 24..=28 | 31 | SIZE_SLIDER | GAP_SLIDER | TREE_SCROLL | GALLERY_SCROLL | TREE_SPLIT | INFO_SPLIT | 220..=226 | 240..=241 | wire::POLL_NODE) {
@@ -579,10 +697,10 @@ impl Browser {
                 if let Some(i) = self.selected { self.select(if id == 10 { i.saturating_sub(1) } else { i.saturating_add(1).min(self.entries.len() - 1) }); }
             }
             12 if self.mode == Mode::Slide => self.tilted = !self.tilted,
-            13 => self.view.tree = !self.view.tree,
-            14 => self.view.options = !self.view.options,
-            15 => { self.view.stage_hidden = !self.view.stage_hidden; self.view.stage_full = false; }
-            16 => self.view.info = !self.view.info,
+            13 => { self.view.tree = !self.view.tree; self.view.gallery_smooth=None; self.tree.smooth=None; }
+            14 => { self.view.options = !self.view.options; self.view.gallery_smooth=None; }
+            15 => { self.view.stage_hidden = !self.view.stage_hidden; self.view.stage_full = false; self.repage(); }
+            16 => { self.view.info = !self.view.info; self.view.gallery_smooth=None; }
             17 => self.history_step(true),
             18 => self.history_step(false),
             19 if self.mode == Mode::Slide => { self.view.stage_full = !self.view.stage_full; self.view.stage_hidden = false; }
@@ -595,14 +713,17 @@ impl Browser {
             // activating repeatedly. New viewers use WYP1 drag coordinates.
             SIZE_SLIDER => self.set_slider(id,(self.view.size+1)%3),
             GAP_SLIDER => self.set_slider(id,(self.view.spacing+1)%5),
-            28 => self.view.nav_hidden = !self.view.nav_hidden,
+            28 => { self.view.nav_hidden = !self.view.nav_hidden; self.view.gallery_smooth=None; }
             29 => self.select(0),
             30 if !self.entries.is_empty() => self.select(self.entries.len()-1),
             31 => self.toggle_slideshow(Instant::now()),
-            wire::POLL_NODE => self.tick_slideshow(Instant::now()),
-            100..=107 => {
-                let index=self.gallery_start()+(id-100) as usize;
-                if self.view.gallery_offset.is_some() {
+            wire::POLL_NODE => { let now=Instant::now(); self.tick_scroll(now); self.tick_slideshow(now); }
+            100..=111 => {
+                let slot=(id-100) as usize;
+                let index=if self.view.gallery_smooth.is_some() {
+                    let Some(&index)=self.view.visible_gallery.get(slot) else { return; }; index
+                } else { self.gallery_start()+slot };
+                if self.view.gallery_offset.is_some() || self.view.gallery_smooth.is_some() {
                     if index<self.entries.len() { self.selected=Some(index); }
                 } else { self.select(index); }
             }
@@ -611,11 +732,12 @@ impl Browser {
             }
             220..=226 => {
                 if let Some(path) = self.tree.visible.get((id-220) as usize).cloned() {
+                    self.tree.smooth=None;
                     if let Err(e) = self.tree.toggle(&self.root, &path) { self.status = format!("TREE: {}",e); }
                 }
             }
-            240 => { self.tree.reveal_pending = false; self.tree.offset = self.tree.offset.saturating_sub(self.tree.rows.max(1)); }
-            241 => { self.tree.reveal_pending = false; self.tree.offset = self.tree.offset.saturating_add(self.tree.rows.max(1)); }
+            240 => self.set_tree_offset(self.tree.offset.saturating_sub(self.tree.rows.max(1))),
+            241 => self.set_tree_offset(self.tree.offset.saturating_add(self.tree.rows.max(1))),
             _ => {}
         }
     }
@@ -706,14 +828,24 @@ impl Browser {
             gallery_top = top+stage_height+if full {0} else {8};
             gallery_height = strip;
         }
+        self.view.visible_gallery.clear();
+        let mut gallery_reserve=0usize;
         if !full {
             // Keep the scrollbar outside the card viewport, never overlay hits.
             let scroll_height=18;
             let scroll_y=gallery_top+gallery_height-scroll_height;
             gallery_height-=scroll_height+6;
+            let (total,visible,_)=self.smooth_units();
+            if let Some(scroll)=&mut self.view.gallery_smooth {
+                scroll.constrain(total.saturating_sub(visible) as f64);
+            }
             let view=self.gallery_view();
             let mut bar=node(GALLERY_SCROLL,[left,scroll_y,width,scroll_height],"",CARD,true,12);
-            bar.preview=Some(ScrollBar3D::new(view,Axis::Horizontal,width,scroll_height).preview());
+            let scrollbar=ScrollBar3D::new(view,Axis::Horizontal,width,scroll_height);
+            bar.preview=Some(if let Some(scroll)=self.view.gallery_smooth {
+                let logical=ScrollView3D::new(total,visible,scroll.position().floor() as usize);
+                ScrollBar3D::new(logical,Axis::Horizontal,width,scroll_height).with_offset(scroll.position()).preview()
+            } else { scrollbar.preview() });
             nodes.push(bar);
             let len = self.page_len();
             let start = self.gallery_start();
@@ -724,20 +856,49 @@ impl Browser {
                 groups.push(Group { id:1000,parent:0,pivot:[left+width/2,gallery_top+gallery_height/2,35],
                     translation:[0,0,if tilted {12} else {0}],angles:[0,if tilted {12} else {0},0] });
             }
-            let columns = if filmstrip {len as u16} else if gallery { (len/2) as u16 } else {1};
-            let rows = if filmstrip {1} else if gallery {2} else {len as u16};
+            let smooth=self.view.gallery_smooth;
+            let (columns,rows,axis)=if smooth.is_some() { self.smooth_shape() }
+                else if filmstrip {(len,1,Axis::Horizontal)} else if gallery {(len/2,2,Axis::Vertical)} else {(1,len,Axis::Vertical)};
+            let columns=columns as u16; let rows=rows as u16;
             let gap = if gallery {4+u16::from(self.view.spacing)*4} else {4};
             let cell_w = width/columns;
             let cell_h = gallery_height/rows;
             let card_w = cell_w-gap;
             let card_h = cell_h-gap;
-            for index in start..end {
-                let i = (index-start) as u16;
+            let viewport=[left,gallery_top,cell_w*columns,cell_h*rows];
+            let mut cards=Vec::new();
+            if let Some(scroll)=smooth {
+                let (total,visible,_)=self.smooth_units();
+                let pitch=if axis==Axis::Horizontal {cell_w} else {cell_h};
+                for (unit,offset) in VirtualStrip3D::new(total,visible,pitch,scroll.position()).cells() {
+                    let lanes=if axis==Axis::Horizontal {1} else {usize::from(columns)};
+                    for lane in 0..lanes {
+                        let index=unit*lanes+lane;
+                        if index>=self.entries.len() { continue; }
+                        let (x,y)=if axis==Axis::Horizontal {(offset,0)} else {(lane as i32*i32::from(cell_w),offset)};
+                        let rect=[i32::from(left+gap/2)+x,i32::from(gallery_top+gap/2)+y,i32::from(card_w),i32::from(card_h)];
+                        if let Some(clip)=ClippedRect3D::clip(rect,viewport) { cards.push((index,clip)); }
+                    }
+                }
+                // Reserve the worst-case partial row even when only one edge
+                // happens to intersect. Tree geometry must not jump each tick.
+                let maximum=if axis==Axis::Horizontal {visible+1} else {(visible+1)*usize::from(columns)};
+                gallery_reserve=maximum.saturating_sub(cards.len());
+            } else {
+                for index in start..end {
+                    let i=(index-start) as u16;
+                    let rect=[left+(i%columns)*cell_w+gap/2,gallery_top+(i/columns)*cell_h+gap/2,card_w,card_h];
+                    cards.push((index,ClippedRect3D {rect,source:[0.,0.,1.,1.]}));
+                }
+            }
+            for (i,(index,clip)) in cards.into_iter().enumerate() {
+                let i=i as u16;
+                self.view.visible_gallery.push(index);
                 let entry = &self.entries[index];
                 let name = entry.name.to_string_lossy();
                 let selected = self.selected==Some(index);
                 let colour = if selected {ACTIVE} else if entry.directory {FOLDER} else {CARD};
-                let rect = [left+(i%columns)*cell_w+gap/2,gallery_top+(i/columns)*cell_h+gap/2,card_w,card_h];
+                let rect = clip.rect;
                 let title = match self.mode {
                     Mode::List => format!("{} {}",if entry.directory {"DIR"} else {"FILE"},label(&name,45)),
                     Mode::Details => format!("{} | {} | {} | {}",label(&name,18),if entry.directory {"DIR".into()} else {label(&entry.path.extension().unwrap_or_default().to_string_lossy(),6)},if entry.directory {"-".into()} else {format!("{} B",entry.bytes)},modified_date(entry.modified)),
@@ -745,8 +906,9 @@ impl Browser {
                 };
                 let depth = if gallery {if selected {if filmstrip {38} else {45}} else {if filmstrip {18} else {25}}} else {14};
                 let mut card = node(100+u32::from(i),rect,&title,colour,true,depth);
+                if clip.partial() && (rect[2]<35 || rect[3]<24) { card.label.clear(); }
                 if gallery {
-                    card.preview = self.preview(index);
+                    card.preview = self.preview(index).map(|image|clip.crop_preview(image));
                     if filmstrip && !selected {
                         // Narrow cards can turn further; keep rear corners
                         // above the canvas even at maximum strip width.
@@ -754,13 +916,19 @@ impl Browser {
                         card.elevation = 30;
                     }
                     let id = 1100+u32::from(i);
-                    groups.push(Group {id,parent:1000,pivot:[rect[0]+rect[2]/2,rect[1]+rect[3]/2,25],
-                        translation:[0,0,if selected {24} else {0}],angles:[0,if selected {-6} else {0},0]});
-                    card.parent=id;
+                    let group=Group {id,parent:1000,pivot:[rect[0]+rect[2]/2,rect[1]+rect[3]/2,25],
+                        translation:[0,0,if selected {24} else {0}],angles:[0,if selected {-6} else {0},0]};
+                    // Never publish a rotated solid that crosses the clipping
+                    // boundary. Fully contained cards retain their real pose;
+                    // edge cards use a cropped, flat solid and matching hitbox.
+                    if smooth.is_none() || (!clip.partial() && pose_inside(&card,&groups[0],&group,viewport)) {
+                        groups.push(group); card.parent=id;
+                    } else { card.yaw=0; card.elevation=if selected {20} else {3}; }
+
                 }
                 nodes.push(card);
             }
-            if start==end && !stage { nodes.push(node(21,[left,top,width,gallery_height],"EMPTY FOLDER",DARK,false,8)); }
+            if self.entries.is_empty() && !stage { nodes.push(node(21,[left,top,width,gallery_height],"EMPTY FOLDER",DARK,false,8)); }
         }
         if info_visible {
             nodes.push(node(INFO_SPLIT,[right,top,10,height],"",ACTIVE,true,16));
@@ -783,50 +951,69 @@ impl Browser {
         // The existing polling sentinel is opt-in and occupies the status
         // card; it is never an actionable pointer target.
         let playing=self.slideshow.is_some();
-        let position=if self.view.gallery_offset.is_some() && !self.entries.is_empty() {
+        let scrolling=self.scrolling();
+        let position=if self.view.gallery_smooth.is_some() && !self.view.visible_gallery.is_empty() {
+            format!("ITEMS {}-{}/{}",self.view.visible_gallery[0]+1,self.view.visible_gallery.last().unwrap()+1,self.entries.len())
+        } else if self.view.gallery_offset.is_some() && !self.entries.is_empty() {
             let window=self.gallery_view().window().range;
             format!("ITEMS {}-{}/{}",window.start+1,window.end,self.entries.len())
         } else { format!("PAGE {}/{}",self.page+1,self.pages()) };
-        nodes.push(node(if playing {wire::POLL_NODE} else {22},[535,498,455,52],&format!("{}{} - {}",if playing {"PLAYING - "} else {""},position,self.status),DARK,false,8));
+        nodes.push(node(if playing || scrolling {wire::POLL_NODE} else {22},[535,498,455,52],&format!("{}{} - {}",if scrolling {"SCROLLING - "} else if playing {"PLAYING - "} else {""},position,self.status),DARK,false,8));
         // Always compute the number of tree slots after laying out the gallery.
         // The wire budget is shared by every cog; don't weaken it for one app.
         self.tree.visible.clear();
         if tree_visible {
             let (flat,capped) = self.tree.flatten(&self.root);
-            let slots = TREE_ROWS.min(wire::MAX_NODES.saturating_sub(nodes.len()+3)/2);
-            let tree_nav=nodes.len()+3+slots*2+2<=wire::MAX_NODES;
-            self.tree.rows = slots;
-            if self.tree.reveal_pending && slots>0 {
+            let budget=nodes.len()+gallery_reserve;
+            let slots = TREE_ROWS.min(wire::MAX_NODES.saturating_sub(budget+3)/2);
+            let tree_nav=budget+3+slots*2+2<=wire::MAX_NODES;
+            // Keep one overscan slot where possible. The one-row tight layout
+            // remains item-granular rather than losing its only visible row.
+            let visible=if slots>1 {slots-1} else {slots};
+            self.tree.rows = visible;
+            if self.tree.reveal_pending && visible>0 {
                 if let Some(index) = flat.iter().position(|(path,_)| path==&self.directory) {
-                    if index<self.tree.offset || index>=self.tree.offset+slots { self.tree.offset=index.saturating_sub(slots-1); }
+                    if index<self.tree.offset || index>=self.tree.offset+visible { self.tree.offset=index.saturating_sub(visible-1); }
                 }
-                self.tree.reveal_pending=false;
+                self.tree.reveal_pending=false; self.tree.smooth=None;
             }
-            self.tree.offset=self.tree.offset.min(flat.len().saturating_sub(slots.max(1)));
+            self.tree.offset=self.tree.offset.min(flat.len().saturating_sub(visible.max(1)));
+            if let Some(scroll)=&mut self.tree.smooth {
+                scroll.constrain(flat.len().saturating_sub(visible.max(1)) as f64);
+                self.tree.offset=if slots<=1 {scroll.position().round() as usize} else {scroll.position().floor() as usize};
+            }
             let caption=if capped {"FILESYSTEM (LIMIT)"} else {"FILESYSTEM"};
             nodes.push(node(242,[10,top,left-20,30],caption,DARK,false,8));
             nodes.push(node(TREE_SPLIT,[left-10,top,10,height],"",ACTIVE,true,16));
             let bar_height=height-if tree_nav {76} else {40};
-            let view=ScrollView3D::new(flat.len(),slots,self.tree.offset);
+            let view=ScrollView3D::new(flat.len(),visible,self.tree.offset);
             let mut bar=node(TREE_SCROLL,[left-28,top+36,14,bar_height],"",CARD,true,12);
-            bar.preview=Some(ScrollBar3D::new(view,Axis::Vertical,14,bar_height).preview());
+            let thumb_offset=self.tree.smooth.map_or(self.tree.offset as f64,SmoothScroll3D::position);
+            let offset=if slots<=1 {self.tree.offset as f64} else {thumb_offset};
+            bar.preview=Some(ScrollBar3D::new(view,Axis::Vertical,14,bar_height).with_offset(thumb_offset).preview());
             nodes.push(bar);
-            let row_step=bar_height/(slots.max(1) as u16);
-            for (i,(path,depth)) in flat.iter().skip(self.tree.offset).take(slots).enumerate() {
+            let row_step=bar_height/(visible.max(1) as u16);
+            let viewport=[10,top+36,left-38,row_step*visible as u16];
+            let cells=VirtualStrip3D::new(flat.len(),visible,row_step,offset);
+            for (index,offset) in cells.cells().take(slots) {
+                let (path,depth)=&flat[index];
+                let i=self.tree.visible.len();
                 let expanded=self.tree.branches.contains_key(path);
                 let indent=(*depth).min(5) as u16*12;
                 let x=10+indent;
-                let y=top+36+i as u16*row_step;
+                let y=i32::from(top+36)+offset;
+                let Some(toggle)=ClippedRect3D::clip([i32::from(x),y,28,i32::from(row_step)-4],viewport) else { continue; };
+                let Some(row)=ClippedRect3D::clip([i32::from(x+32),y,i32::from(left-76-indent),i32::from(row_step)-4],viewport) else { continue; };
                 let name=path.file_name().unwrap_or_else(||path.as_os_str()).to_string_lossy();
                 let can_expand=expanded || (*depth<MAX_TREE_DEPTH && self.tree.branches.len()<MAX_TREE_BRANCHES);
-                nodes.push(node(220+i as u32,[x,y,28,row_step-4],if expanded {"-"} else {"+"},CARD,can_expand,12));
-                nodes.push(node(200+i as u32,[x+32,y,left-76-indent,row_step-4],&label(&name,25),if path==&self.directory {ACTIVE} else {FOLDER},true,14));
+                nodes.push(node(220+i as u32,toggle.rect,if expanded {"-"} else {"+"},CARD,can_expand,12));
+                nodes.push(node(200+i as u32,row.rect,&label(&name,25),if path==&self.directory {ACTIVE} else {FOLDER},true,14));
                 self.tree.visible.push(path.clone());
             }
             if tree_nav {
                 let button_w=(left-24)/2;
                 nodes.push(node(240,[10,bottom-34,button_w,32],"TREE UP",CARD,self.tree.offset>0,12));
-                nodes.push(node(241,[14+button_w,bottom-34,button_w,32],"TREE DOWN",CARD,self.tree.offset+slots<flat.len(),12));
+                nodes.push(node(241,[14+button_w,bottom-34,button_w,32],"TREE DOWN",CARD,self.tree.offset+visible<flat.len(),12));
             }
         }
         Scene { revision, groups, nodes }
@@ -847,21 +1034,23 @@ fn main() -> io::Result<()> {
     }
 }
 
-/// Fractional wheel deltas are retained per region and reset on a new
-/// connection or explicit activation. Pixels map to a 40-unit logical row.
-/// This scrolls the existing bounded row/card window; it is not pixel animation.
-#[derive(Default)]
-struct WheelRemainder { tree: f32, gallery: f32 }
-impl WheelRemainder {
-    fn steps(&mut self, region: ScrollRegion, mode: DeltaMode, delta: [f32; 2]) -> i32 {
-        let raw = if region == ScrollRegion::Tree || delta[1].abs() >= delta[0].abs() { delta[1] } else { delta[0] };
-        let amount = match mode { DeltaMode::Pixel => raw / 40., DeltaMode::Line => raw, DeltaMode::Page => raw * 6. };
-        let slot = if region == ScrollRegion::Tree { &mut self.tree } else { &mut self.gallery };
-        *slot = (*slot + amount).clamp(-32., 32.);
-        let steps = slot.trunc() as i32;
-        *slot -= steps as f32;
-        steps
-    }
+fn wheel_cells(raw: f32, mode: DeltaMode, pitch: usize, visible: usize) -> f64 {
+    if !raw.is_finite() { return 0.; }
+    let raw=f64::from(raw);
+    match mode { DeltaMode::Pixel => raw/pitch.max(1) as f64,
+        DeltaMode::Line => raw, DeltaMode::Page => raw*visible.max(1) as f64 }.clamp(-32.,32.)
+}
+
+fn pose_inside(node: &Node, parent: &Group, child: &Group, viewport: [u16;4]) -> bool {
+    let rigid=|g:&Group| Rigid::rotation(g.angles).at(
+        graph::canvas_point(f32::from(g.pivot[0]),f32::from(g.pivot[1]),f32::from(g.pivot[2])),
+        g.translation.map(f32::from));
+    let (center,orientation,extent)=node.placed(rigid(parent).compose(rigid(child)));
+    let half: [f32;3]=std::array::from_fn(|i| (0..3).map(|j|orientation.axes[j][i].abs()*extent[j]).sum());
+    let [x,y,w,h]=viewport.map(f32::from);
+    let cx=center[0]+500.; let cy=280.-center[1];
+    cx-half[0]>=x && cx+half[0]<=x+w && cy-half[1]>=y && cy+half[1]<=y+h
+        && center[2]-half[2]>=0. && center[2]+half[2]<=180.
 }
 
 fn serve_connection(browser: &mut Browser, mut input: impl io::Read, mut output: impl io::Write) -> io::Result<()> {
@@ -869,7 +1058,7 @@ fn serve_connection(browser: &mut Browser, mut input: impl io::Read, mut output:
     // presentation mode remain owned by the persistent application process.
     let mut current: Option<Scene> = None;
     let mut held=None;
-    let mut wheel = WheelRemainder::default();
+    browser.stop_scroll(); // Do not carry a timed gesture across reattachments.
     while let Some(request) = pointer::read_request(&mut input)? {
         let revision = if let Some(scene) = &current {
             match request {
@@ -878,7 +1067,6 @@ fn serve_connection(browser: &mut Browser, mut input: impl io::Read, mut output:
                         scene.nodes.iter().any(|n|n.id==wire::POLL_NODE && !n.actionable);
                     if !scene.actionable(command) && !poll { return Err(invalid("stale or disabled spatial action")); }
                     held=None;
-                    if !poll { wheel = WheelRemainder::default(); }
                     browser.activate(command.node);
                 }
                 Request::Pointer(frame) => {
@@ -892,7 +1080,7 @@ fn serve_connection(browser: &mut Browser, mut input: impl io::Read, mut output:
                         || !scene.nodes.iter().any(|n| n.id == pointer::ROOT_INPUT_NODE && !n.actionable) {
                         return Err(invalid("stale or conflicting root input"));
                     }
-                    browser.root_input(frame.event, &mut wheel, scene);
+                    browser.root_input(frame.event, scene);
                 }
             }
             scene.revision.checked_add(1).ok_or_else(|| invalid("scene revision exhausted"))?
@@ -983,23 +1171,25 @@ mod tests {
         for i in 0..20 { fs::create_dir(fixture.0.join(format!("folder-{i:02}"))).unwrap(); }
         let mut browser = Browser::new(fixture.0.clone()).unwrap();
         let scene = browser.scene(1);
-        let mut wheel = WheelRemainder::default();
         let scroll = |region, delta| RootInput::Wheel { region, mode: DeltaMode::Pixel,
             delta: [0., delta], client: [0., 0.], modifiers: 0 };
-        browser.root_input(scroll(ScrollRegion::Tree, 20.), &mut wheel, &scene);
+        browser.root_input(scroll(ScrollRegion::Tree, 20.), &scene);
         assert_eq!(browser.tree.offset, 0);
-        browser.root_input(scroll(ScrollRegion::Tree, 60.), &mut wheel, &scene);
-        assert_eq!(browser.tree.offset, 2);
+        browser.root_input(scroll(ScrollRegion::Tree, 60.), &scene);
+        browser.advance_scroll(2.);
+        let pitch=scene.nodes.iter().find(|n|n.id==TREE_SCROLL).unwrap().rect[3] as usize / browser.tree.rows;
+        assert_eq!(browser.tree.offset, (80./pitch as f64).floor() as usize);
         assert_eq!(browser.selected, Some(0));
-        browser.root_input(scroll(ScrollRegion::Gallery, 80.), &mut wheel, &scene);
+        browser.root_input(scroll(ScrollRegion::Gallery, 400.), &scene);
+        browser.advance_scroll(2.);
         assert_eq!(browser.selected, Some(0));
-        assert_eq!(browser.gallery_start(), 2);
+        assert!(browser.gallery_start()>0);
         let key = |key, down| RootInput::Key { key, down, repeat: false, modifiers: 0 };
-        browser.root_input(key(NavigationKey::End, true), &mut wheel, &scene);
+        browser.root_input(key(NavigationKey::End, true), &scene);
         assert_eq!(browser.selected, Some(19));
-        browser.root_input(key(NavigationKey::Home, false), &mut wheel, &scene);
+        browser.root_input(key(NavigationKey::Home, false), &scene);
         assert_eq!(browser.selected, Some(19));
-        browser.root_input(key(NavigationKey::Home, true), &mut wheel, &scene);
+        browser.root_input(key(NavigationKey::Home, true), &scene);
         assert_eq!(browser.selected, Some(0));
         browser.scene(2).validate().unwrap();
     }
@@ -1071,6 +1261,85 @@ mod tests {
         }
     }
 
+    #[test]
+    fn fractional_scene_clips_and_maps_visible_items() {
+        let fixture=Fixture::new();
+        for i in 0..40 { fs::create_dir(fixture.0.join(format!("folder-{i:02}"))).unwrap(); }
+        let mut browser=Browser::new(fixture.0.clone()).unwrap();
+        browser.select(0);
+        for mode in MODES {
+            browser.set_mode(mode);
+            for size in 0..=2 {
+                browser.view.size=size;
+                for flags in [0u8,1,2,3,7,11,19,35,67,127] {
+                    browser.view.tree=flags&1!=0; browser.view.info=flags&2!=0;
+                    browser.view.options=flags&4!=0; browser.view.nav_hidden=flags&8!=0;
+                    browser.view.stage_hidden=flags&16!=0; browser.view.stage_full=false;
+                    browser.tilted=flags&64!=0;
+                    for (tree,info) in [(TREE_MIN,INFO_MIN),(TREE_MAX,INFO_MAX)] {
+                        browser.view.tree_edge=tree; browser.view.info_width=info;
+                        for gap in [0,4] {
+                            browser.view.spacing=gap;
+                            let (total,visible,_)=browser.smooth_units();
+                            let max=total.saturating_sub(visible) as f64;
+                            for position in [0.,0.25,2.5,2.95,max] {
+                                browser.view.gallery_smooth=Some(SmoothScroll3D::new(position,max));
+                                browser.tree.smooth=Some(SmoothScroll3D::new(position,30.));
+                                let scene=browser.scene(1);
+                                scene.validate().unwrap_or_else(|e|panic!("{mode:?}/{size}/{flags}/{tree}/{info}/{gap}/{position}: {e}"));
+                                assert_eq!(browser.selected,Some(0));
+                                let transforms=scene.transforms().unwrap();
+                                let cards=scene.nodes.iter().filter(|n|(100..=111).contains(&n.id)).collect::<Vec<_>>();
+                                assert_eq!(cards.len(),browser.view.visible_gallery.len());
+                                let bar=scene.nodes.iter().find(|n|n.id==GALLERY_SCROLL).unwrap();
+                                let left=f32::from(bar.rect[0]); let right=left+f32::from(bar.rect[2]);
+                                let bottom=f32::from(bar.rect[1])-6.;
+                                for (slot,card) in cards.into_iter().enumerate() {
+                                    assert_eq!(card.id,100+slot as u32);
+                                    let (center,orientation,extent)=card.placed(transforms[&card.parent]);
+                                    let half: [f32;3]=std::array::from_fn(|i|(0..3).map(|j|orientation.axes[j][i].abs()*extent[j]).sum());
+                                    assert!(center[0]+500.-half[0]>=left-0.001);
+                                    assert!(center[0]+500.+half[0]<=right+0.001);
+                                    assert!(280.-center[1]+half[1]<=bottom+0.001);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        browser.set_mode(Mode::Slide); browser.view.stage_hidden=false;
+        let (total,visible,_)=browser.smooth_units();
+        browser.view.gallery_smooth=Some(SmoothScroll3D::new(5.5,total.saturating_sub(visible) as f64));
+        browser.scene(2).validate().unwrap();
+        let expected=browser.view.visible_gallery[0];
+        browser.activate(100);
+        assert_eq!(browser.selected,Some(expected));
+        assert!(browser.view.gallery_smooth.is_some());
+        let scene=browser.scene(3);
+        browser.root_input(RootInput::Key { key:NavigationKey::End,down:true,repeat:false,modifiers:0 },&scene);
+        assert_eq!(browser.selected,Some(39));
+        assert!(browser.view.gallery_smooth.is_none());
+    }
+    #[test]
+    fn wheel_schedules_and_finishes_polling_without_changing_selection() {
+        let fixture=Fixture::new();
+        for i in 0..40 { fs::create_dir(fixture.0.join(format!("folder-{i:02}"))).unwrap(); }
+        let mut browser=Browser::new(fixture.0.clone()).unwrap();
+        browser.set_mode(Mode::Slide);
+        let scene=browser.scene(1);
+        browser.root_input(RootInput::Wheel {region:ScrollRegion::Gallery, mode:DeltaMode::Pixel,
+            delta:[75.,0.],client:[0.,0.],modifiers:0},&scene);
+        assert!(browser.scrolling());
+        let scene=browser.scene(2);
+        assert!(scene.nodes.iter().any(|n|n.id==wire::POLL_NODE && n.label.starts_with("SCROLLING - ")));
+        browser.advance_scroll(2.);
+        assert!(!browser.scrolling());
+        let scene=browser.scene(3);
+        assert!(!scene.nodes.iter().any(|n|n.id==wire::POLL_NODE));
+        assert_eq!(browser.selected,Some(0));
+        assert!(browser.view.gallery_smooth.unwrap().position()>0.);
+    }
     #[test]
     fn scrollbars_and_splitters_keep_selection_and_bounds() {
         let fixture=Fixture::new();

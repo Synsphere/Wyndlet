@@ -1,5 +1,5 @@
 //! Reusable bounded logical controls for native spatial cogs. No renderer or
-//! OS input dependency. Scroll offsets are item indices, not pixel animations.
+//! OS input dependency. Includes discrete and continuous logical scrolling.
 use crate::spatial_ui::Preview;
 use std::ops::Range;
 
@@ -35,6 +35,7 @@ pub struct ScrollBar3D {
     pixels: [u16;2],
     origin: f32,
     length: f32,
+    fractional_offset: f64,
 }
 impl ScrollBar3D {
     /// Match the compositor's preview placement: 90% width, 68% height,
@@ -50,14 +51,18 @@ impl ScrollBar3D {
         let (origin,length) = match axis {
             Axis::Horizontal => ((w-iw)*0.5,iw), Axis::Vertical => (h*0.4-ih*0.5,ih),
         };
-        Self { view, axis, pixels, origin, length }
+        Self { view, axis, pixels, origin, length, fractional_offset: view.offset as f64 }
+    }
+    pub fn with_offset(mut self, offset: f64) -> Self {
+        self.fractional_offset = SmoothScroll3D::bounded(offset, self.view.max_offset() as f64);
+        self
     }
     pub fn thumb(self) -> (f32,f32) {
         let size = if self.view.total == 0 { 1. } else {
             (self.view.visible as f32 / self.view.total as f32).clamp(0.04,1.)
         };
         let start = if self.view.max_offset() == 0 { 0. } else {
-            self.view.offset as f32 / self.view.max_offset() as f32 * (1.-size)
+            (self.fractional_offset / self.view.max_offset() as f64) as f32 * (1.-size)
         };
         (start,size)
     }
@@ -68,11 +73,14 @@ impl ScrollBar3D {
         let t = (coordinate-self.origin)/self.length;
         if t.is_finite() && t >= start && t <= start+size { t-start } else { size*0.5 }
     }
-    pub fn offset_at(self, coordinate: f32, grab: f32) -> usize {
+    pub fn offset_at_fractional(self, coordinate: f32, grab: f32) -> f64 {
         let (_,size) = self.thumb();
-        if !coordinate.is_finite() || !grab.is_finite() || size >= 1. { return self.view.offset; }
+        if !coordinate.is_finite() || !grab.is_finite() || size >= 1. { return self.fractional_offset; }
         let t = (((coordinate-self.origin)/self.length-grab)/(1.-size)).clamp(0.,1.);
-        ((t as f64 * self.view.max_offset() as f64).round() as usize).min(self.view.max_offset())
+        f64::from(t) * self.view.max_offset() as f64
+    }
+    pub fn offset_at(self, coordinate: f32, grab: f32) -> usize {
+        (self.offset_at_fractional(coordinate,grab).round() as usize).min(self.view.max_offset())
     }
     pub fn preview(self) -> Preview {
         let [w,h] = self.pixels.map(usize::from);
@@ -130,5 +138,146 @@ mod tests {
         assert_eq!(pane.resized(20.),272); assert_eq!(pane.resized(999.),300);
         assert_eq!(pane.resized(-999.),220); assert_eq!(pane.resized(f32::NAN),252);
         assert_eq!(SplitPane3D::new(180,140,200,true).resized(30.),150);
+    }
+}
+
+/// Continuous scroll position in logical cell units. Using cell units rather
+/// than physical pixels preserves the viewport position when its pitch changes.
+/// The host supplies elapsed time; there is no clock or platform dependency.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SmoothScroll3D {
+    position: f64,
+    target: f64,
+}
+impl SmoothScroll3D {
+    pub fn new(position: f64, max: f64) -> Self {
+        let position = Self::bounded(position, max);
+        Self { position, target: position }
+    }
+    fn bounded(value: f64, max: f64) -> f64 {
+        if !value.is_finite() || !max.is_finite() { return 0.; }
+        value.clamp(0., max.max(0.))
+    }
+    pub fn position(self) -> f64 { self.position }
+    pub fn target(self) -> f64 { self.target }
+    pub fn active(self) -> bool { self.position != self.target }
+    pub fn stop(&mut self) { self.target = self.position; }
+    pub fn constrain(&mut self, max: f64) {
+        self.position = Self::bounded(self.position, max);
+        self.target = Self::bounded(self.target, max);
+    }
+    pub fn nudge(&mut self, delta: f64, max: f64) {
+        self.constrain(max);
+        if delta.is_finite() { self.target = Self::bounded(self.target + delta, max); }
+    }
+    /// Exponential approach has the same response for different frame rates.
+    /// Snap only when sub-pixel in ordinary viewport sizes, avoiding idle polls.
+    pub fn advance(&mut self, seconds: f64, max: f64) {
+        self.constrain(max);
+        if !seconds.is_finite() || seconds <= 0. { return; }
+        self.position += (self.target - self.position) * (1. - (-18. * seconds).exp());
+        if (self.target - self.position).abs() < 0.0005 { self.position = self.target; }
+    }
+}
+
+/// A bounded uniform virtual strip (row or column). At most visible+1 cells
+/// intersect the viewport; cell starts are signed so the leading cell can be
+/// partially outside it. Gap and rectangle clipping happen separately.
+#[derive(Clone, Copy, Debug)]
+pub struct VirtualStrip3D {
+    total: usize,
+    visible: usize,
+    pitch: u16,
+    position: f64,
+}
+impl VirtualStrip3D {
+    pub fn new(total: usize, visible: usize, pitch: u16, position: f64) -> Self {
+        let visible = visible.max(1);
+        let position = SmoothScroll3D::bounded(position, total.saturating_sub(visible) as f64);
+        Self { total, visible, pitch: pitch.max(1), position }
+    }
+    pub fn cells(self) -> impl Iterator<Item = (usize, i32)> {
+        let first = self.position.floor() as usize;
+        let end = first.saturating_add(self.visible).saturating_add(if self.position.fract() > 0. { 1 } else { 0 }).min(self.total);
+        (first..end).map(move |index| {
+            let start = ((index as f64 - self.position) * f64::from(self.pitch)).round() as i32;
+            (index, start)
+        })
+    }
+}
+
+/// Axis-aligned clipping of a logical solid before it reaches the renderer.
+/// The resulting rectangle is also the hit volume, so clipped-away geometry
+/// cannot accept a pointer. A true oriented-mesh clip is a renderer concern.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ClippedRect3D {
+    pub rect: [u16; 4],
+    /// Visible normalized source rectangle: left, top, right, bottom.
+    pub source: [f32; 4],
+}
+impl ClippedRect3D {
+    pub fn partial(self) -> bool { self.source != [0., 0., 1., 1.] }
+    pub fn clip(rect: [i32; 4], viewport: [u16; 4]) -> Option<Self> {
+        let [x, y, w, h] = rect.map(i64::from);
+        let [vx, vy, vw, vh] = viewport.map(i64::from);
+        if w <= 0 || h <= 0 || vx + vw > 1000 || vy + vh > 560 { return None; }
+        let left = x.max(vx);
+        let top = y.max(vy);
+        let right = (x + w).min(vx + vw);
+        let bottom = (y + h).min(vy + vh);
+        // WYS2 requires both dimensions to be at least ten logical units.
+        if right - left < 10 || bottom - top < 10 { return None; }
+        Some(Self {
+            rect: [left as u16, top as u16, (right-left) as u16, (bottom-top) as u16],
+            source: [(left-x) as f32/w as f32, (top-y) as f32/h as f32,
+                (right-x) as f32/w as f32, (bottom-y) as f32/h as f32],
+        })
+    }
+    /// Crop the preview's source pixels instead of squeezing the full image
+    /// into an edge sliver. The compositor still fits the cropped image to the
+    /// clipped solid; this is not a shader-based textured-mesh clip.
+    pub fn crop_preview(self, image: Preview) -> Preview {
+        if !self.partial() || image.width == 0 || image.height == 0 || image.width > 256 || image.height > 256
+            || image.rgba.len() != usize::from(image.width)*usize::from(image.height)*4 { return image; }
+        let [l,t,r,b] = self.source;
+        let w = usize::from(image.width); let h = usize::from(image.height);
+        let x0 = ((l*w as f32).floor() as usize).min(w-1);
+        let y0 = ((t*h as f32).floor() as usize).min(h-1);
+        let x1 = ((r*w as f32).ceil() as usize).clamp(x0+1,w);
+        let y1 = ((b*h as f32).ceil() as usize).clamp(y0+1,h);
+        let mut rgba = Vec::with_capacity((x1-x0)*(y1-y0)*4);
+        for y in y0..y1 { rgba.extend_from_slice(&image.rgba[(y*w+x0)*4..(y*w+x1)*4]); }
+        Preview { width: (x1-x0) as u16, height: (y1-y0) as u16, rgba }
+    }
+}
+
+#[cfg(test)]
+mod continuous_tests {
+    use super::*;
+    #[test]
+    fn easing_is_time_based_and_reversible() {
+        let mut a = SmoothScroll3D::new(0., 100.);
+        a.nudge(12.5,100.);
+        let mut b=a;
+        for _ in 0..6 { a.advance(1./60.,100.); }
+        b.advance(0.1,100.);
+        assert!((a.position()-b.position()).abs()<1e-9);
+        a.nudge(-999.,100.); a.advance(2.,100.);
+        assert_eq!(a.position(),0.);
+        a.nudge(f64::NAN,100.); a.advance(f64::NAN,100.);
+        assert_eq!(a.target(),0.);
+    }
+    #[test]
+    fn partial_cells_are_bounded_and_crop_source() {
+        let cells=VirtualStrip3D::new(100,3,100,4.25).cells().collect::<Vec<_>>();
+        assert_eq!(cells,vec![(4,-25),(5,75),(6,175),(7,275)]);
+        let clip=ClippedRect3D::clip([-25,20,100,40],[0,0,300,100]).unwrap();
+        assert_eq!(clip.rect,[0,20,75,40]);
+        assert_eq!(clip.source,[0.25,0.,1.,1.]);
+        let preview=clip.crop_preview(Preview { width:4,height:1,rgba:(0..16).collect() });
+        assert_eq!(preview.width,3); assert_eq!(preview.rgba,(4..16).collect::<Vec<u8>>());
+        assert!(ClippedRect3D::clip([-95,20,100,40],[0,0,300,100]).is_none());
+        assert!(ClippedRect3D::clip([i32::MAX,0,100,40],[0,0,300,100]).is_none());
+        assert_eq!(VirtualStrip3D::new(5,3,100,900.).cells().collect::<Vec<_>>(),vec![(2,0),(3,100),(4,200)]);
     }
 }

@@ -304,7 +304,7 @@ impl SpatialApp {
             || app.displayed != Some((epoch, revision, false)) { return false; }
         let region = match node {
             200..=206 | 220..=226 | 240..=242 => ScrollRegion::Tree,
-            21 | 100..=107 => ScrollRegion::Gallery,
+            21 | 100..=111 => ScrollRegion::Gallery,
             id if id == pointer::DRAG_CONTROL_BASE + 2 => ScrollRegion::Tree,
             id if id == pointer::DRAG_CONTROL_BASE + 3 => ScrollRegion::Gallery,
             _ => return false,
@@ -423,12 +423,18 @@ fn update_instance(app: &mut Instance, closed: bool, quiet: bool) {
         return;
     }
     // Only an opt-in Cog advertises the non-actionable polling sentinel.
-    // Suppress background polling during pointer capture and animations.
-    if quiet && !app.busy && !app.failed && app.retained.motion.is_none() && app.last_poll.elapsed() >= Duration::from_millis(100) {
+    // Smooth MediaSlide scrolling is already time-eased by the child. Request
+    // snapshots at up to 30Hz without also starting compositor interpolation.
+    let scrolling=app.root.cog==Cog::MediaSlide && app.scene.as_ref().is_some_and(|s| {
+        s.nodes.iter().any(|n|n.id==wire::POLL_NODE && !n.actionable && n.label.starts_with("SCROLLING - "))
+    });
+    let interval=Duration::from_millis(if scrolling {33} else {100});
+    if quiet && !app.busy && !app.failed && app.retained.motion.is_none() && app.last_poll.elapsed() >= interval {
         if let Some(scene) = &app.scene {
             let revision = scene.revision;
             if scene.nodes.iter().any(|n| n.id == wire::POLL_NODE && !n.actionable) && app.displayed == Some((app.epoch, revision, false)) {
                 if app.worker.as_ref().is_some_and(|w| w.tx.try_send(Request::Activation(Command { revision, node: wire::POLL_NODE })).is_ok()) {
+                    if scrolling { app.input_reply=revision.checked_add(1); }
                     app.last_poll = Instant::now(); app.busy = true;
                 }
             }
