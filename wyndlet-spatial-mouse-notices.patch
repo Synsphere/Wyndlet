@@ -1,0 +1,450 @@
+diff --git a/crates/surface/src/spatial_clip.rs b/crates/surface/src/spatial_clip.rs
+--- a/crates/surface/src/spatial_clip.rs
++++ b/crates/surface/src/spatial_clip.rs
+@@ -12,7 +12,11 @@
+ /// older viewers receive the existing conservative, unsigned fallback.
+-pub const CAPABILITY_LABEL: &str = "WHEEL / KEYS + CLIP2";
++pub const CAPABILITY_LABEL: &str = "WHEEL / KEYS + CLIP2 + MOUSE1";
+ const NEGOTIATE: &[u8; 4] = b"WYX2";
+ pub fn advertised(scene: &Scene) -> bool {
++    scene.nodes.iter().any(|n| n.id == pointer::ROOT_INPUT_NODE && !n.actionable
++        && (n.label == CAPABILITY_LABEL || n.label == "WHEEL / KEYS + CLIP2"))
++}
++pub fn mouse_advertised(scene: &Scene) -> bool {
+     scene.nodes.iter().any(|n| n.id == pointer::ROOT_INPUT_NODE && !n.actionable && n.label == CAPABILITY_LABEL)
+ }
+ pub fn write_request(mut w: impl Write, request: Request, clipped: bool) -> io::Result<()> {
+diff --git a/crates/surface/src/spatial_pointer_wire.rs b/crates/surface/src/spatial_pointer_wire.rs
+--- a/crates/surface/src/spatial_pointer_wire.rs
++++ b/crates/surface/src/spatial_pointer_wire.rs
+@@ -214,6 +214,10 @@
+     Wheel { region: ScrollRegion, mode: DeltaMode, delta: [f32; 2], client: [f32; 2], modifiers: u8 },
+     Key { key: NavigationKey, down: bool, repeat: bool, modifiers: u8 },
++    /// MOUSE1: zero node is a hover exit; click always names a live leaf.
++    Mouse { node: u16, click: bool, client: [f32; 2], canvas: [f32; 2], modifiers: u8 },
+ }
+ impl RootInput {
++    pub fn observation(self) -> bool { matches!(self, Self::Mouse { click: false, .. }) }
++    pub fn mouse(self) -> bool { matches!(self, Self::Mouse { .. }) }
+     pub fn valid(self) -> bool {
+         match self {
+@@ -222,6 +226,8 @@
+                     && modifiers & !15 == 0,
+             Self::Key { down, repeat, modifiers, .. } => (!repeat || down) && modifiers & !15 == 0,
++            Self::Mouse { node, click, client, canvas, modifiers } =>
++                (!click || node != 0) && finite(client) && finite(canvas) && modifiers & !15 == 0,
+         }
+     }
+ }
+ #[derive(Debug, Clone, Copy, PartialEq)]
+@@ -240,5 +246,9 @@
+             ([0, region as u8, mode as u8, modifiers], [delta[0], delta[1], client[0], client[1]]),
+         RootInput::Key { key, down, repeat, modifiers } =>
+             ([1, key as u8, u8::from(down) | (u8::from(repeat) << 1), modifiers], [0.; 4]),
++        RootInput::Mouse { node, click, client, canvas, modifiers } => {
++            let [a,b]=node.to_le_bytes();
++            ([if click {3} else {2}, a,b,modifiers], [client[0],client[1],canvas[0],canvas[1]])
++        }
+     };
+     let mut bytes = [0u8; 32];
+@@ -263,7 +273,9 @@
+         },
+         1 if b & !3 == 0 && values.iter().all(|v| v.to_bits() == 0) => RootInput::Key {
+             key: NavigationKey::from_code(a).ok_or_else(invalid)?, down: b & 1 != 0,
+             repeat: b & 2 != 0, modifiers,
+         },
++        2 | 3 => RootInput::Mouse { node:u16::from_le_bytes([a,b]), click:kind==3,
++            client:[values[0],values[1]], canvas:[values[2],values[3]], modifiers },
+         _ => return Err(invalid()),
+     };
+@@ -289,7 +301,10 @@
+                 && p.event.related_target.is_none_or(|t| is_drag_control(t.0) && live.contains(&t.0)),
+             // The worker admits the badge only if it is non-actionable.
+-            Self::Input(i) => i.valid() && live.contains(&ROOT_INPUT_NODE),
++            Self::Input(i) => i.valid() && live.contains(&ROOT_INPUT_NODE) && match i.event {
++                RootInput::Mouse { node, .. } => node==0 || live.contains(&u32::from(node)),
++                _ => true,
++            },
+         }
+     }
+ }
+ pub fn read_request(mut r: impl Read) -> io::Result<Option<Request>> {
+diff --git a/crates/viewer/src/spatial_drag.rs b/crates/viewer/src/spatial_drag.rs
+--- a/crates/viewer/src/spatial_drag.rs
++++ b/crates/viewer/src/spatial_drag.rs
+@@ -71,6 +71,16 @@
+         pointer::project_front(self.center, self.axes, self.extent, origin, direction)
+     }
+ }
+ 
++/// Same rest-space coordinates as captured pointer frames, without capture.
++pub(crate) fn canvas_at(scene: &Scene, node: u32, solid: &GlobalTransform,
++    camera: (&Camera, &GlobalTransform), cursor: Vec2) -> Option<[f32;2]> {
++    let n=scene.nodes.iter().find(|n|n.id==node && n.actionable)?;
++    let transforms=scene.transforms().ok()?;
++    let (center,axes,extent)=n.placed(*transforms.get(&n.parent)?);
++    let g=Plane {solid:*solid,center,axes,extent}.geometry(camera,cursor)?;
++    Some([g.position[0]+500.,280.-g.position[1]])
++}
++
+ pub(crate) struct Drag {
+     pub(crate) hit: Hit,
+diff --git a/crates/viewer/src/spatial_app.rs b/crates/viewer/src/spatial_app.rs
+--- a/crates/viewer/src/spatial_app.rs
++++ b/crates/viewer/src/spatial_app.rs
+@@ -79,5 +79,6 @@
+         let mut exe = std::env::current_exe()?;
+         exe.set_file_name(format!("{}{}", source.cog.executable(), std::env::consts::EXE_SUFFIX));
+-        let (tx, commands) = mpsc::sync_channel(1);
++        // One observation may precede the single scene-producing request.
++        let (tx, commands) = mpsc::sync_channel(2);
+         let (replies, rx) = mpsc::sync_channel(2);
+         let stop = Arc::new(AtomicBool::new(false));
+@@ -144,4 +145,5 @@
+             }
+             clip_enabled = root_input && wyndlet_surface::spatial_clip::advertised(&scene);
++            let mouse_enabled = root_input && wyndlet_surface::spatial_clip::mouse_advertised(&scene);
+             let current = scene.nodes.iter().filter(|node| {
+                 if node.id == pointer::ROOT_INPUT_NODE { root_input && !node.actionable }
+@@ -155,6 +157,12 @@
+                 if !matches!(receive.try_recv(), Err(TryRecvError::Empty)) { return Err("unsolicited spatial scene".into()); }
+                 match commands.recv_timeout(Duration::from_millis(15)) {
+                     Ok(request) if request.admitted(revision, &current)
+-                        && (!matches!(request, Request::Input(_)) || root_input) => break request,
++                        && (!matches!(request, Request::Input(_)) || root_input)
++                        && (!matches!(request, Request::Input(i) if i.event.mouse()) || mouse_enabled) => {
++                        if matches!(request, Request::Input(i) if i.event.observation()) {
++                            // Hover is a notification, not a scene-producing command.
++                            wyndlet_surface::spatial_clip::write_request(&mut input,request,clip_enabled).map_err(|e|e.to_string())?;
++                        } else { break request; }
++                    }
+                     Ok(_) => return Err("stale spatial action".into()),
+                     Err(mpsc::RecvTimeoutError::Timeout) => {},
+@@ -177,10 +185,11 @@
+     drag: Option<Drag>,
+     input: VecDeque<RootInput>,
+     input_reply: Option<u64>,
++    hover_sent: Option<(u64, RootInput)>,
+ }
+ impl Instance {
+     fn new(root: Source, endpoint: String, profile: Option<Arc<Profile>>) -> Self {
+-        Self { root, endpoint, profile, worker: None, scene: None, epoch: 0, pid: None, busy: false, failed: false, last_poll: Instant::now(), displayed: None, retained: RetainedScene::default(), drag: None, input: VecDeque::new(), input_reply: None }
++        Self { root, endpoint, profile, worker: None, scene: None, epoch: 0, pid: None, busy: false, failed: false, last_poll: Instant::now(), displayed: None, retained: RetainedScene::default(), drag: None, input: VecDeque::new(), input_reply: None, hover_sent: None }
+     }
+     pub(crate) fn reset(&mut self) { self.clear(true); }
+     fn clear(&mut self, terminate: bool) {
+@@ -192,5 +201,6 @@
+         self.input.clear();
+         self.input_reply = None;
++        self.hover_sent = None;
+     }
+     pub(crate) fn retry(&mut self) -> bool {
+         if self.failed { self.failed = false; true } else { false }
+@@ -267,6 +277,45 @@
+     pub(crate) fn restart(&mut self, id: AppId) -> bool { if let Some(app) = self.get_mut(id) { app.reset(); true } else { false } }
+     pub(crate) fn activate(&mut self, id: AppId, epoch: u64, revision: u64, node: u32) -> bool {
+         self.get_mut(id).is_some_and(|app| app.activate(epoch, revision, node))
+     }
++    fn mouse_event(app: &Instance, hit: Hit, solid: &GlobalTransform,
++        camera: (&Camera,&GlobalTransform), cursor: Vec2, modifiers: u8, click: bool) -> Option<(u64,RootInput)> {
++        let Part::Spatial {epoch,revision,node}=hit.part else {return None;};
++        let scene=app.scene.as_ref()?;
++        if app.root.cog!=Cog::MediaSlide || app.failed || app.busy || app.drag.is_some()
++            || app.retained.motion.is_some() || app.epoch!=epoch || scene.revision!=revision
++            || app.displayed!=Some((epoch,revision,false)) || !wyndlet_surface::spatial_clip::mouse_advertised(scene) {return None;}
++        let node16=u16::try_from(node).ok()?;
++        let canvas=crate::spatial_drag::canvas_at(scene,node,solid,camera,cursor)?;
++        let event=RootInput::Mouse {node:node16,click,client:cursor.to_array(),canvas,modifiers};
++        event.valid().then_some((revision,event))
++    }
++    pub(crate) fn click_control(&mut self, hit: Hit, solid: &GlobalTransform,
++        camera: (&Camera,&GlobalTransform), cursor: Vec2, modifiers: u8) -> bool {
++        let Some(app)=self.get_mut(hit.app) else {return false;};
++        let Some((revision,event))=Self::mouse_event(app,hit,solid,camera,cursor,modifiers,true) else {return false;};
++        if app.worker.as_ref().is_some_and(|w|w.tx.try_send(Request::Input(InputFrame {revision,event})).is_ok()) {
++            app.input.clear(); app.busy=true; true
++        } else {false}
++    }
++    pub(crate) fn hover_control(&mut self, hit: Option<(Hit,&GlobalTransform)>,
++        camera: (&Camera,&GlobalTransform), cursor: Option<Vec2>, modifiers: u8) {
++        for id in COG_SHELLS {
++            let Some(app)=self.get_mut(id) else {continue;};
++            if app.busy || app.failed || app.drag.is_some() || app.retained.motion.is_some() || !app.input.is_empty() {continue;}
++            let Some(scene)=app.scene.as_ref() else {continue;};
++            if !wyndlet_surface::spatial_clip::mouse_advertised(scene) || app.displayed!=Some((app.epoch,scene.revision,false)) {continue;}
++            let next=hit.filter(|(h,_)|h.app==id).zip(cursor).and_then(|((h,solid),p)|Self::mouse_event(app,h,solid,camera,p,modifiers,false));
++            let next=next.or_else(|| {
++                let (_,RootInput::Mouse {node,client,canvas,..})=app.hover_sent? else {return None;};
++                (node!=0).then_some((scene.revision,RootInput::Mouse {node:0,click:false,client,canvas,modifiers}))
++            });
++            let Some((revision,event))=next else {continue;};
++            if app.hover_sent==Some((revision,event)) {continue;}
++            if app.worker.as_ref().is_some_and(|w|w.tx.try_send(Request::Input(InputFrame {revision,event})).is_ok()) {
++                app.hover_sent=Some((revision,event));
++            }
++        }
++    }
+     pub(crate) fn begin_pointer(&mut self, hit: Hit, solid: &GlobalTransform,
+         camera: (&Camera, &GlobalTransform), cursor: Vec2, modifiers: u8) -> bool {
+@@ -328,6 +377,17 @@
+     }
+     pub(crate) fn clear_input(&mut self) {
+-        for app in self.instances.iter_mut().flatten() { app.input.clear(); }
++        for app in self.instances.iter_mut().flatten() {
++            app.input.clear();
++            if app.busy || app.drag.is_some() {continue;}
++            let Some(scene)=app.scene.as_ref() else {continue;};
++            let Some((_,RootInput::Mouse {node,client,canvas,modifiers,..}))=app.hover_sent else {continue;};
++            if node==0 || !wyndlet_surface::spatial_clip::mouse_advertised(scene) {continue;}
++            let revision=scene.revision;
++            let event=RootInput::Mouse {node:0,click:false,client,canvas,modifiers};
++            if app.worker.as_ref().is_some_and(|w|w.tx.try_send(Request::Input(InputFrame {revision,event})).is_ok()) {
++                app.hover_sent=Some((revision,event));
++            }
++        }
+     }
+     // Keep the original Files trace for single-Cog acceptance tools.
+     pub(crate) fn trace(&self) -> (Option<u32>,u64,u64,usize,bool,bool) { self.get(AppId::Files).map_or((None,0,0,0,false,false), Instance::trace) }
+diff --git a/crates/viewer/src/main.rs b/crates/viewer/src/main.rs
+--- a/crates/viewer/src/main.rs
++++ b/crates/viewer/src/main.rs
+@@ -183,5 +183,6 @@
+     surface_press: Option<native_apps::SurfacePress>,
+     spatial_wheel: bool,
++    spatial_press_origin: Option<Vec2>,
+     guides: Guides,
+ }
+ impl Interaction {
+@@ -191,4 +192,5 @@
+         self.press.cancel();
+         self.surface_press = None;
++        self.spatial_press_origin = None;
+         self.guides = Guides::default();
+     }
+@@ -1550,4 +1552,8 @@
+             }
+             PointerAction::Move(cursor) => {
++                if interaction.spatial_press_origin.is_some_and(|p|p.distance(cursor)>4.) {
++                    interaction.spatial_press_origin=None;
++                    interaction.press.cancel();
++                }
+                 if let Some(hit) = interaction.press.held().filter(|&h| spatial_drag::is_control(h)) {
+                     let over = hit_at(cursor, &model.0, &presentation, camera, &hits);
+@@ -1568,4 +1574,4 @@
+                             }) { interaction.press.arm(hit); }
+-                        } else { interaction.press.arm(hit); }
++                        } else { interaction.press.arm(hit); interaction.spatial_press_origin=Some(cursor); }
+                     } else if button == MouseButton::Left && hit.part.click_action().is_some() {
+                         interaction.press.arm(hit);
+@@ -1671,5 +1677,12 @@
+                     } else if let Some(hit) = interaction.press.release(over) {
+                         if let Part::Spatial { epoch, revision, node } = hit.part {
+-                            if spatial.activate(hit.app, epoch, revision, node) { model.0.dispatch(hit.app, Action::Focus); model.0.clear_selection(); }
++                            let origin=interaction.spatial_press_origin.take();
++                            if let Some(cursor)=cursor.filter(|c|origin.is_some_and(|p|p.distance(*c)<=4.)) {
++                                let delivered=hits.iter().find(|(candidate,_,_)|**candidate==hit).is_some_and(|(_,solid,_)|
++                                    spatial.click_control(hit,solid,camera,cursor,spatial_drag::modifiers(&keys)));
++                                if delivered || spatial.activate(hit.app, epoch, revision, node) {
++                                    model.0.dispatch(hit.app, Action::Focus); model.0.clear_selection();
++                                }
++                            }
+                         } else { activate_control(&mut model.0, hit); }
+                     }
+@@ -1703,10 +1716,15 @@
+     }
+     if !buttons.pressed(MouseButton::Left) {
+         interaction.press.cancel();
++        interaction.spatial_press_origin=None;
+     }
+     interaction.hovered = interaction
+         .pointer
+         .cursor()
+         .and_then(|cursor| hit_at(cursor, &model.0, &presentation, camera, &hits));
++    if shortcuts && interaction.press.held().is_none() && interaction.surface_press.is_none() {
++        let hovered=interaction.hovered.and_then(|h|hits.iter().find(|(candidate,_,_)|**candidate==h).map(|(_,solid,_)|(h,solid)));
++        spatial.hover_control(hovered,camera,interaction.pointer.cursor(),spatial_drag::modifiers(&keys));
++    }
+ }
+ 
+diff --git a/crates/native-apps/src/bin/wyndlet-mediaslide.rs b/crates/native-apps/src/bin/wyndlet-mediaslide.rs
+--- a/crates/native-apps/src/bin/wyndlet-mediaslide.rs
++++ b/crates/native-apps/src/bin/wyndlet-mediaslide.rs
+@@ -9,5 +9,5 @@
+     spatial_clip::{self as viewport_clip, ClipRect},
+-    spatial_pointer::{Kind, PointerType, Target},
+-    spatial_events::{EventPhase, EventTree, UiEvent},
++    spatial_pointer::{Kind, PointerType, Target, Router, Sample},
++    spatial_events::{EventKind, EventPhase, EventTree, UiEvent},
+     spatial_pointer_wire::{self as pointer, PointerFrame, Request, RootInput, ScrollRegion, DeltaMode, NavigationKey},
+ };
+@@ -1085,9 +1085,77 @@
+         && center[2]-half[2]>=0. && center[2]+half[2]<=180.
++}
++
++/// Connection-local ordinary mouse listener state. Hover is observational;
++/// only an admitted click executes the existing Browser default action.
++struct MouseEvents {
++    router: Router,
++    started: Instant,
++    hovered: Option<Target>,
++    last_click: Option<(PathBuf, Instant, [f32;2])>,
++}
++impl MouseEvents {
++    fn new() -> Self {
++        Self {router:Router::default(),started:Instant::now(),hovered:None,last_click:None}
++    }
++    fn receive(&mut self, browser:&mut Browser, scene:&Scene, event:RootInput) -> io::Result<()> {
++        let RootInput::Mouse {node,click,client,canvas,modifiers}=event else {return Err(invalid("not a mouse notice"));};
++        if !event.valid() || !viewport_clip::mouse_advertised(scene) {return Err(invalid("unnegotiated mouse notice"));}
++        let target=(node!=0).then_some(Target(u32::from(node)));
++        if target.is_some_and(|t|!scene.actionable(Command {revision:scene.revision,node:t.0})) {
++            return Err(invalid("disabled mouse target"));
++        }
++        let root=Target(pointer::ROOT_INPUT_NODE);
++        let tree=EventTree::new(std::iter::once((root,None)).chain(scene.nodes.iter()
++            .filter(|n|n.actionable && u16::try_from(n.id).is_ok()).map(|n|(Target(n.id),Some(root)))))
++            .map_err(|_|invalid("invalid mouse event tree"))?;
++        let now=Instant::now();
++        let sample=Sample {pointer_id:1,pointer_type:PointerType::Mouse,is_primary:true,client,canvas,
++            button:if click {0} else {-1},buttons:0,pressure:0.,width:1.,height:1.,tilt_x:0,tilt_y:0,
++            twist:0,modifiers,timestamp_ms:now.saturating_duration_since(self.started).as_secs_f64()*1000.};
++        if !click {
++            if self.hovered.is_some_and(|t|!tree.contains(t)) {
++                self.router.cancel_all(); self.hovered=None;
++            }
++            let mut events=Vec::new();
++            for e in self.router.route(sample,target) {tree.expand_pointer(e,&mut events);}
++            for e in events {
++                tree.dispatch(&e,|listener| {
++                    if listener.phase!=EventPhase::AtTarget || listener.capture_listener || listener.current_target==root {return;}
++                    match listener.event.kind {
++                        EventKind::Pointer(Kind::Enter) => self.hovered=Some(listener.current_target),
++                        EventKind::Pointer(Kind::Leave) if self.hovered==Some(listener.current_target) => self.hovered=None,
++                        _ => {}
++                    }
++                });
++            }
++            return Ok(());
++        }
++        let target=target.ok_or_else(||invalid("click requires target"))?;
++        let gallery=(100..=111).contains(&target.0);
++        // Resolve against the exact published slot mapping, not an old slot ID.
++        let path=if gallery {browser.view.visible_gallery.get((target.0-100) as usize)
++            .and_then(|&i|browser.entries.get(i)).map(|e|e.path.clone())} else {None};
++        let previous=self.last_click.take();
++        let double=modifiers==0 && path.as_ref().is_some_and(|path|previous.as_ref().is_some_and(|(old,time,point)|
++            old==path && now.saturating_duration_since(*time)<=Duration::from_millis(500)
++                && (point[0]-client[0]).hypot(point[1]-client[1])<=4.));
++        let click=UiEvent {kind:EventKind::Click,target,related_target:None,sample,detail:if double {2} else {1}};
++        if !tree.dispatch(&click, |_| {}).is_some_and(|r|!r.default_prevented) {return Ok(());}
++        browser.activate(target.0);
++        if let Some(path)=path.filter(|p|browser.selected_path().as_ref()==Some(p)) {
++            if double {
++                let dbl=UiEvent {kind:EventKind::DoubleClick,..click};
++                if tree.dispatch(&dbl, |_| {}).is_some_and(|r|!r.default_prevented) {browser.activate(8);}
++            } else if modifiers==0 {self.last_click=Some((path,now,client));}
++        }
++        Ok(())
++    }
+ }
+ 
+ fn serve_connection(browser: &mut Browser, mut input: impl io::Read, mut output: impl io::Write) -> io::Result<()> {
+     // Scene revisions are scoped to the connection; directory, selection and
+     // presentation mode remain owned by the persistent application process.
+     let mut current: Option<Scene> = None;
+     let mut held=None;
++    let mut mouse=MouseEvents::new();
+     browser.stop_scroll(); // Do not carry a timed gesture across reattachments.
+@@ -1098,4 +1166,14 @@
+         }
++        if let Request::Input(frame)=request {
++            if frame.event.observation() {
++                let scene=current.as_ref().ok_or_else(||invalid("initial scene required"))?;
++                if !frame.valid() || frame.revision!=scene.revision || held.is_some() {return Err(invalid("stale hover notice"));}
++                mouse.receive(browser,scene,frame.event)?;
++                continue; // Observations never produce a response or change revisions.
++            }
++        }
+         browser.view.renderer_clip=clipped;
++        if !matches!(request, Request::Input(frame) if frame.event.mouse())
++            && !matches!(request, Request::Activation(command) if command.node==wire::POLL_NODE) {mouse.last_click=None;}
+         let revision = if let Some(scene) = &current {
+             match request {
+@@ -1142,6 +1220,7 @@
+                     }
+-                    browser.root_input(frame.event, scene);
++                    if frame.event.mouse() {mouse.receive(browser,scene,frame.event)?;}
++                    else {browser.root_input(frame.event, scene);}
+                 }
+             }
+             scene.revision.checked_add(1).ok_or_else(|| invalid("scene revision exhausted"))?
+         } else {
+@@ -1157,5 +1236,35 @@
+ 
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    #[test]
++    fn mouse_observations_do_not_advance_revisions_and_double_click_opens() {
++        let fixture=Fixture::new();
++        fs::create_dir(fixture.0.join("album")).unwrap();
++        let mut browser=Browser::new(fixture.0.clone()).unwrap();
++        let mut input=Vec::new();
++        pointer::write_request(&mut input,Request::Activation(Command::INITIAL)).unwrap();
++        for (revision,node,click) in [(1,100,false),(1,0,false),(1,100,true),(2,100,true)] {
++            let event=RootInput::Mouse {node,click,client:[10.,10.],canvas:[20.,20.],modifiers:0};
++            pointer::write_request(&mut input,Request::Input(pointer::InputFrame {revision,event})).unwrap();
++        }
++        let mut output=Vec::new();
++        serve_connection(&mut browser,input.as_slice(),&mut output).unwrap();
++        let mut stream=output.as_slice();
++        for revision in 1..=3 {assert_eq!(wire::read_scene(&mut stream).unwrap().revision,revision);}
++        assert!(stream.is_empty());
++        assert_eq!(browser.directory,browser.root.join("album"));
++    }
++    #[test]
++    fn mouse_notice_rejects_stale_recycled_slot() {
++        let fixture=Fixture::new();
++        fs::create_dir(fixture.0.join("album")).unwrap();
++        let mut browser=Browser::new(fixture.0.clone()).unwrap();
++        let mut input=Vec::new();
++        pointer::write_request(&mut input,Request::Activation(Command::INITIAL)).unwrap();
++        let event=RootInput::Mouse {node:100,click:true,client:[10.,10.],canvas:[20.,20.],modifiers:0};
++        for _ in 0..2 {pointer::write_request(&mut input,Request::Input(pointer::InputFrame {revision:1,event})).unwrap();}
++        assert!(serve_connection(&mut browser,input.as_slice(),Vec::new()).is_err());
++        assert_eq!(browser.directory,browser.root);
++    }
+     #[test]
+diff --git a/docs/m3-spatial-mouse-notices.md b/docs/m3-spatial-mouse-notices.md
+new file mode 100644
+--- /dev/null
++++ b/docs/m3-spatial-mouse-notices.md
+@@ -0,0 +1,28 @@
++# Ordinary spatial mouse events (MOUSE1)
++
++MediaSlide advertises MOUSE1 in its root input badge. New viewers retain the
++CLIP2 negotiation and can still use CLIP2 with an older child. An old viewer
++uses ordinary WYC1 activations and conservative clipping with a new child.
++
++WYE1 types 2 (hover observation) and 3 (click) use the two existing byte fields
++as a little-endian 16-bit leaf ID, the low four modifier bits, and four float
++slots for client and rest-canvas positions. Zero is only legal for hover exit.
++Drag IDs are outside this range; captured WYP1 controls retain their own stream.
++Both new messages require the exact published revision and an actionable leaf
++(except hover exit). Observations are ordered pipe notifications: no response,
++no revision increment, no scene install. Clicks return one normal scene.
++
++MediaSlide expands hover boundaries and dispatches them through the logical
++event tree. Hover state is connection-local and not painted into the scene.
++Clicks select or activate as before. A second primary click within 500ms and
++four client pixels opens the same resolved gallery path; recycled slot IDs
++are not used as the double-click identity. Timing is measured at child receipt.
++The viewer cancels ordinary clicks after movement beyond four client pixels.
++The host can drop best-effort observations under backpressure.
++
++This milestone does not yet send ordinary pointerdown/up, right-click/context
++menu, pen/touch, or child-controlled capture requests. Existing drag capture
++and desktop right-button window rotation are intentionally unchanged.
++
++Run `cargo test -p wyndlet-surface --locked`, `cargo test -p wyndlet-native-apps
++--bin wyndlet-mediaslide --locked` and `cargo build --workspace --release --locked`.

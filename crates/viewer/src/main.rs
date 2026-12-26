@@ -183,6 +183,7 @@ struct Interaction {
     surface_press: Option<native_apps::SurfacePress>,
     spatial_wheel: bool,
     spatial_press_origin: Option<Vec2>,
+    spatial_button: Option<MouseButton>,
     guides: Guides,
 }
 impl Interaction {
@@ -192,6 +193,7 @@ impl Interaction {
         self.press.cancel();
         self.surface_press = None;
         self.spatial_press_origin = None;
+        self.spatial_button = None;
         self.guides = Guides::default();
     }
 }
@@ -1553,6 +1555,7 @@ fn interact(
             PointerAction::Move(cursor) => {
                 if interaction.spatial_press_origin.is_some_and(|p|p.distance(cursor)>4.) {
                     interaction.spatial_press_origin=None;
+                    interaction.spatial_button=None;
                     interaction.press.cancel();
                 }
                 if let Some(hit) = interaction.press.held().filter(|&h| spatial_drag::is_control(h)) {
@@ -1567,12 +1570,27 @@ fn interact(
                     && interaction.surface_press.is_none() =>
             {
                 if let Some(hit) = hit_at(cursor, &model.0, &presentation, camera, &hits) {
-                    if button == MouseButton::Left && matches!(hit.part, Part::Spatial { .. }) {
+                    let modifiers=spatial_drag::modifiers(&keys);
+                    let edges=spatial.mouse_edges_enabled(hit);
+                    if matches!(hit.part, Part::Spatial { .. }) && (button==MouseButton::Left
+                        || (button==MouseButton::Right && edges && shortcuts && modifiers&14==0)) {
                         if spatial_drag::is_control(hit) {
                             if hits.iter().find(|(candidate, _, _)| **candidate == hit).is_some_and(|(_, solid, _)| {
-                                spatial.begin_pointer(hit, solid, camera, cursor, spatial_drag::modifiers(&keys))
+                                spatial.begin_pointer(hit, solid, camera, cursor, modifiers)
                             }) { interaction.press.arm(hit); }
-                        } else { interaction.press.arm(hit); interaction.spatial_press_origin=Some(cursor); }
+                        } else {
+                            use wyndlet_surface::spatial_pointer_wire::MousePhase;
+                            let phase=if button==MouseButton::Left {MousePhase::LeftDown} else {MousePhase::RightDown};
+                            let armed=if edges {
+                                hits.iter().find(|(candidate,_,_)|**candidate==hit).is_some_and(|(_,solid,_)|
+                                    spatial.button_control(hit,solid,camera,cursor,modifiers,phase))
+                            } else {button==MouseButton::Left};
+                            if armed {
+                                interaction.press.arm(hit);
+                                interaction.spatial_press_origin=Some(cursor);
+                                interaction.spatial_button=Some(button);
+                            }
+                        }
                     } else if button == MouseButton::Left && hit.part.click_action().is_some() {
                         interaction.press.arm(hit);
                     } else if button == MouseButton::Left
@@ -1665,7 +1683,7 @@ fn interact(
                     }
                     interaction.grab = None;
                     interaction.guides = Guides::default();
-                } else if button == MouseButton::Left && interaction.press.held().is_some() {
+                } else if interaction.press.held().is_some() && button==interaction.spatial_button.unwrap_or(MouseButton::Left) {
                     let over = cursor
                         .and_then(|cursor| hit_at(cursor, &model.0, &presentation, camera, &hits));
                     if let Some(hit) = interaction.press.held().filter(|&h| spatial_drag::is_control(h)) {
@@ -1678,14 +1696,21 @@ fn interact(
                         if let Part::Spatial { epoch, revision, node } = hit.part {
                             let origin=interaction.spatial_press_origin.take();
                             if let Some(cursor)=cursor.filter(|c|origin.is_some_and(|p|p.distance(*c)<=4.)) {
+                                use wyndlet_surface::spatial_pointer_wire::MousePhase;
+                                let edges=spatial.mouse_edges_enabled(hit);
+                                let phase=if button==MouseButton::Left {MousePhase::LeftUp} else {MousePhase::RightUp};
+                                let modifiers=spatial_drag::modifiers(&keys);
                                 let delivered=hits.iter().find(|(candidate,_,_)|**candidate==hit).is_some_and(|(_,solid,_)|
-                                    spatial.click_control(hit,solid,camera,cursor,spatial_drag::modifiers(&keys)));
-                                if delivered || spatial.activate(hit.app, epoch, revision, node) {
+                                    if edges {spatial.button_control(hit,solid,camera,cursor,modifiers,phase)}
+                                    else {button==MouseButton::Left && spatial.click_control(hit,solid,camera,cursor,modifiers)});
+                                if delivered || (!edges && button==MouseButton::Left && spatial.activate(hit.app, epoch, revision, node)) {
                                     model.0.dispatch(hit.app, Action::Focus); model.0.clear_selection();
                                 }
                             }
                         } else { activate_control(&mut model.0, hit); }
                     }
+                    interaction.spatial_button=None;
+                    interaction.spatial_press_origin=None;
                 }
             }
             _ => {}
@@ -1714,9 +1739,10 @@ fn interact(
     {
         interaction.surface_press = None;
     }
-    if !buttons.pressed(MouseButton::Left) {
+    if !buttons.pressed(interaction.spatial_button.unwrap_or(MouseButton::Left)) {
         interaction.press.cancel();
         interaction.spatial_press_origin=None;
+        interaction.spatial_button=None;
     }
     interaction.hovered = interaction
         .pointer

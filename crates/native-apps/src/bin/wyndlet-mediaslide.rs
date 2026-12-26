@@ -133,13 +133,14 @@ struct View {
     visible_gallery: Vec<usize>,
     scroll_tick: Option<Instant>,
     renderer_clip: bool,
+    context_menu: bool,
 }
 impl Default for View {
     fn default() -> Self {
         Self { tree: true, options: false, info: false, nav_hidden: false,
             stage_hidden: false, stage_full: false, size: 1, spacing: 1, sort: Sort::default(),
             tree_edge: 252, info_width: 180, gallery_offset: None, gallery_smooth: None,
-            visible_gallery: Vec::new(), scroll_tick: None, renderer_clip: false }
+            visible_gallery: Vec::new(), scroll_tick: None, renderer_clip: false, context_menu: false }
     }
 }
 #[derive(Default)]
@@ -570,6 +571,7 @@ impl Browser {
         self.view.scroll_tick=self.scrolling().then_some(now);
     }
     fn root_input(&mut self, event: RootInput, scene: &Scene) {
+        if matches!(event,RootInput::Wheel {..} | RootInput::Key {down:true,..}) {self.view.context_menu=false;}
         match event {
             RootInput::Wheel { region, mode, delta, modifiers, .. } => {
                 if modifiers & 14 == 0 { self.scroll_wheel(region,mode,delta,scene); }
@@ -670,7 +672,17 @@ impl Browser {
         }
     }
     fn activate(&mut self, id: u32) {
-        if id!=wire::POLL_NODE { self.stop_scroll(); }
+        if id!=wire::POLL_NODE {
+            let menu=std::mem::take(&mut self.view.context_menu);
+            match id {
+                320 if menu => {self.activate(8);return;}
+                321 if menu => {self.view.info=true;self.view.stage_full=false;self.view.gallery_smooth=None;return;}
+                323 if menu => return,
+                320 | 321 | 323 => return,
+                _=>{}
+            }
+            self.stop_scroll();
+        }
         // Manual navigation, sorting and mode changes stop auto-advance. Pure
         // presentation changes may be made while the slideshow is running.
         if !matches!(id,12..=14 | 16 | 19 | 24..=28 | 31 | SIZE_SLIDER | GAP_SLIDER | TREE_SCROLL | GALLERY_SCROLL | TREE_SPLIT | INFO_SPLIT | 220..=226 | 240..=241 | wire::POLL_NODE) {
@@ -769,7 +781,12 @@ impl Browser {
         // Navigation and view controls share the toolbar to stay within the
         // bounded scene budget. They are native solid activation targets.
         let nav_height = if self.view.nav_hidden { 32 } else { 48 };
-        let toolbar = if self.view.nav_hidden {
+        // Context actions replace (never overlay) the existing navigation row.
+        // Three actions fit every original toolbar's node budget.
+        let toolbar = if self.view.context_menu {
+            vec![(320,"OPEN SELECTED".into(),self.selected.is_some(),false),
+                (321,"SHOW INFO".into(),true,false),(323,"CLOSE MENU".into(),true,false)]
+        } else if self.view.nav_hidden {
             vec![(28, "SHOW NAV".into(), true, false), (13, "TREE".into(), !full, tree_visible), (19, "EXPAND / EXIT".into(), stage, full)]
         } else if self.view.options {
             vec![(14, "BROWSE".into(), true, false),
@@ -1092,12 +1109,71 @@ struct MouseEvents {
     started: Instant,
     hovered: Option<Target>,
     last_click: Option<(PathBuf, Instant, [f32;2])>,
+    pressed: Option<(u64,Target,Sample)>,
 }
 impl MouseEvents {
     fn new() -> Self {
-        Self {router:Router::default(),started:Instant::now(),hovered:None,last_click:None}
+        Self {router:Router::default(),started:Instant::now(),hovered:None,last_click:None,pressed:None}
+    }
+    fn receive_edge(&mut self,browser:&mut Browser,scene:&Scene,event:RootInput) -> io::Result<()> {
+        use pointer::MousePhase;
+        let RootInput::MouseEdge {node,phase,client,canvas,modifiers}=event else {return Err(invalid("not a button notice"));};
+        if !event.valid() || !viewport_clip::mouse_edges_advertised(scene) {return Err(invalid("unnegotiated button notice"));}
+        let root=Target(pointer::ROOT_INPUT_NODE);
+        let tree=EventTree::new(std::iter::once((root,None)).chain(scene.nodes.iter()
+            .filter(|n|n.actionable && u16::try_from(n.id).is_ok()).map(|n|(Target(n.id),Some(root)))))
+            .map_err(|_|invalid("invalid button event tree"))?;
+        let now=Instant::now().saturating_duration_since(self.started).as_secs_f64()*1000.;
+        let target=Target(u32::from(node));
+        let sample=Sample {pointer_id:1,pointer_type:PointerType::Mouse,is_primary:true,client,canvas,
+            button:phase.button(),buttons:if phase.down() {if phase.button()==0 {1} else {2}} else {0},
+            pressure:if phase.down() {0.5} else {0.},width:1.,height:1.,tilt_x:0,tilt_y:0,twist:0,modifiers,timestamp_ms:now};
+        if phase==MousePhase::Cancel {
+            if let Some((revision,target,old))=self.pressed.take() {
+                if revision==scene.revision && tree.contains(target) {
+                    let e=UiEvent::pointer(wyndlet_surface::spatial_pointer::Event {kind:Kind::Cancel,target,related_target:None,
+                        sample:Sample {button:-1,buttons:0,pressure:0.,timestamp_ms:now,..old}});
+                    tree.dispatch(&e, |_| {});
+                }
+            }
+            self.last_click=None;
+            return Ok(());
+        }
+        if target==root || !tree.contains(target) {return Err(invalid("disabled button target"));}
+        let kind=if phase.down() {Kind::Down} else {Kind::Up};
+        let e=UiEvent::pointer(wyndlet_surface::spatial_pointer::Event {kind,target,related_target:None,sample});
+        if phase.down() {
+            if self.pressed.is_some() {return Err(invalid("overlapping ordinary press"));}
+            if tree.dispatch(&e, |_| {}).is_some_and(|r|!r.default_prevented) {
+                self.pressed=Some((scene.revision,target,sample));
+            }
+            if phase.button()!=0 {self.last_click=None;}
+            return Ok(());
+        }
+        let valid=self.pressed.take().is_some_and(|(revision,old,p)|revision==scene.revision && old==target
+            && p.button==sample.button && (p.client[0]-client[0]).hypot(p.client[1]-client[1])<=4.);
+        if !valid || !tree.dispatch(&e, |_| {}).is_some_and(|r|!r.default_prevented) {self.last_click=None;return Ok(());}
+        if phase==MousePhase::LeftUp {
+            return self.receive(browser,scene,RootInput::Mouse {node,click:true,client,canvas,modifiers});
+        }
+        let aux=UiEvent {kind:EventKind::AuxClick,target,related_target:None,sample,detail:1};
+        tree.dispatch(&aux, |_| {});
+        let menu=UiEvent {kind:EventKind::ContextMenu,detail:0,..aux};
+        let menu_allowed=tree.dispatch(&menu, |_| {}).is_some_and(|r|!r.default_prevented);
+        if menu_allowed && modifiers&14==0 && (100..=111).contains(&target.0) {
+            // Resolve the live slot before selecting it; never open by an old ID.
+            let path=browser.view.visible_gallery.get((target.0-100) as usize)
+                .and_then(|&i|browser.entries.get(i)).map(|entry|entry.path.clone());
+            if let Some(path)=path {
+                browser.activate(target.0);
+                if browser.selected_path().as_ref()==Some(&path) {browser.view.context_menu=true;}
+            }
+        }
+        self.last_click=None;
+        Ok(())
     }
     fn receive(&mut self, browser:&mut Browser, scene:&Scene, event:RootInput) -> io::Result<()> {
+        if event.mouse_edge() {return self.receive_edge(browser,scene,event);}
         let RootInput::Mouse {node,click,client,canvas,modifiers}=event else {return Err(invalid("not a mouse notice"));};
         if !event.valid() || !viewport_clip::mouse_advertised(scene) {return Err(invalid("unnegotiated mouse notice"));}
         let target=(node!=0).then_some(Target(u32::from(node)));
@@ -1160,6 +1236,7 @@ fn serve_connection(browser: &mut Browser, mut input: impl io::Read, mut output:
     let mut mouse=MouseEvents::new();
     browser.stop_scroll(); // Do not carry a timed gesture across reattachments.
     browser.view.renderer_clip=false;
+    browser.view.context_menu=false;
     while let Some((request, clipped)) = viewport_clip::read_request(&mut input)? {
         if clipped && !current.as_ref().is_some_and(viewport_clip::advertised) {
             return Err(invalid("unnegotiated viewport clipping"));
@@ -1175,6 +1252,7 @@ fn serve_connection(browser: &mut Browser, mut input: impl io::Read, mut output:
         browser.view.renderer_clip=clipped;
         if !matches!(request, Request::Input(frame) if frame.event.mouse())
             && !matches!(request, Request::Activation(command) if command.node==wire::POLL_NODE) {mouse.last_click=None;}
+        if !matches!(request,Request::Input(frame) if frame.event.mouse_edge()) {mouse.pressed=None;}
         let revision = if let Some(scene) = &current {
             match request {
                 Request::Activation(command) => {
@@ -1254,6 +1332,35 @@ mod tests {
         for revision in 1..=3 {assert_eq!(wire::read_scene(&mut stream).unwrap().revision,revision);}
         assert!(stream.is_empty());
         assert_eq!(browser.directory,browser.root.join("album"));
+    }
+    #[test]
+    fn button_notices_and_context_menu_are_revision_bound() {
+        use pointer::MousePhase::*;
+        let fixture=Fixture::new();
+        fs::create_dir(fixture.0.join("album")).unwrap();
+        let mut browser=Browser::new(fixture.0.clone()).unwrap();
+        let mut input=Vec::new();
+        pointer::write_request(&mut input,Request::Activation(Command::INITIAL)).unwrap();
+        for (revision,node,phase) in [(1,100,LeftDown),(1,0,Cancel),(1,100,LeftUp),
+            (2,100,RightDown),(2,100,RightUp)] {
+            let event=RootInput::MouseEdge {node,phase,client:[10.,10.],canvas:[20.,20.],modifiers:0};
+            pointer::write_request(&mut input,Request::Input(pointer::InputFrame {revision,event})).unwrap();
+        }
+        let mut output=Vec::new();
+        serve_connection(&mut browser,input.as_slice(),&mut output).unwrap();
+        let mut stream=output.as_slice();
+        for revision in 1..=3 {
+            let scene=wire::read_scene(&mut stream).unwrap();
+            assert_eq!(scene.revision,revision);
+            assert_eq!(scene.nodes.iter().any(|n|n.id==320),revision==3);
+            scene.validate().unwrap();
+        }
+        assert!(stream.is_empty());
+        assert_eq!(browser.directory,browser.root);
+        assert!(browser.view.context_menu);
+        browser.activate(320);
+        assert_eq!(browser.directory,browser.root.join("album"));
+        assert!(!browser.view.context_menu);
     }
     #[test]
     fn mouse_notice_rejects_stale_recycled_slot() {

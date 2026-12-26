@@ -209,16 +209,29 @@ impl NavigationKey {
 /// WYE1 input: wheel or navigation key, scoped to the admitted Cog root.
 /// Modifiers use the same shift/ctrl/alt/meta bit order as WYP1.
 /// Positive wheel deltas mean right/down, as in the DOM, not Bevy's scroll sign.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum MousePhase { LeftDown=4, LeftUp=5, RightDown=6, RightUp=7, Cancel=8 }
+impl MousePhase {
+    pub fn down(self) -> bool { matches!(self, Self::LeftDown | Self::RightDown) }
+    pub fn up(self) -> bool { matches!(self, Self::LeftUp | Self::RightUp) }
+    pub fn button(self) -> i8 { match self { Self::LeftDown | Self::LeftUp => 0, Self::RightDown | Self::RightUp => 2, Self::Cancel => -1 } }
+    fn from_code(code:u8) -> Option<Self> { Some(match code {4=>Self::LeftDown,5=>Self::LeftUp,6=>Self::RightDown,7=>Self::RightUp,8=>Self::Cancel,_=>return None}) }
+}
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum RootInput {
     Wheel { region: ScrollRegion, mode: DeltaMode, delta: [f32; 2], client: [f32; 2], modifiers: u8 },
     Key { key: NavigationKey, down: bool, repeat: bool, modifiers: u8 },
     /// MOUSE1: zero node is a hover exit; click always names a live leaf.
     Mouse { node: u16, click: bool, client: [f32; 2], canvas: [f32; 2], modifiers: u8 },
+    /// MOUSE2: down/cancel are notices; up is a revision-producing command.
+    /// Cancel names no leaf because the press may have left the viewport.
+    MouseEdge { node:u16, phase:MousePhase, client:[f32;2], canvas:[f32;2], modifiers:u8 },
 }
 impl RootInput {
-    pub fn observation(self) -> bool { matches!(self, Self::Mouse { click: false, .. }) }
-    pub fn mouse(self) -> bool { matches!(self, Self::Mouse { .. }) }
+    pub fn observation(self) -> bool { matches!(self, Self::Mouse { click: false, .. } | Self::MouseEdge { phase: MousePhase::LeftDown | MousePhase::RightDown | MousePhase::Cancel, .. }) }
+    pub fn mouse(self) -> bool { matches!(self, Self::Mouse { .. } | Self::MouseEdge { .. }) }
+    pub fn mouse_edge(self) -> bool { matches!(self, Self::MouseEdge { .. }) }
     pub fn valid(self) -> bool {
         match self {
             Self::Wheel { delta, client, modifiers, .. } =>
@@ -227,6 +240,8 @@ impl RootInput {
             Self::Key { down, repeat, modifiers, .. } => (!repeat || down) && modifiers & !15 == 0,
             Self::Mouse { node, click, client, canvas, modifiers } =>
                 (!click || node != 0) && finite(client) && finite(canvas) && modifiers & !15 == 0,
+            Self::MouseEdge {node,phase,client,canvas,modifiers} =>
+                (node==0)==(phase==MousePhase::Cancel) && finite(client) && finite(canvas) && modifiers & !15 == 0,
         }
     }
 }
@@ -249,6 +264,10 @@ pub fn write_root_input(mut w: impl Write, frame: InputFrame) -> io::Result<()> 
         RootInput::Mouse { node, click, client, canvas, modifiers } => {
             let [a,b]=node.to_le_bytes();
             ([if click {3} else {2}, a,b,modifiers], [client[0],client[1],canvas[0],canvas[1]])
+        }
+        RootInput::MouseEdge {node,phase,client,canvas,modifiers} => {
+            let [a,b]=node.to_le_bytes();
+            ([phase as u8,a,b,modifiers],[client[0],client[1],canvas[0],canvas[1]])
         }
     };
     let mut bytes = [0u8; 32];
@@ -277,6 +296,8 @@ fn read_root_body(mut r: impl Read) -> io::Result<InputFrame> {
         },
         2 | 3 => RootInput::Mouse { node:u16::from_le_bytes([a,b]), click:kind==3,
             client:[values[0],values[1]], canvas:[values[2],values[3]], modifiers },
+        4..=8 => RootInput::MouseEdge {node:u16::from_le_bytes([a,b]),phase:MousePhase::from_code(kind).ok_or_else(invalid)?,
+            client:[values[0],values[1]],canvas:[values[2],values[3]],modifiers},
         _ => return Err(invalid()),
     };
     let frame = InputFrame { revision, event };
@@ -301,7 +322,7 @@ impl Request {
                 && p.event.related_target.is_none_or(|t| is_drag_control(t.0) && live.contains(&t.0)),
             // The worker admits the badge only if it is non-actionable.
             Self::Input(i) => i.valid() && live.contains(&ROOT_INPUT_NODE) && match i.event {
-                RootInput::Mouse { node, .. } => node==0 || live.contains(&u32::from(node)),
+                RootInput::Mouse { node, .. } | RootInput::MouseEdge {node,..} => node==0 || (u32::from(node)!=ROOT_INPUT_NODE && live.contains(&u32::from(node))),
                 _ => true,
             },
         }
@@ -348,6 +369,25 @@ mod tests {
         assert!(write_root_input(Vec::new(), invalid).is_err());
         assert_eq!(NavigationKey::Space.key(), " ");
         assert_eq!(NavigationKey::Space.code(), "Space");
+    }
+    #[test]
+    fn mouse_edges_roundtrip_and_reject_invalid_nodes() {
+        use MousePhase::*;
+        for phase in [LeftDown,LeftUp,RightDown,RightUp,Cancel] {
+            let node=if phase==Cancel {0} else {100};
+            let event=RootInput::MouseEdge {node,phase,client:[10.,20.],canvas:[30.,40.],modifiers:0};
+            let request=Request::Input(InputFrame {revision:9,event});
+            let mut bytes=Vec::new();
+            write_request(&mut bytes,request).unwrap();
+            assert_eq!(bytes.len(),32);
+            assert_eq!(read_request(bytes.as_slice()).unwrap(),Some(request));
+            assert_eq!(event.observation(),!phase.up());
+            assert!(request.admitted(9,&[100,ROOT_INPUT_NODE]));
+            assert!(!request.admitted(8,&[100,ROOT_INPUT_NODE]));
+            for n in 1..bytes.len() {assert!(read_request(&bytes[..n]).is_err());}
+            let invalid=RootInput::MouseEdge {node:if node==0 {100} else {0},phase,client:[10.,20.],canvas:[30.,40.],modifiers:0};
+            assert!(write_request(Vec::new(),Request::Input(InputFrame {revision:9,event:invalid})).is_err());
+        }
     }
     fn frame() -> PointerFrame { PointerFrame { revision: 2, geometry:Some(HitGeometry {offset:[-12.,150.],position:[1.,2.,3.],normal:[0.,0.,1.]}), event:Event {kind:Kind::Move,target:Target(4),related_target:None,sample:Sample {
         pointer_id:1,pointer_type:PointerType::Mouse,is_primary:true,client:[100.,200.],canvas:[10.,20.],button:-1,buttons:1,

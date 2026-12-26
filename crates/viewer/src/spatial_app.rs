@@ -78,8 +78,8 @@ impl Worker {
     fn spawn(source: Source, endpoint: String, profile: Option<Arc<Profile>>) -> std::io::Result<Self> {
         let mut exe = std::env::current_exe()?;
         exe.set_file_name(format!("{}{}", source.cog.executable(), std::env::consts::EXE_SUFFIX));
-        // One observation may precede the single scene-producing request.
-        let (tx, commands) = mpsc::sync_channel(2);
+        // Bounded space for a burst of revision-neutral notices followed by up.
+        let (tx, commands) = mpsc::sync_channel(8);
         let (replies, rx) = mpsc::sync_channel(2);
         let stop = Arc::new(AtomicBool::new(false));
         let signal = stop.clone();
@@ -145,6 +145,7 @@ fn run_child(exe: PathBuf, source: Source, endpoint: String, stop: &AtomicBool, 
             }
             clip_enabled = root_input && wyndlet_surface::spatial_clip::advertised(&scene);
             let mouse_enabled = root_input && wyndlet_surface::spatial_clip::mouse_advertised(&scene);
+            let edges_enabled = root_input && wyndlet_surface::spatial_clip::mouse_edges_advertised(&scene);
             let current = scene.nodes.iter().filter(|node| {
                 if node.id == pointer::ROOT_INPUT_NODE { root_input && !node.actionable }
                 else { node.actionable || (node.id == wire::POLL_NODE && !node.actionable) }
@@ -158,7 +159,8 @@ fn run_child(exe: PathBuf, source: Source, endpoint: String, stop: &AtomicBool, 
                 match commands.recv_timeout(Duration::from_millis(15)) {
                     Ok(request) if request.admitted(revision, &current)
                         && (!matches!(request, Request::Input(_)) || root_input)
-                        && (!matches!(request, Request::Input(i) if i.event.mouse()) || mouse_enabled) => {
+                        && (!matches!(request, Request::Input(i) if i.event.mouse()) || mouse_enabled)
+                        && (!matches!(request, Request::Input(i) if i.event.mouse_edge()) || edges_enabled) => {
                         if matches!(request, Request::Input(i) if i.event.observation()) {
                             // Hover is a notification, not a scene-producing command.
                             wyndlet_surface::spatial_clip::write_request(&mut input,request,clip_enabled).map_err(|e|e.to_string())?;
@@ -186,10 +188,11 @@ struct Instance {
     input: VecDeque<RootInput>,
     input_reply: Option<u64>,
     hover_sent: Option<(u64, RootInput)>,
+    ordinary_press: Option<(Hit,RootInput)>,
 }
 impl Instance {
     fn new(root: Source, endpoint: String, profile: Option<Arc<Profile>>) -> Self {
-        Self { root, endpoint, profile, worker: None, scene: None, epoch: 0, pid: None, busy: false, failed: false, last_poll: Instant::now(), displayed: None, retained: RetainedScene::default(), drag: None, input: VecDeque::new(), input_reply: None, hover_sent: None }
+        Self { root, endpoint, profile, worker: None, scene: None, epoch: 0, pid: None, busy: false, failed: false, last_poll: Instant::now(), displayed: None, retained: RetainedScene::default(), drag: None, input: VecDeque::new(), input_reply: None, hover_sent: None, ordinary_press: None }
     }
     pub(crate) fn reset(&mut self) { self.clear(true); }
     fn clear(&mut self, terminate: bool) {
@@ -201,13 +204,27 @@ impl Instance {
         self.input.clear();
         self.input_reply = None;
         self.hover_sent = None;
+        self.ordinary_press = None;
+    }
+    // Cancel at the original revision only. Retry on backpressure; never
+    // rebase an old press onto a newly recycled card slot.
+    fn cancel_ordinary(&mut self) {
+        let Some((hit,RootInput::MouseEdge {client,canvas,modifiers,..}))=self.ordinary_press else {return;};
+        let Part::Spatial {epoch,revision,..}=hit.part else {self.ordinary_press=None;return;};
+        if self.epoch!=epoch || self.scene.as_ref().is_none_or(|s|s.revision!=revision) || self.failed {
+            self.ordinary_press=None;return;
+        }
+        let event=RootInput::MouseEdge {node:0,phase:pointer::MousePhase::Cancel,client,canvas,modifiers};
+        if self.worker.as_ref().is_some_and(|w|w.tx.try_send(Request::Input(InputFrame {revision,event})).is_ok()) {
+            self.ordinary_press=None;
+        }
     }
     pub(crate) fn retry(&mut self) -> bool {
         if self.failed { self.failed = false; true } else { false }
     }
     pub(crate) fn activate(&mut self, epoch: u64, revision: u64, node: u32) -> bool {
         let command = Command { revision, node };
-        if self.drag.is_some() || self.busy || self.retained.motion.is_some() || self.failed || self.epoch != epoch
+        if self.ordinary_press.is_some() || self.drag.is_some() || self.busy || self.retained.motion.is_some() || self.failed || self.epoch != epoch
             || self.displayed != Some((epoch, revision, false)) || !self.scene.as_ref().is_some_and(|scene| scene.actionable(command)) { return false; }
         self.input.clear(); // A discrete click supersedes queued scrolling.
         if self.worker.as_ref().is_some_and(|worker| worker.tx.try_send(Request::Activation(command)).is_ok()) { self.busy = true; true } else { false }
@@ -290,6 +307,27 @@ impl SpatialApp {
         let event=RootInput::Mouse {node:node16,click,client:cursor.to_array(),canvas,modifiers};
         event.valid().then_some((revision,event))
     }
+    pub(crate) fn mouse_edges_enabled(&self, hit: Hit) -> bool {
+        let Part::Spatial {epoch,revision,node}=hit.part else {return false;};
+        self.get(hit.app).is_some_and(|app|app.root.cog==Cog::MediaSlide && app.epoch==epoch
+            && app.scene.as_ref().is_some_and(|scene|scene.revision==revision && u16::try_from(node).is_ok()
+                && scene.actionable(Command {revision,node}) && wyndlet_surface::spatial_clip::mouse_edges_advertised(scene)))
+    }
+    pub(crate) fn button_control(&mut self, hit:Hit, solid:&GlobalTransform,
+        camera:(&Camera,&GlobalTransform), cursor:Vec2, modifiers:u8, phase:pointer::MousePhase) -> bool {
+        if !self.mouse_edges_enabled(hit) {return false;}
+        let Some(app)=self.get_mut(hit.app) else {return false;};
+        let Some((revision,RootInput::Mouse {node,client,canvas,..}))=Self::mouse_event(app,hit,solid,camera,cursor,modifiers,false) else {return false;};
+        if phase.down() {
+            if app.ordinary_press.is_some() {return false;}
+        } else if !phase.up() || !app.ordinary_press.is_some_and(|(old,event)|old==hit && matches!(event,RootInput::MouseEdge {phase:p,..} if p.button()==phase.button())) {return false;}
+        let event=RootInput::MouseEdge {node,phase,client,canvas,modifiers};
+        if !app.worker.as_ref().is_some_and(|w|w.tx.try_send(Request::Input(InputFrame {revision,event})).is_ok()) {return false;}
+        app.input.clear();
+        if phase.down() {app.ordinary_press=Some((hit,event));}
+        else {app.ordinary_press=None;app.busy=true;}
+        true
+    }
     pub(crate) fn click_control(&mut self, hit: Hit, solid: &GlobalTransform,
         camera: (&Camera,&GlobalTransform), cursor: Vec2, modifiers: u8) -> bool {
         let Some(app)=self.get_mut(hit.app) else {return false;};
@@ -302,7 +340,7 @@ impl SpatialApp {
         camera: (&Camera,&GlobalTransform), cursor: Option<Vec2>, modifiers: u8) {
         for id in COG_SHELLS {
             let Some(app)=self.get_mut(id) else {continue;};
-            if app.busy || app.failed || app.drag.is_some() || app.retained.motion.is_some() || !app.input.is_empty() {continue;}
+            if app.ordinary_press.is_some() || app.busy || app.failed || app.drag.is_some() || app.retained.motion.is_some() || !app.input.is_empty() {continue;}
             let Some(scene)=app.scene.as_ref() else {continue;};
             if !wyndlet_surface::spatial_clip::mouse_advertised(scene) || app.displayed!=Some((app.epoch,scene.revision,false)) {continue;}
             let next=hit.filter(|(h,_)|h.app==id).zip(cursor).and_then(|((h,solid),p)|Self::mouse_event(app,h,solid,camera,p,modifiers,false));
@@ -321,7 +359,7 @@ impl SpatialApp {
         camera: (&Camera, &GlobalTransform), cursor: Vec2, modifiers: u8) -> bool {
         let Part::Spatial { epoch, revision, .. } = hit.part else { return false; };
         let Some(app) = self.get_mut(hit.app) else { return false; };
-        if app.drag.is_some() || app.busy || app.failed || app.retained.motion.is_some()
+        if app.ordinary_press.is_some() || app.drag.is_some() || app.busy || app.failed || app.retained.motion.is_some()
             || app.epoch != epoch || app.displayed != Some((epoch,revision,false)) { return false; }
         let Some(scene) = &app.scene else { return false; };
         app.input.clear();
@@ -378,7 +416,8 @@ impl SpatialApp {
     pub(crate) fn clear_input(&mut self) {
         for app in self.instances.iter_mut().flatten() {
             app.input.clear();
-            if app.busy || app.drag.is_some() {continue;}
+            app.cancel_ordinary();
+            if app.busy || app.drag.is_some() || app.ordinary_press.is_some() {continue;}
             let Some(scene)=app.scene.as_ref() else {continue;};
             let Some((_,RootInput::Mouse {node,client,canvas,modifiers,..}))=app.hover_sent else {continue;};
             if node==0 || !wyndlet_surface::spatial_clip::mouse_advertised(scene) {continue;}
@@ -414,6 +453,12 @@ pub(crate) fn update(mut apps: ResMut<SpatialApp>, model: Res<Model>, interactio
         if let Some(app) = apps.get_mut(id) {
             if !model.0.presented(id) || desk.blocks_scene() { app.input.clear(); }
             else if model.0.focused() != Some(id) { app.input.retain(|e| !matches!(e, RootInput::Key { .. })); }
+            if app.ordinary_press.is_some_and(|(hit,_)|interaction.press.held()!=Some(hit) || !model.0.presented(id) || desk.blocks_scene()) {
+                app.cancel_ordinary();
+            }
+            // No other revision-producing command may overtake a held press
+            // or a cancellation which is waiting for queue space.
+            let quiet=quiet && app.ordinary_press.is_none();
             if let Some(drag) = app.drag.as_mut() {
                 // Early shortcut/focus-loss returns and lost releases clear
                 // desktop capture. Never leave the child in a held state.
