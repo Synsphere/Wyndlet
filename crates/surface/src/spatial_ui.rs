@@ -104,6 +104,7 @@ impl Scene {
         if self.revision == 0 || self.nodes.is_empty() || self.nodes.len() > MAX_NODES {
             return Err(invalid("invalid spatial scene revision or node count"));
         }
+        crate::spatial_pointer_wire::capture_intent(self)?;
         let clips = crate::spatial_clip::ClipSet::from_groups(&self.groups)?;
         let transforms = graph::resolve(&self.groups)?;
         let mut ids = self.groups.iter().map(|group| group.id).collect::<BTreeSet<_>>();

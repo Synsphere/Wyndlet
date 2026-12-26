@@ -490,7 +490,10 @@ fn update_instance(app: &mut Instance, closed: bool, quiet: bool) {
         };
         match reply {
             Ok(Reply::Started(pid)) => app.pid = Some(pid),
-            Ok(Reply::Scene(scene)) => { app.scene = Some(Arc::new(scene)); app.busy = false; }
+            Ok(Reply::Scene(scene)) => {
+                if let Some(drag) = app.drag.as_mut() { drag.acknowledge(&scene); }
+                app.scene = Some(Arc::new(scene)); app.busy = false;
+            }
             Ok(Reply::Failed) | Err(TryRecvError::Disconnected) => {
                 app.clear(false); app.failed = true; break;
             }

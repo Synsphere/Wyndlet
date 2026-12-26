@@ -20,6 +20,46 @@ pub const DRAG_CONTROL_END: u32 = DRAG_CONTROL_BASE + 0xffff;
 pub const ROOT_INPUT_NODE: u32 = DRAG_CONTROL_END + 1;
 pub fn is_drag_control(id: u32) -> bool { (DRAG_CONTROL_BASE..=DRAG_CONTROL_END).contains(&id) }
 
+/// CAP1: an inert, root-owned group carries the application's desired
+/// capture state for primary pointer 1. The ordinary WYS2 wire stays intact.
+/// Older viewers see an identity transform with no descendants.
+pub const CAPTURE_MARKER: u32 = 0x5000_0000;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureIntent { Legacy, Released, Requested(Target) }
+
+pub fn capture_marker(target: Option<Target>) -> io::Result<crate::spatial_graph::Group> {
+    let pivot = match target {
+        None => [0,0,0],
+        Some(t) if is_drag_control(t.0) => {
+            let [lo,hi] = ((t.0 - DRAG_CONTROL_BASE) as u16).to_le_bytes();
+            [u16::from(lo),u16::from(hi),1]
+        }
+        Some(_) => return Err(invalid()),
+    };
+    Ok(crate::spatial_graph::Group { id: CAPTURE_MARKER, parent: 0, pivot,
+        translation: [0;3], angles: [0;3] })
+}
+
+/// Strictly validate metadata before any target is used. A scene can advertise
+/// an intent, but only the viewer can grant capture to its current press.
+pub fn capture_intent(scene: &Scene) -> io::Result<CaptureIntent> {
+    if scene.nodes.iter().any(|n| n.id == CAPTURE_MARKER || n.parent == CAPTURE_MARKER)
+        || scene.groups.iter().any(|g| g.parent == CAPTURE_MARKER) { return Err(invalid()); }
+    let mut markers = scene.groups.iter().filter(|g| g.id == CAPTURE_MARKER);
+    let Some(g) = markers.next() else { return Ok(CaptureIntent::Legacy); };
+    if markers.next().is_some() || g.parent != 0 || g.translation != [0;3]
+        || g.angles != [0;3] { return Err(invalid()); }
+    match g.pivot {
+        [0,0,0] => Ok(CaptureIntent::Released),
+        [lo,hi,1] if lo <= 255 && hi <= 255 => {
+            let id = DRAG_CONTROL_BASE + u32::from(u16::from_le_bytes([lo as u8,hi as u8]));
+            if !scene.nodes.iter().any(|n| n.id == id && n.actionable) { return Err(invalid()); }
+            Ok(CaptureIntent::Requested(Target(id)))
+        }
+        _ => Err(invalid()),
+    }
+}
+
 /// Geometry in the Cog's right-handed rest coordinate space (not screen
 /// pixels). Local offset is measured from the front face's top-left corner in
 /// logical UI units, and is deliberately unclamped during pointer capture.
@@ -413,6 +453,30 @@ mod tests {
         packet[MAX_PACKET-1]=1; assert!(read_request(packet.as_slice()).is_err());
         p.event.sample.pressure=f32::NAN; assert!(write_pointer(Vec::new(),p).is_err());
         p=frame(); p.revision=0; assert!(write_pointer(Vec::new(),p).is_err());
+    }
+    #[test]
+    fn capture_intent_rejects_foreign_or_malformed_metadata() {
+        use crate::spatial_ui::Node;
+        let target = Target(DRAG_CONTROL_BASE + 5);
+        let node = Node {id:target.0,parent:0,actionable:true,rect:[20,20,80,60],depth:10,
+            elevation:3,yaw:0,colour:[1,2,3],label:"DRAG".into(),preview:None};
+        let mut scene = Scene {revision:1,groups:vec![],nodes:vec![node]};
+        assert_eq!(capture_intent(&scene).unwrap(),CaptureIntent::Legacy);
+        scene.groups.push(capture_marker(None).unwrap());
+        assert_eq!(capture_intent(&scene).unwrap(),CaptureIntent::Released);
+        scene.groups[0] = capture_marker(Some(target)).unwrap();
+        assert_eq!(capture_intent(&scene).unwrap(),CaptureIntent::Requested(target));
+        let mut bytes=Vec::new(); spatial_ui::write_scene(&mut bytes,&scene).unwrap();
+        assert_eq!(spatial_ui::read_scene(bytes.as_slice()).unwrap(),scene);
+        scene.nodes[0].actionable=false;
+        assert!(scene.validate().is_err());
+        scene.nodes[0].actionable=true;
+        scene.groups[0].pivot[0]=256;
+        assert!(scene.validate().is_err());
+        scene.groups[0]=capture_marker(None).unwrap();
+        scene.nodes[0].parent=CAPTURE_MARKER;
+        assert!(scene.validate().is_err());
+        assert!(capture_marker(Some(Target(5))).is_err());
     }
     #[test] fn projection_supports_capture_outside_and_rotation() {
         let g=project_front([0.;3],Rigid::IDENTITY,[50.,20.,5.],[75.,-25.,50.],[0.,0.,-1.]).unwrap();

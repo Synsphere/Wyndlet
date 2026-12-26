@@ -1305,7 +1305,14 @@ fn serve_connection(browser: &mut Browser, mut input: impl io::Read, mut output:
             if request != Request::Activation(Command::INITIAL) { return Err(invalid("initial spatial command required")); }
             1
         };
-        let scene = browser.scene(revision);
+        let mut scene = browser.scene(revision);
+        // A successful Down handler owns the control's capture request.
+        // Up, Cancel, LostCapture and ordinary activation clear the intent.
+        let target = held.as_ref().filter(|h| h.key.0 == 1)
+            .map(|h| Target(h.key.1))
+            .filter(|t| scene.actionable(Command { revision, node:t.0 }));
+        if target.is_none() { held = None; }
+        scene.groups.push(pointer::capture_marker(target)?);
         wire::write_scene(&mut output, &scene)?;
         current = Some(scene);
     }
