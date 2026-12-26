@@ -7,7 +7,9 @@ use std::io::Write;
 const SCHEMA: &str = "wyndlet.timeline-session.v1";
 const SLOTS: [&str; 2] = ["snapshot-a.json", "snapshot-b.json"];
 const MAX_HISTORY: usize = 32;
-const MAX_HISTORY_RECORDS: usize = 16_448;
+// Bound 32 worst-case grouped overwrites: item/track pairs, trims, fragments,
+// an optional cue-lane snapshot and each enclosing Group record.
+const MAX_HISTORY_RECORDS: usize = MAX_HISTORY * (3 * MAX_GROUP_ITEMS + MAX_FRAGMENTS + 2);
 const MAX_HISTORY_DEPTH: usize = 16;
 
 #[derive(Serialize, Deserialize)]
@@ -115,7 +117,7 @@ fn validate_history(change: &Undo, browser: &Browser, depth: usize, records: &mu
             }
         }
         Undo::Group(changes) => {
-            if changes.is_empty() || changes.len()>MAX_GROUP_ITEMS {
+            if changes.is_empty() || changes.len()>MAX_HISTORY_RECORDS {
                 return Err(bad("Invalid session history group"));
             }
             for child in changes { validate_history(child,browser,depth+1,records)?; }
@@ -489,6 +491,162 @@ mod tests {
         assert!(reopened.local_times.is_empty());
         assert!(reopened.undo.is_empty() && reopened.redo.is_empty());
         drop(recovered);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn persists_grouped_edit_undo_and_redo_across_restart() {
+        let root=std::env::temp_dir().join(format!("wyndlet-group-history-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let mut timeline=Timeline::new("Grouped session".into(),"Seconds".into(),10.).unwrap();
+        timeline.typed_lane("Video",vec![
+            event(1.,2.,"A","Source",Kind::Block),
+            event(3.,4.,"B","Source",Kind::Block),
+        ],TrackRole::Video).unwrap();
+        timeline.typed_lane("Video B",vec![],TrackRole::Video).unwrap();
+        let source=timeline.clone();
+        let mut browser=Browser::new(timeline);
+        let mut writer=Session::open(&root,"test",&mut browser).unwrap();
+        writer.save(&browser).unwrap();
+
+        browser.group_before=BTreeMap::from([((0,0),(1.,2.)),((0,1),(3.,4.))]);
+        browser.group_delta=1.;
+        browser.group_lanes=BTreeMap::from([((0,0),0),((0,1),0)]);
+        browser.item_drag=Some(ItemDrag {
+            target:MOVE_ITEM,key:(0,0),before:(1.,2.),preview:(2.,3.),
+            press:0.,resume:false,before_kind:Kind::Block,preview_kind:Kind::Block,
+            press_y:0.,before_lane:0,preview_lane:0,cross_track:false,valid_destination:true,
+        });
+        browser.finish_item_drag(false,false);
+        assert!(matches!(browser.undo.first(),Some(Undo::Group(changes)) if changes.len()==2));
+        assert_eq!(browser.event_times((0,0)),(2.,3.));
+        assert_eq!(browser.event_times((0,1)),(4.,5.));
+        writer.save(&browser).unwrap();
+        drop(writer);
+
+        let mut reopened=Browser::new(source.clone());
+        let mut recovered=Session::open(&root,"test",&mut reopened).unwrap();
+        assert_eq!(reopened.undo.len(),1);
+        assert_eq!(reopened.event_times((0,0)),(2.,3.));
+        assert_eq!(reopened.event_times((0,1)),(4.,5.));
+        reopened.undo_edit();
+        assert_eq!(reopened.event_times((0,0)),(1.,2.));
+        assert_eq!(reopened.event_times((0,1)),(3.,4.));
+        recovered.save(&reopened).unwrap();
+        drop(recovered);
+
+        let mut replayed=Browser::new(source);
+        let recovered=Session::open(&root,"test",&mut replayed).unwrap();
+        assert!(replayed.undo.is_empty());
+        assert_eq!(replayed.redo.len(),1);
+        replayed.redo_edit();
+        assert_eq!(replayed.event_times((0,0)),(2.,3.));
+        assert_eq!(replayed.event_times((0,1)),(4.,5.));
+        drop(recovered);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn persists_multi_fragment_overwrite_as_one_undo_redo_transaction() {
+        let root=std::env::temp_dir().join(format!("wyndlet-overwrite-history-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let mut timeline=Timeline::new("Overwrite session".into(),"Seconds".into(),12.).unwrap();
+        timeline.typed_lane("Moving",vec![event(0.,2.,"Moving","Source",Kind::Block)],TrackRole::Video).unwrap();
+        let underlying=(0..130).map(|i|event(0.,10.,format!("Underlying {i}"),"Source",Kind::Block)).collect();
+        timeline.typed_lane("Destination",underlying,TrackRole::Video).unwrap();
+        let source=timeline.clone();
+        let mut browser=Browser::new(timeline);
+        browser.overwrite=true;
+        let mut writer=Session::open(&root,"test",&mut browser).unwrap();
+        writer.save(&browser).unwrap();
+
+        let proposed=BTreeMap::from([((0,0),(1,(4.,6.)))]);
+        let (updates,fragments)=browser.overwrite_plan(&proposed).unwrap();
+        assert_eq!(updates.len(),130);
+        assert_eq!(fragments.len(),130);
+        browser.item_drag=Some(ItemDrag {
+            target:MOVE_ITEM,key:(0,0),before:(0.,2.),preview:(4.,6.),
+            press:0.,resume:false,before_kind:Kind::Block,preview_kind:Kind::Block,
+            press_y:0.,before_lane:0,preview_lane:1,cross_track:true,valid_destination:true,
+        });
+        browser.ripple_preview=updates;
+        browser.fragment_preview=fragments;
+        browser.finish_item_drag(false,false);
+        assert!(matches!(browser.undo.first(),Some(Undo::Group(changes)) if changes.len()==262));
+        assert_eq!(browser.event_lane((0,0)),1);
+        assert_eq!(browser.event_times((0,0)),(4.,6.));
+        assert_eq!(browser.event_times((1,0)),(0.,4.));
+        assert_eq!(browser.event_times((1,129)),(0.,4.));
+        assert_eq!(browser.event_times((1,130)),(6.,10.));
+        assert_eq!(browser.event_times((1,259)),(6.,10.));
+        assert_eq!(browser.timeline.lanes[1].events[0].end,10.);
+        writer.save(&browser).unwrap();
+        drop(writer);
+
+        let mut reopened=Browser::new(source.clone());
+        let mut recovered=Session::open(&root,"test",&mut reopened).unwrap();
+        assert_eq!(reopened.undo.len(),1);
+        assert_eq!(reopened.timeline.lanes[1].events.len(),260);
+        assert_eq!(reopened.event_lane((0,0)),1);
+        assert_eq!(reopened.event_times((1,130)),(6.,10.));
+        assert_eq!(reopened.event_times((1,259)),(6.,10.));
+        assert_eq!(reopened.fragment_sources[&(1,130)],(1,0));
+        assert_eq!(reopened.fragment_sources[&(1,259)],(1,129));
+        assert!(reopened.event_visible((1,130))&&reopened.event_visible((1,259)));
+
+        reopened.undo_edit();
+        assert_eq!(reopened.event_lane((0,0)),0);
+        assert_eq!(reopened.event_times((0,0)),(0.,2.));
+        assert_eq!(reopened.event_times((1,0)),(0.,10.));
+        assert_eq!(reopened.event_times((1,129)),(0.,10.));
+        assert!((130..260).all(|i|!reopened.event_visible((1,i))));
+        recovered.save(&reopened).unwrap();
+        drop(recovered);
+
+        let mut replayed=Browser::new(source);
+        let recovered=Session::open(&root,"test",&mut replayed).unwrap();
+        assert!(replayed.undo.is_empty());
+        assert_eq!(replayed.redo.len(),1);
+        assert!(!replayed.event_visible((1,130))&&!replayed.event_visible((1,259)));
+        replayed.redo_edit();
+        assert_eq!(replayed.event_lane((0,0)),1);
+        assert_eq!(replayed.event_times((0,0)),(4.,6.));
+        assert!(replayed.event_visible((1,130))&&replayed.event_visible((1,259)));
+        assert_eq!(replayed.event_times((1,130)),(6.,10.));
+        assert_eq!(replayed.event_times((1,259)),(6.,10.));
+        drop(recovered);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn ignores_interrupted_temporary_write_and_retries_without_losing_checkpoint() {
+        let root=std::env::temp_dir().join(format!("wyndlet-interrupted-save-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let mut browser=fresh();
+        let mut writer=Session::open(&root,"test",&mut browser).unwrap();
+        writer.save(&browser).unwrap();
+        assert_eq!(writer.sequence,1);
+
+        // Simulate a process dying after creating/writing its temporary file,
+        // but before the atomic rename publishes the next checkpoint.
+        let orphan=root.join(format!(".snapshot-{}-2-0",std::process::id()));
+        fs::write(&orphan,b"partial snapshot").unwrap();
+        drop(writer);
+
+        let mut reopened=fresh();
+        let mut recovered=Session::open(&root,"test",&mut reopened).unwrap();
+        assert_eq!(recovered.sequence,1);
+        assert!(reopened.cues.is_none());
+        reopened.activate(9);
+        recovered.save(&reopened).unwrap();
+        assert_eq!(recovered.sequence,2);
+        assert!(orphan.is_file());
+        drop(recovered);
+
+        let mut final_browser=fresh();
+        let final_session=Session::open(&root,"test",&mut final_browser).unwrap();
+        assert_eq!(final_session.sequence,2);
+        let cues=final_browser.cues.unwrap();
+        assert_eq!(final_browser.timeline.lanes[cues].events.len(),1);
+        assert_eq!(final_browser.undo.len(),1);
+        drop(final_session);
         fs::remove_dir_all(root).unwrap();
     }
 

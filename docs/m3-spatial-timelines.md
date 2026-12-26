@@ -104,7 +104,10 @@ mesh graph or multi-timeline concurrent window support is asserted.
 selection and bounded scene generation. `python -B scripts/timeline_smoke.py
 --bin-dir target/release` runs the actual independent native executable with
 synthetic upstream-format fixtures and a second independent wire decoder. It
-checks navigation, revisions, stale-action refusal and unchanged source bytes.
+checks navigation, revisions, stale-action refusal, unchanged source bytes and
+scratch-cue Undo/Redo across a real process restart. Session unit tests also
+cover grouped edits, multi-fragment overwrite recovery, semantic corruption
+fallback and interrupted temporary writes.
 Three new graphical CI lanes retain actual Wyndlet screenshots and recordings
 of zoom, pan, lane navigation and rotation for the native scene. The fixtures
 are synthetic, not evidence of any specific song analysis or production render.

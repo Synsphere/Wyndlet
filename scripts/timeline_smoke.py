@@ -148,6 +148,9 @@ def session_test(binary, path, root):
             return scene
 
         send(0)
+        snap = send(14)
+        if snap[14]['label'] != 'SNAP OFF':
+            raise RuntimeError('Session smoke fixture failed to disable snapping')
         added = send(9)
         moved = send(11)
         if moved[22]['label'] == added[22]['label']:
