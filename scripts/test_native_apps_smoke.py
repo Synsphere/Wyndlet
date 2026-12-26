@@ -6,7 +6,7 @@ from native_apps_smoke import ENVELOPE, HEADER, WIDTH, HEIGHT, command, configur
 
 
 def packet(seq, kind, w, h, rect, data, surface=1, opened=0):
-    return ENVELOPE.pack(b'WYM3', surface, opened) + HEADER.pack(b'WYAP', 2, kind, 0, seq, w, h, *rect, len(data)) + data
+    return ENVELOPE.pack(b'WYM3', surface, opened) + HEADER.pack(b'WYAP', 3, kind, 0, seq, w, h, *rect, len(data)) + data
 
 
 class NativeSurfaceTests(unittest.TestCase):
@@ -67,6 +67,14 @@ class NativeSurfaceTests(unittest.TestCase):
             list(frames(wire[:-ENVELOPE.size-HEADER.size] + ack(6, opened=2), inputs))
         with self.assertRaises(RuntimeError):
             list(frames(self.full + ack(2, surface=2), [configure(1), command(2, 1)]))
+
+    def test_keyboard_announcement_requires_pressed_key_or_text(self):
+        ack = packet(2, 130, WIDTH, HEIGHT, (0, 0, 0, 0), b'', opened=2)
+        for cmd in [command(2, 8, 0x28, 1), command(2, 9, ord('h'))]:
+            self.assertEqual(list(frames(self.full + ack, [configure(1), cmd]))[-1][1]['opened'], 2)
+        for cmd in [command(2, 8, 0x28, 0), command(2, 10, 0, -120), command(2, 11, 1)]:
+            with self.assertRaises(RuntimeError):
+                list(frames(self.full + ack, [configure(1), cmd]))
 
 
 if __name__ == '__main__':

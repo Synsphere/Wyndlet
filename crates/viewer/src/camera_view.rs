@@ -279,17 +279,28 @@ pub(crate) fn controls(
     time: Res<Time>,
     interaction: Res<Interaction>,
     desk: Res<crate::keyboard_desk::KeyboardDesk>,
+    capture: Res<crate::app_input::Capture>,
     settings: Res<ThemeConfig>,
     mut view: ResMut<View>,
     mut camera: Query<(&mut Transform, &mut Projection), With<DesktopCamera>>,
     mut cascade: Query<&mut CascadeShadowConfig, With<KeyLight>>,
     mut windows: Query<&mut Window, With<PrimaryWindow>>,
-    mut title_state: Local<Option<(CameraMode, bool)>>,
+    mut title_state: Local<Option<(CameraMode, bool, Option<wyndlet_core::AppId>)>>,
 ) {
     let Ok(mut window) = windows.single_mut() else {
         return;
     };
-    if !window.focused || desk.blocks_scene() {
+    let title = (view.target(), view.transitioning(), capture.target());
+    if *title_state != Some(title) {
+        *title_state = Some(title);
+        let suffix = if title.1 { " (switching)" } else { "" };
+        let input = title.2.map_or_else(|| "F6 app input".to_owned(), |app| format!("APP INPUT: {} • Esc/F6 release", app.title()));
+        window.title = format!(
+            "Wyndlet | {} | {:?}{} | Drag title • Right-drag rotate • 1–6 restore • R reset • F7 camera • F8 shadows • Shift align • Ctrl+arrows dock • Ctrl+click select • Ctrl+G group • Ctrl+T tile • F1 keyboard desk • {input}",
+            settings.name, title.0, suffix
+        );
+    }
+    if !window.focused || desk.blocks_scene() || capture.blocks_shortcuts() {
         return;
     }
     if keys.just_pressed(KeyCode::KeyR) {
@@ -336,15 +347,6 @@ pub(crate) fn controls(
         if let Some(target) = view.changed_projection(&projection) {
             *projection = target;
         }
-    }
-    let title = (view.target(), view.transitioning());
-    if *title_state != Some(title) {
-        *title_state = Some(title);
-        let suffix = if title.1 { " (switching)" } else { "" };
-        window.title = format!(
-            "Wyndlet | {} | {:?}{} | Drag title • Right-drag rotate • 1–4 restore • R reset • F7 camera • F8 shadows • Shift align • Ctrl+arrows dock • Ctrl+click select • Ctrl+G group • Ctrl+T tile • F1 keyboard desk",
-            settings.name, title.0, suffix
-        );
     }
     if let Ok(mut config) = cascade.single_mut() {
         let (near, far) = view.shadow_bounds();

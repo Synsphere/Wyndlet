@@ -947,6 +947,41 @@ class DesktopSmoke:
         e = self.screenshot('06-native-restored')
         if changed_pixels(d.crop(board_region), e.crop(board_region)) > .03:
             raise RuntimeError('Minesweeper changed its content on minimise/restore')
+        # Explicit keyboard capture is surface-scoped: F/N/R and arrows
+        # must not maximise/reset the desktop, and wheel must not zoom it.
+        self.click(5, 'Dock')
+        self.wait('minesweeper focused', lambda t: t['focused'] == 5 and t['settled'])
+        initial_capture = self.state()
+        self.key('F6')
+        captured = self.wait('native keyboard capture', lambda t: t['appInput'] == 5 and t['nativeApps'][1][1] > initial_capture['nativeApps'][1][1])
+        self.screenshot('06a-native-keyboard-capture', regions=[content_region(captured, 5)])
+
+        def app_key(key, commands):
+            before = self.state()['nativeApps'][1][1]
+            self.key(key)
+            return self.wait('native key and text delivered', lambda t:
+                             t['appInput'] == 5 and t['nativeApps'][1][0] == mines and t['nativeApps'][1][1] >= before + commands)
+
+        app_key('n', 3)  # clean board while remaining in application mode
+        app_key('Right', 2)
+        app_key('f', 3)
+        flag_frame = self.screenshot('06b-native-keyboard-flag')
+        before = self.state()['nativeApps'][1][1]
+        self.command('click', 5)
+        moved = self.wait('wheel delivered to same process', lambda t:
+                          t['nativeApps'][1][1] > before and t['appInput'] == 5)
+        self.screenshot('06c-native-wheel-selection', flag_frame,
+                        compare_region=content_region(moved, 5), min_change=.0002)
+        app_key('space', 2)
+        after = app_key('r', 3)  # unhandled text; must not reset the desktop
+        if after['cameraZoom'] != captured['cameraZoom'] or after['cameraOrbit'] != captured['cameraOrbit'] or state_of(after, 5)['mode'] != 'Normal':
+            raise RuntimeError('Captured input leaked to camera or desktop shortcuts')
+        self.screenshot('06d-native-keyboard-reveal')
+        self.key('Escape')
+        self.wait('native input released', lambda t: t['appInput'] == -1 and t['nativeApps'][1][1] > after['nativeApps'][1][1])
+        self.screenshot('06e-native-input-released')
+        # Release is processed before the original mouse-driven tests resume.
+        time.sleep(.2)
         # A right drag on the title rotates the shell; app right click does not.
         self.burst_drag(5, 'Title', 3, 30, 9)
         self.screenshot('07-native-rotated', e)

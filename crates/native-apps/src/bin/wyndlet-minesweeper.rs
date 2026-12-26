@@ -28,6 +28,9 @@ struct Game {
     cells: [Cell; CELLS],
     status: Status,
     rng: u64,
+    keyboard_focus: bool,
+    cursor: usize,
+    wheel_remainder: i32,
 }
 
 fn neighbours(index: usize) -> impl Iterator<Item = usize> {
@@ -47,10 +50,15 @@ impl Game {
             cells: [Cell::default(); CELLS],
             status: Status::Ready,
             rng: seed.max(1),
+            keyboard_focus: false,
+            cursor: 0,
+            wheel_remainder: 0,
         }
     }
     fn restart(&mut self) {
+        let keyboard_focus = self.keyboard_focus;
         *self = Self::new(self.rng.wrapping_add(1));
+        self.keyboard_focus = keyboard_focus;
     }
     fn random(&mut self) -> u64 {
         self.rng ^= self.rng << 13;
@@ -108,7 +116,48 @@ impl Game {
             self.cells[i].flagged = !self.cells[i].flagged;
         }
     }
+    fn move_cursor(&mut self, x: i32, y: i32) {
+        let col = (self.cursor % SIDE) as i32;
+        let row = (self.cursor / SIDE) as i32;
+        self.cursor = ((row + y).clamp(0, SIDE as i32 - 1) as usize) * SIDE
+            + (col + x).clamp(0, SIDE as i32 - 1) as usize;
+    }
+
     fn input(&mut self, event: Input) {
+        match event {
+            Input::Focus(focused) => {
+                self.keyboard_focus = focused;
+                self.wheel_remainder = 0;
+                return;
+            }
+            Input::Key { usage, pressed: true, .. } if self.keyboard_focus => {
+                match usage {
+                    0x4f => self.move_cursor(1, 0),
+                    0x50 => self.move_cursor(-1, 0),
+                    0x51 => self.move_cursor(0, 1),
+                    0x52 => self.move_cursor(0, -1),
+                    0x28 | 0x2c => self.reveal(self.cursor),
+                    _ => {}
+                }
+                return;
+            }
+            Input::Text(ch) if self.keyboard_focus => {
+                match ch.to_ascii_lowercase() {
+                    'f' => self.toggle_flag(self.cursor),
+                    'n' => self.restart(),
+                    _ => {}
+                }
+                return;
+            }
+            Input::Wheel(_, y) if self.keyboard_focus => {
+                self.wheel_remainder += y;
+                let lines = self.wheel_remainder / 120;
+                self.wheel_remainder %= 120;
+                self.move_cursor(0, -lines);
+                return;
+            }
+            _ => {}
+        }
         let (x, y, right) = match event {
             Input::Left(x, y) => (x, y, false),
             Input::Right(x, y) => (x, y, true),
@@ -208,6 +257,23 @@ impl Game {
                 }
             }
         }
+        if self.keyboard_focus {
+            let x = LEFT + (self.cursor % SIDE) as i32 * CELL;
+            let y = TOP + (self.cursor / SIDE) as i32 * CELL;
+            let gold = [255, 223, 96];
+            c.rect(x, y, CELL, 3, gold);
+            c.rect(x, y + CELL - 3, CELL, 3, gold);
+            c.rect(x, y, 3, CELL, gold);
+            c.rect(x + CELL - 3, y, 3, CELL, gold);
+            c.rect(362, 49, 115, 143, [17, 29, 42]);
+            c.text(362, 56, "KEY MODE", 2, gold);
+            c.text(362, 79, "ARROWS", 2, text);
+            c.text(362, 99, "SPACE", 2, text);
+            c.text(362, 119, "F FLAG", 2, text);
+            c.text(362, 139, "N NEW", 2, text);
+            c.text(362, 159, "H HELP", 2, text);
+            c.text(362, 179, "ESC EXIT", 2, text);
+        }
     }
 }
 
@@ -237,7 +303,8 @@ fn main() -> std::io::Result<()> {
             help(resolution, pixels);
             return false;
         }
-        let show_help = matches!(input, Input::Left(x, y) if (368..468).contains(&x) && (233..265).contains(&y));
+        let show_help = matches!(input, Input::Left(x, y) if (368..468).contains(&x) && (233..265).contains(&y))
+            || (game.keyboard_focus && matches!(input, Input::Text('h' | 'H')));
         if !show_help { game.input(input); }
         game.draw(resolution, pixels);
         show_help
@@ -274,6 +341,32 @@ mod tests {
                 .iter()
                 .all(|c| !c.revealed && !c.flagged && !c.mine)
         );
+    }
+    #[test]
+    fn keyboard_and_wheel_are_scoped_to_focus() {
+        let mut game = Game::new(42);
+        let right = Input::Key { usage: 0x4f, pressed: true, repeat: false };
+        game.input(right);
+        assert_eq!(game.cursor, 0);
+        game.input(Input::Focus(true));
+        game.input(right);
+        assert_eq!(game.cursor, 1);
+        game.input(Input::Text('F'));
+        assert!(game.cells[1].flagged);
+        game.input(Input::Wheel(0, -60));
+        assert_eq!(game.cursor, 1);
+        game.input(Input::Wheel(0, -60));
+        assert_eq!(game.cursor, 10);
+        game.input(Input::Key { usage: 0x2c, pressed: true, repeat: false });
+        assert!(game.cells[10].revealed);
+        game.input(Input::Text('n'));
+        assert_eq!(game.status, Status::Ready);
+        assert!(game.keyboard_focus);
+        game.input(Input::Focus(false));
+        game.input(right);
+        game.input(Input::Text('f'));
+        assert_eq!(game.cursor, 0);
+        assert!(!game.cells[0].flagged);
     }
     #[test]
     fn all_safe_cells_win_and_mine_loses() {

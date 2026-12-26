@@ -125,3 +125,7 @@ The merged accessibility/native-app source at `b84997a` failed locked resolution
 - [ ] Run the display-free process verifier on Windows and Linux. Verify that Minesweeper opens a second surface in the same child, negotiates independent raster sizes, maintains independent baselines, retires its ID on close and allocates a fresh ID on reopen. Reject cross-surface responses and reused or unconfigured IDs. Xeyes must never announce auxiliary surfaces.
 - [ ] In `--native-preview`, click Help, capture the separate visible shell and move it independently; close/reopen it and compare the original game PID and board. Close the primary while Help is open and verify both surfaces retire while Xeyes remains alive. Save/restart with Help open: transient child-owned surfaces must not be restored from disk.
 - [ ] Retain actual PNGs and MP4, the exact commit and renderer backend. This is a source candidate until those gates pass. See [multiplexed native surfaces](m3-multiple-surfaces.md).
+
+### M3.4 native input
+
+Run the native preview with recording enabled. Capture focused Minesweeper with F6; check that arrows and wheel move the selected cell, F flags it, Space reveals, and R does not reset the desktop. Verify camera state remains unchanged. Escape returns to the desktop; a pointer click or focus loss must also revoke capture. Verify child PID stays fixed and no stale input reaches a reopened surface. Record the actual capture, flag, wheel, reveal and release screenshots. See [native input](m3-native-input.md).

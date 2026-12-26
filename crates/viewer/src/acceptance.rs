@@ -36,6 +36,7 @@ pub(crate) fn trace_scene(
     view: Res<View>,
     desk: Res<crate::keyboard_desk::KeyboardDesk>,
     apps: Res<crate::native_apps::NativeApps>,
+    capture: Res<crate::app_input::Capture>,
     content: Query<(&crate::WindowPiece, &GlobalTransform)>,
     hits: Query<(&Hit, &GlobalTransform)>,
     light: Query<&DirectionalLight, With<KeyLight>>,
@@ -191,8 +192,9 @@ pub(crate) fn trace_scene(
     let native = serde_json::to_string(&apps.report()).expect("native process trace");
     let surfaces = serde_json::to_string(&apps.surface_report()).expect("native surface trace");
     let auxiliary = serde_json::to_string(&apps.auxiliary_report()).expect("auxiliary surface trace");
+    let app_input = capture.target().map_or(-1, |app| app.index() as i32);
     let line = format!(
-        "{{\"nativeSurfaces\":{surfaces},\"nativeAuxiliary\":{auxiliary},\"nativeApps\":{native},\"deskOpen\":{desk_open},\"deskApp\":{desk_app},\"deskPage\":\"{desk_page}\",\"deskFocus\":{desk_focus},\"focused\":{focused},\"order\":{order:?},\"cameraOrbits\":{orbits:?},\"grabbed\":{grabbed},\"selection\":[{selection}],\"groups\":[{groups}],\"snapGuides\":[{guide_x},{guide_y}],\"pressed\":{pressed},\"hovered\":{hovered},\"depression\":{depression:.5},\"settled\":{settled},\"keyShadows\":{shadows},\"cameraMode\":\"{mode}\",\"cameraTarget\":\"{:?}\",\"cameraTransition\":{},\"cameraFlatten\":{:.5},\"cameraOrbit\":[{:.5},{:.5}],\"cameraZoom\":{:.5},\"windowFocused\":{},\"windows\":[{}],\"points\":{{{}}}}}",
+        "{{\"appInput\":{app_input},\"nativeSurfaces\":{surfaces},\"nativeAuxiliary\":{auxiliary},\"nativeApps\":{native},\"deskOpen\":{desk_open},\"deskApp\":{desk_app},\"deskPage\":\"{desk_page}\",\"deskFocus\":{desk_focus},\"focused\":{focused},\"order\":{order:?},\"cameraOrbits\":{orbits:?},\"grabbed\":{grabbed},\"selection\":[{selection}],\"groups\":[{groups}],\"snapGuides\":[{guide_x},{guide_y}],\"pressed\":{pressed},\"hovered\":{hovered},\"depression\":{depression:.5},\"settled\":{settled},\"keyShadows\":{shadows},\"cameraMode\":\"{mode}\",\"cameraTarget\":\"{:?}\",\"cameraTransition\":{},\"cameraFlatten\":{:.5},\"cameraOrbit\":[{:.5},{:.5}],\"cameraZoom\":{:.5},\"windowFocused\":{},\"windows\":[{}],\"points\":{{{}}}}}",
         view.target(),
         view.transitioning(),
         view.flatten(),

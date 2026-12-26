@@ -590,6 +590,7 @@ fn ready(model: &Desktop, presentation: &Presentation) -> WindowSet {
 /// into the scene on the frame that closes the desk.
 pub(crate) fn controls(
     mut desk: ResMut<KeyboardDesk>,
+    capture: Res<crate::app_input::Capture>,
     mut model: ResMut<Model>,
     presentation: Res<Presentation>,
     interaction: Res<Interaction>,
@@ -605,7 +606,7 @@ pub(crate) fn controls(
     let busy = interaction.grab.is_some()
         || interaction.press.held().is_some()
         || interaction.surface_press.is_some();
-    if !focused || busy {
+    if !focused || busy || capture.blocks_shortcuts() {
         desk.armed = None;
         actions.read().for_each(drop);
         return;

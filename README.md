@@ -213,6 +213,10 @@ CI has pinned actions, minimal permissions, required tracked-lockfile and format
 
 Source checks are not visual acceptance. Run the [real-device checklist](docs/acceptance.md) on the target hardware. Record exact commit, OS, driver, adapter/backend, frame timings and VRAM rather than assuming performance.
 
+## Native keyboard and wheel input (M3.4 candidate)
+
+Focus a native app and press **F6** to capture keyboard and wheel input. Escape, F6, a click or focus loss releases capture. In Minesweeper, arrows/wheel move a highlighted cell, Space/Enter reveals, F flags, N resets the game and H opens Help. All game state remains in the native process. The compositor's own shortcuts are suppressed during capture. See [native input](docs/m3-native-input.md) for protocol and qualification limits. Rebuild the entire workspace; WYAP v3 is not compatible with v2 children.
+
 ## Development roadmap
 
 The [active v3 plan](docs/development-plan.md) owns milestone order:

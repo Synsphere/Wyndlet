@@ -315,9 +315,9 @@ impl SurfaceState {
 
     fn next(&mut self, visible: bool, can_configure: bool) -> Option<Input> {
         if !visible {
-            self.clicks.clear();
+            self.clicks.retain(|input| *input == Input::Focus(false));
             self.pointer = None;
-            return None;
+            return self.clicks.front().copied();
         }
         self.clicks.front().copied().or_else(|| {
             (can_configure && self.desired != self.resolution).then_some(Input::Configure(self.desired))
@@ -508,6 +508,25 @@ impl NativeApps {
         let input = match press.button { MouseButton::Left => Input::Left(x, y), MouseButton::Right => Input::Right(x, y), _ => return };
         state.clicks.push_back(input);
     }
+    pub(crate) fn enqueue_input(&mut self, app: AppId, key: SurfaceKey, input: &[Input]) -> bool {
+        if self.key(app) != Some(key) || !input.iter().all(|i| i.is_keyboard_or_wheel()) {
+            return false;
+        }
+        let Some(state) = self.surface_mut(app) else { return false; };
+        if state.clicks.len() + input.len() > MAX_CLICKS { return false; }
+        state.clicks.extend(input.iter().copied());
+        true
+    }
+
+    pub(crate) fn cancel_input(&mut self, app: AppId, key: SurfaceKey) {
+        if self.key(app) != Some(key) { return; }
+        if let Some(state) = self.surface_mut(app) {
+            state.clicks.retain(|input| !input.is_keyboard_or_wheel());
+            // Reserve one reliable cancellation even if the click queue is full.
+            state.clicks.push_front(Input::Focus(false));
+        }
+    }
+
     pub fn reset(&mut self) {
         for slot in &mut self.0 { slot.stop(); slot.failed = false; }
     }
@@ -693,6 +712,24 @@ mod tests {
         let key = apps.key(AppId::MinesweeperHelp).unwrap();
         apps.click(SurfacePress { key, ..press });
         assert_eq!(apps.surface_mut(AppId::MinesweeperHelp).unwrap().clicks.len(), 1);
+    }
+
+    #[test]
+    fn input_queue_rejects_stale_epochs_and_cancels_when_hidden() {
+        let mut apps = NativeApps::default();
+        apps.0[1].pid = Some(123);
+        apps.0[1].epoch = 2;
+        apps.0[1].primary.seq = 1;
+        let app = AppId::Minesweeper;
+        let key = apps.key(app).unwrap();
+        assert!(apps.enqueue_input(app, key, &[Input::Focus(true), Input::Text('n')]));
+        assert!(!apps.enqueue_input(app, SurfaceKey { epoch: 1, ..key }, &[Input::Text('f')]));
+        assert!(!apps.enqueue_input(app, key, &[Input::Text('a'); MAX_CLICKS]));
+        apps.cancel_input(app, key);
+        let state = apps.surface_mut(app).unwrap();
+        assert_eq!(state.next(false, false), Some(Input::Focus(false)));
+        state.sent(Input::Focus(false));
+        assert_eq!(state.next(false, false), None);
     }
 
     #[test]

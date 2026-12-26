@@ -1,4 +1,4 @@
-//! WYM3 envelope around bounded WYAP/2 pixel messages. Surface IDs belong to
+//! WYM3 envelope around bounded WYAP/3 pixel messages. Surface IDs belong to
 //! one process connection; a fresh connection starts at PRIMARY. IDs are
 //! never recycled within that connection. At most one auxiliary is live in
 //! this first implementation, and only the primary may request its creation.
@@ -102,7 +102,7 @@ impl SurfaceBook {
         reply.frame.validate_reply(seq, request.input, previous)?;
         if let Some(id) = reply.opened {
             if !self.allow_auxiliary || request.surface != PRIMARY || self.live.len() != 1
-                || id <= self.highest || !matches!(request.input, Input::Left(..) | Input::Right(..)) {
+                || id <= self.highest || !matches!(request.input, Input::Left(..) | Input::Right(..) | Input::Text(_) | Input::Key { pressed: true, .. }) {
                 return Err(invalid("invalid auxiliary announcement"));
             }
         }
@@ -153,7 +153,7 @@ fn serve_stream(mut reader: impl Read, mut writer: impl Write, mut draw: impl Fn
             std::mem::swap(&mut raster.previous, &mut raster.pixels);
             raster.pixels.resize(size.byte_len(), 0);
             let opened = if open && request.surface == PRIMARY && surfaces.len() == 1
-                && matches!(request.input, Input::Left(..) | Input::Right(..)) {
+                && matches!(request.input, Input::Left(..) | Input::Right(..) | Input::Text(_) | Input::Key { pressed: true, .. }) {
                 highest = highest.checked_add(1).ok_or_else(|| invalid("surface id exhausted"))?;
                 surfaces.insert(highest, Raster::default());
                 Some(highest)

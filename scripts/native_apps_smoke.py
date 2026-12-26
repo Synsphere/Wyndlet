@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise actual independent Rust children using the WYM3/WYAP/2 wire protocol.
+"""Exercise actual independent Rust children using the WYM3/WYAP/3 wire protocol.
 
 Display-free and cross-platform. Not graphical or physical-GPU evidence.
 """
@@ -20,7 +20,7 @@ SIZES = {(480, 280), (960, 560)}
 
 
 def command(seq, kind, x=0, y=0, surface=PRIMARY):
-    return ENVELOPE.pack(b'WYM3', surface, 0) + struct.pack('<4sBBHIii', b'WYAP', 2, kind, 0, seq, x, y)
+    return ENVELOPE.pack(b'WYM3', surface, 0) + struct.pack('<4sBBHIii', b'WYAP', 3, kind, 0, seq, x, y)
 
 
 def configure(seq, density=1, surface=PRIMARY):
@@ -41,7 +41,7 @@ def frames(blob, commands, allow_auxiliary=True):
             raise RuntimeError('Invalid or retired surface identity')
         offset += ENVELOPE.size
         magic, version, kind, reserved, reply_seq, w, h, x, y, rw, rh, length = HEADER.unpack_from(blob, offset)
-        if (magic, version, reserved, reply_seq) != (b'WYAP', 2, 0, seq) or (w, h) not in SIZES:
+        if (magic, version, reserved, reply_seq) != (b'WYAP', 3, 0, seq) or (w, h) not in SIZES:
             raise RuntimeError('Invalid reply header or dimensions')
         previous, size = live[surface]
         op = cmd[ENVELOPE.size + 5]
@@ -55,7 +55,8 @@ def frames(blob, commands, allow_auxiliary=True):
                 raise RuntimeError('Missing full Configure baseline')
         elif size != (w, h) or previous is None:
             raise RuntimeError('Unexpected resolution or missing baseline')
-        if opened and (not allow_auxiliary or surface != PRIMARY or len(live) != 1 or opened <= highest or op not in (4, 5)):
+        may_open = op in (4, 5, 9) or (op == 8 and bool(struct.unpack_from('<i', cmd, ENVELOPE.size + 16)[0] & 1))
+        if opened and (not allow_auxiliary or surface != PRIMARY or len(live) != 1 or opened <= highest or not may_open):
             raise RuntimeError('Invalid auxiliary announcement')
         if kind == 130:
             if (x, y, rw, rh, length) != (0, 0, 0, 0, 0):
@@ -121,7 +122,12 @@ def smoke(directory):
                          command(10, 5, 338, 256), command(11, 1, surface=2),
                          command(12, 7, surface=2), command(13, 1),
                          command(14, 4, 418, 249), configure(15, surface=3),
-                         command(16, 7, surface=3)]
+                         command(16, 7, surface=3),
+                         command(17, 11, 1), command(18, 8, 0x4f, 1), command(19, 8, 0x4f, 0),
+                         command(20, 9, ord('f')), command(21, 10, 0, -120),
+                         command(22, 8, 0x2c, 1), command(23, 8, 0x2c, 0),
+                         command(24, 9, ord('h')), configure(25, surface=4),
+                         command(26, 11, 0), command(27, 7, surface=4), command(28, 9, ord('n'))]
         results, metrics = [], []
         for proc, inputs in ((eyes, eye_commands), (mines, mine_commands)):
             data, error = proc.communicate(b''.join(inputs), timeout=20)
@@ -155,9 +161,21 @@ def smoke(directory):
             raise RuntimeError('Closing help changed the primary board')
         if mm[13]['opened'] != 3 or mm[14]['surface'] != 3 or not mm[15]['closed']:
             raise RuntimeError('Auxiliary ID was not retired and replaced')
+        if pixel(m[17], 151, 44) != (255, 223, 96, 255) or m[17] != m[18]:
+            raise RuntimeError('Physical key movement/release did not select the expected cell')
+        if pixel(m[19], 162, 51) != (255, 125, 113, 255):
+            raise RuntimeError('Committed text did not flag the selected cell')
+        if pixel(m[20], 151, 69) != (255, 223, 96, 255):
+            raise RuntimeError('Wheel did not move selection by one row')
+        if pixel(m[21], 156, 74) != (38, 51, 67, 255) or m[21] != m[22]:
+            raise RuntimeError('Space did not reveal the selected cell')
+        if mm[23]['opened'] != 4 or mm[24]['surface'] != 4 or not mm[26]['closed']:
+            raise RuntimeError('Keyboard text did not open a distinct Help surface')
+        if m[25] != m[27] or pixel(m[25], 151, 69) == (255, 223, 96, 255):
+            raise RuntimeError('Focus loss failed to clear keyboard mode or ignored input')
         return {'viewerIndependent': True, 'childPids': [eyes.pid, mines.pid],
                 'frameHashes': [[hashlib.sha256(f).hexdigest() for f in fs] for fs in results],
-                'wireUpdates': metrics, 'protocolVersion': 3,
+                'wireUpdates': metrics, 'protocolVersion': 3, 'surfaceProtocolVersion': 3,
                 'cleanEofExit': True, 'renderedDesktopQualified': False}
     finally:
         for proc in (eyes, mines):

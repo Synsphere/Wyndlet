@@ -1,6 +1,7 @@
 //! Wyndlet native desktop. Static regression fixtures and independent local
 //! native applications share the same window geometry. No Potbot/Xpra calls.
 mod acceptance;
+mod app_input;
 mod camera_view;
 mod geometry;
 mod group_markers;
@@ -223,7 +224,7 @@ fn main() {
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {
                 title: format!(
-                    "Wyndlet | {} | {:?} | Drag title • Right-drag rotate • 1–6 restore • R reset • F7 camera • F8 shadows • Shift align • Ctrl+arrows dock • Ctrl+click select • Ctrl+G group • Ctrl+T tile • F1 keyboard desk",
+                    "Wyndlet | {} | {:?} | Drag title • Right-drag rotate • 1–6 restore • R reset • F7 camera • F8 shadows • Shift align • Ctrl+arrows dock • Ctrl+click select • Ctrl+G group • Ctrl+T tile • F1 keyboard desk • F6 app input",
                     settings.name, view.target()
                 ),
                 resolution: WindowResolution::new(1440, 900),
@@ -246,6 +247,7 @@ fn main() {
         .insert_resource(Model(desktop))
         .insert_resource(demo)
         .init_resource::<native_apps::NativeApps>()
+        .init_resource::<app_input::Capture>()
         .init_resource::<Interaction>()
         .init_resource::<keyboard_desk::KeyboardDesk>()
         .insert_resource(view)
@@ -257,6 +259,7 @@ fn main() {
         .add_systems(
             Update,
             (
+                app_input::route,
                 keyboard_desk::controls,
                 interact,
                 camera_view::controls,
@@ -1253,6 +1256,7 @@ fn interact(
     buttons: Res<ButtonInput<MouseButton>>,
     keys: Res<ButtonInput<KeyCode>>,
     mut native_events: MessageReader<WindowEvent>,
+    capture: Res<app_input::Capture>,
     desk: Res<keyboard_desk::KeyboardDesk>,
     windows: Query<(Entity, &Window), With<PrimaryWindow>>,
     camera: Query<(&Camera, &GlobalTransform), With<DesktopCamera>>,
@@ -1277,7 +1281,8 @@ fn interact(
         interaction.pointer.reset(true, window.cursor_position());
         return;
     }
-    if keys.just_pressed(KeyCode::KeyR) {
+    let shortcuts = !capture.blocks_shortcuts();
+    if shortcuts && keys.just_pressed(KeyCode::KeyR) {
         model.0 = demo.initial();
         apps.reset();
         *presentation = Presentation::new(&model.0);
@@ -1285,7 +1290,7 @@ fn interact(
         interaction.pointer.reset(true, window.cursor_position());
         return;
     }
-    if keys.just_pressed(KeyCode::Tab) {
+    if shortcuts && keys.just_pressed(KeyCode::Tab) {
         model.0.cycle_focus_direction(
             keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight),
         );
@@ -1302,7 +1307,7 @@ fn interact(
         KeyCode::Digit5,
         KeyCode::Digit6,
     ]) {
-        if keys.just_pressed(key) {
+        if shortcuts && keys.just_pressed(key) {
             model.0.dispatch(id, Action::Restore);
             model.0.clear_selection();
             interaction.cancel();
@@ -1316,7 +1321,7 @@ fn interact(
             (KeyCode::KeyM, Action::Minimise),
             (KeyCode::Delete, Action::Close),
         ] {
-            if keys.just_pressed(key) {
+            if shortcuts && keys.just_pressed(key) {
                 model.0.dispatch(id, action);
                 interaction.cancel();
                 interaction.pointer.reset(true, window.cursor_position());
@@ -1324,10 +1329,10 @@ fn interact(
             }
         }
     }
-    let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
-    let align = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+    let ctrl = shortcuts && (keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight));
+    let align = shortcuts && (keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight));
     let allowed = WindowSet::from_filter(|id| presentation.window(id).interactive());
-    if interaction.grab.is_none()
+    if shortcuts && interaction.grab.is_none()
         && interaction.press.held().is_none()
         && interaction.surface_press.is_none()
     {
@@ -1438,8 +1443,8 @@ fn interact(
                         }
                     } else if hit.app.is_native()
                         && hit.part == Part::Surface
-                        && !keys.pressed(KeyCode::AltLeft)
-                        && !keys.pressed(KeyCode::AltRight)
+                        && (!shortcuts || (!keys.pressed(KeyCode::AltLeft)
+                        && !keys.pressed(KeyCode::AltRight)))
                     {
                         // Map to the displayed content quad before raising the window.
                         // The press position, not its later focused depth, owns the click.
@@ -1465,8 +1470,7 @@ fn interact(
                             }
                         }
                     } else {
-                        let lock_aspect =
-                            keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+                        let lock_aspect = align;
                         interaction.grab = begin_grab(
                             &mut model.0,
                             hit,
@@ -1569,9 +1573,11 @@ fn toggle_shadows(
     windows: Query<&Window, With<PrimaryWindow>>,
     interaction: Res<Interaction>,
     desk: Res<keyboard_desk::KeyboardDesk>,
+    capture: Res<app_input::Capture>,
     mut light: Query<&mut DirectionalLight, With<KeyLight>>,
 ) {
     if desk.blocks_scene()
+        || capture.blocks_shortcuts()
         || !keys.just_pressed(KeyCode::F8)
         || !windows.single().is_ok_and(|window| window.focused)
         || interaction.grab.is_some()

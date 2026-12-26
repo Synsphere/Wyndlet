@@ -28,3 +28,5 @@ Start with the active development plan. Design documents are not evidence of imp
 Historical plans reconstruct the initial design discussion and its assumptions, including why each was superseded. Do not overwrite history to make earlier decisions look current. Amend the active plan or add a new numbered plan when scope changes.
 
 - [Fresh-host bootstrap and recovery](bootstrap.md) — Windows and Linux launchers, prerequisite detection and verification.
+
+- [M3.4 native keyboard/text/wheel input](m3-native-input.md) — capture, wire fields, safety and acceptance.
