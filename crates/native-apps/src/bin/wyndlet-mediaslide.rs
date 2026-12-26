@@ -6,6 +6,7 @@ use wyndlet_surface::{
     spatial_ui::{self as wire, Command, Group, Node, Preview, Scene},
     spatial_controls::{Axis, ClippedRect3D, ScrollBar3D, ScrollView3D, SmoothScroll3D, SplitPane3D, VirtualStrip3D},
     spatial_graph::{self as graph, Rigid},
+    spatial_clip::{self as viewport_clip, ClipRect},
     spatial_pointer::{Kind, PointerType},
     spatial_pointer_wire::{self as pointer, PointerFrame, Request, RootInput, ScrollRegion, DeltaMode, NavigationKey},
 };
@@ -130,13 +131,14 @@ struct View {
     gallery_smooth: Option<SmoothScroll3D>,
     visible_gallery: Vec<usize>,
     scroll_tick: Option<Instant>,
+    renderer_clip: bool,
 }
 impl Default for View {
     fn default() -> Self {
         Self { tree: true, options: false, info: false, nav_hidden: false,
             stage_hidden: false, stage_full: false, size: 1, spacing: 1, sort: Sort::default(),
             tree_edge: 252, info_width: 180, gallery_offset: None, gallery_smooth: None,
-            visible_gallery: Vec::new(), scroll_tick: None }
+            visible_gallery: Vec::new(), scroll_tick: None, renderer_clip: false }
     }
 }
 #[derive(Default)]
@@ -799,7 +801,7 @@ impl Browser {
         let rel = self.directory.strip_prefix(&self.root).unwrap_or(Path::new(""));
         let location = if rel.as_os_str().is_empty() { "ROOT".to_string() } else { format!("ROOT / {}", rel.display()) };
         nodes.push(node(20,[10,path_y,848,32],&location,DARK,false,8));
-        nodes.push(node(pointer::ROOT_INPUT_NODE,[866,path_y,124,32],"WHEEL / KEYS",DARK,false,8));
+        nodes.push(node(pointer::ROOT_INPUT_NODE,[866,path_y,124,32],viewport_clip::CAPABILITY_LABEL,DARK,false,8));
         let top = path_y+40;
         let bottom = 486u16;
         let left = if tree_visible {self.view.tree_edge} else {10};
@@ -877,7 +879,7 @@ impl Browser {
                         if index>=self.entries.len() { continue; }
                         let (x,y)=if axis==Axis::Horizontal {(offset,0)} else {(lane as i32*i32::from(cell_w),offset)};
                         let rect=[i32::from(left+gap/2)+x,i32::from(gallery_top+gap/2)+y,i32::from(card_w),i32::from(card_h)];
-                        if let Some(clip)=ClippedRect3D::clip(rect,viewport) { cards.push((index,clip)); }
+                        if let Some(clip)=ClippedRect3D::clip(rect,viewport) { cards.push((index,clip,rect)); }
                     }
                 }
                 // Reserve the worst-case partial row even when only one edge
@@ -888,10 +890,14 @@ impl Browser {
                 for index in start..end {
                     let i=(index-start) as u16;
                     let rect=[left+(i%columns)*cell_w+gap/2,gallery_top+(i/columns)*cell_h+gap/2,card_w,card_h];
-                    cards.push((index,ClippedRect3D {rect,source:[0.,0.,1.,1.]}));
+                    cards.push((index,ClippedRect3D {rect,source:[0.,0.,1.,1.]},rect.map(i32::from)));
                 }
             }
-            for (i,(index,clip)) in cards.into_iter().enumerate() {
+            let renderer_clip=gallery && smooth.is_some() && self.view.renderer_clip;
+            if renderer_clip {
+                groups.extend(ClipRect::new(viewport).expect("valid gallery viewport").markers(1000).expect("gallery group ID"));
+            }
+            for (i,(index,clip,original)) in cards.into_iter().enumerate() {
                 let i=i as u16;
                 self.view.visible_gallery.push(index);
                 let entry = &self.entries[index];
@@ -908,7 +914,8 @@ impl Browser {
                 let mut card = node(100+u32::from(i),rect,&title,colour,true,depth);
                 if clip.partial() && (rect[2]<35 || rect[3]<24) { card.label.clear(); }
                 if gallery {
-                    card.preview = self.preview(index).map(|image|clip.crop_preview(image));
+                    let original_preview=self.preview(index);
+                    card.preview = if renderer_clip { None } else { original_preview.clone().map(|image|clip.crop_preview(image)) };
                     if filmstrip && !selected {
                         // Narrow cards can turn further; keep rear corners
                         // above the canvas even at maximum strip width.
@@ -918,12 +925,38 @@ impl Browser {
                     let id = 1100+u32::from(i);
                     let group=Group {id,parent:1000,pivot:[rect[0]+rect[2]/2,rect[1]+rect[3]/2,25],
                         translation:[0,0,if selected {24} else {0}],angles:[0,if selected {-6} else {0},0]};
-                    // Never publish a rotated solid that crosses the clipping
-                    // boundary. Fully contained cards retain their real pose;
-                    // edge cards use a cropped, flat solid and matching hitbox.
-                    if smooth.is_none() || (!clip.partial() && pose_inside(&card,&groups[0],&group,viewport)) {
-                        groups.push(group); card.parent=id;
-                    } else { card.yaw=0; card.elevation=if selected {20} else {3}; }
+                    // Keep the entire original card and texture when the
+                    // untrimmed geometry fits the admitted WYS2 outer volume.
+                    // The renderer clips the actual cuboid, image and lettering.
+                    // A card extending beyond that wire envelope still uses the
+                    // conservative flat fallback until signed virtual poses exist.
+                    let mut native=None;
+                    if renderer_clip && original[0]>=0 && original[1]>=0
+                        && original[0]+original[2]<=1000 && original[1]+original[3]<=560 {
+                        let original_rect=original.map(|v|v as u16);
+                        let mut candidate=card.clone();
+                        candidate.rect=original_rect;
+                        candidate.label=label(&title,wire::MAX_LABEL);
+                        candidate.preview=original_preview.clone();
+                        let original_group=Group {pivot:[original_rect[0]+original_rect[2]/2,original_rect[1]+original_rect[3]/2,25],..group};
+                        if pose_inside(&candidate,&groups[0],&original_group,[0,0,1000,560])
+                            && pose_inside(&candidate,&Group {id:0,parent:0,pivot:[0;3],translation:[0;3],angles:[0;3]},&Group {id:0,parent:0,pivot:[0;3],translation:[0;3],angles:[0;3]},[0,0,1000,560]) {
+                            // Node::validate also bounds the ungrouped rotated
+                            // box to Z <= 100, not just the composed volume.
+                            let a=f32::from(candidate.yaw).to_radians();
+                            let half=(f32::from(original_rect[2])*a.sin().abs()+f32::from(candidate.depth)*a.cos().abs())*0.5;
+                            let z=f32::from(candidate.elevation)+f32::from(candidate.depth)*0.5;
+                            if z-half>=0. && z+half<=100. {native=Some((candidate,original_group));}
+                        }
+                    }
+                    if let Some((candidate,original_group))=native {
+                        card=candidate; groups.push(original_group); card.parent=id;
+                    } else {
+                        if renderer_clip { card.preview=original_preview.map(|image|clip.crop_preview(image)); }
+                        if smooth.is_none() || (!clip.partial() && pose_inside(&card,&groups[0],&group,viewport)) {
+                            groups.push(group); card.parent=id;
+                        } else { card.yaw=0; card.elevation=if selected {20} else {3}; }
+                    }
 
                 }
                 nodes.push(card);
@@ -1059,7 +1092,12 @@ fn serve_connection(browser: &mut Browser, mut input: impl io::Read, mut output:
     let mut current: Option<Scene> = None;
     let mut held=None;
     browser.stop_scroll(); // Do not carry a timed gesture across reattachments.
-    while let Some(request) = pointer::read_request(&mut input)? {
+    browser.view.renderer_clip=false;
+    while let Some((request, clipped)) = viewport_clip::read_request(&mut input)? {
+        if clipped && !current.as_ref().is_some_and(viewport_clip::advertised) {
+            return Err(invalid("unnegotiated viewport clipping"));
+        }
+        browser.view.renderer_clip=clipped;
         let revision = if let Some(scene) = &current {
             match request {
                 Request::Activation(command) => {
@@ -1320,6 +1358,67 @@ mod tests {
         browser.root_input(RootInput::Key { key:NavigationKey::End,down:true,repeat:false,modifiers:0 },&scene);
         assert_eq!(browser.selected,Some(39));
         assert!(browser.view.gallery_smooth.is_none());
+    }
+    #[test]
+    fn renderer_clip_negotiation_resets_on_legacy_reattach() {
+        let fixture=Fixture::new();
+        for i in 0..40 { fs::create_dir(fixture.0.join(format!("folder-{i:02}"))).unwrap(); }
+        let mut browser=Browser::new(fixture.0.clone()).unwrap();
+        let mut requests=Vec::new();
+        viewport_clip::write_request(&mut requests,Request::Activation(Command::INITIAL),false).unwrap();
+        viewport_clip::write_request(&mut requests,Request::Input(pointer::InputFrame { revision:1,
+            event:RootInput::Wheel {region:ScrollRegion::Gallery,mode:DeltaMode::Pixel,delta:[0.,75.],client:[0.,0.],modifiers:0} }),true).unwrap();
+        let mut replies=Vec::new();
+        serve_connection(&mut browser,requests.as_slice(),&mut replies).unwrap();
+        let mut stream=replies.as_slice();
+        let initial=wire::read_scene(&mut stream).unwrap();
+        assert!(viewport_clip::advertised(&initial));
+        assert!(!initial.groups.iter().any(|g|viewport_clip::is_marker(g.id)));
+        let negotiated=wire::read_scene(&mut stream).unwrap();
+        assert!(negotiated.groups.iter().any(|g|viewport_clip::is_marker(g.id)));
+        assert!(browser.view.renderer_clip);
+        let mut legacy=Vec::new();
+        pointer::write_request(&mut legacy,Request::Activation(Command::INITIAL)).unwrap();
+        let mut replies=Vec::new();
+        serve_connection(&mut browser,legacy.as_slice(),&mut replies).unwrap();
+        let reattached=wire::read_scene(replies.as_slice()).unwrap();
+        assert!(!reattached.groups.iter().any(|g|viewport_clip::is_marker(g.id)));
+        assert!(!browser.view.renderer_clip);
+    }
+    #[test]
+    fn native_viewport_clipping_keeps_valid_untrimmed_card_geometry() {
+        let fixture=Fixture::new();
+        for i in 0..40 { fs::create_dir(fixture.0.join(format!("folder-{i:02}"))).unwrap(); }
+        let mut browser=Browser::new(fixture.0.clone()).unwrap();
+        browser.select(0);
+        let mut found_edge=false;
+        for mode in [Mode::Thumbnails,Mode::Slide] {
+            browser.set_mode(mode);
+            browser.view.tree=true; browser.view.info=true; browser.tilted=true;
+            browser.view.size=1;
+            let (total,visible,_)=browser.smooth_units();
+            let max=total.saturating_sub(visible) as f64;
+            for position in [0.25,0.5,0.75,1.25,1.5,1.75] {
+                browser.view.gallery_smooth=Some(SmoothScroll3D::new(position,max));
+                browser.view.renderer_clip=false;
+                let legacy=browser.scene(1); legacy.validate().unwrap();
+                assert!(!legacy.groups.iter().any(|g|viewport_clip::is_marker(g.id)));
+                browser.view.renderer_clip=true;
+                let scene=browser.scene(2); scene.validate().unwrap();
+                let clips=viewport_clip::ClipSet::from_groups(&scene.groups).unwrap();
+                assert!(!clips.is_empty());
+                assert_eq!(legacy.nodes.len(),scene.nodes.len());
+                for card in scene.nodes.iter().filter(|n|(100..=111).contains(&n.id)) {
+                    let old=legacy.nodes.iter().find(|n|n.id==card.id).unwrap();
+                    if clips.for_parent(card.parent).is_some() && card.rect!=old.rect {
+                        found_edge=true;
+                        assert!(card.rect[2]>=old.rect[2] && card.rect[3]>=old.rect[3]);
+                    }
+                }
+                assert_eq!(browser.selected,Some(0));
+            }
+        }
+        assert!(found_edge,"at least one clipped edge must retain its untrimmed geometry");
     }
     #[test]
     fn wheel_schedules_and_finishes_polling_without_changing_selection() {

@@ -123,9 +123,10 @@ fn run_child(exe: PathBuf, source: Source, endpoint: String, stop: &AtomicBool, 
     }).map_err(|e| e.to_string())?;
     let result = (|| {
         let mut next = Request::Activation(Command::INITIAL);
+        let mut clip_enabled = false;
         loop {
             if stop.load(Ordering::Acquire) { return Ok(()); }
-            pointer::write_request(&mut input, next).map_err(|e| e.to_string())?;
+            wyndlet_surface::spatial_clip::write_request(&mut input, next, clip_enabled).map_err(|e| e.to_string())?;
             let expected = next.revision().checked_add(1).ok_or("scene revision exhausted")?;
             let deadline = Instant::now() + TIMEOUT;
             let scene = loop {
@@ -138,6 +139,10 @@ fn run_child(exe: PathBuf, source: Source, endpoint: String, stop: &AtomicBool, 
                 }
             };
             if scene.revision != expected { return Err("uncorrelated spatial revision".into()); }
+            if !clip_enabled && scene.groups.iter().any(|g| wyndlet_surface::spatial_clip::is_marker(g.id)) {
+                return Err("unnegotiated viewport metadata".into());
+            }
+            clip_enabled = root_input && wyndlet_surface::spatial_clip::advertised(&scene);
             let current = scene.nodes.iter().filter(|node| {
                 if node.id == pointer::ROOT_INPUT_NODE { root_input && !node.actionable }
                 else { node.actionable || (node.id == wire::POLL_NODE && !node.actionable) }
@@ -491,11 +496,25 @@ struct RetainedNode {
     solid: Entity,
     material: Handle<StandardMaterial>,
     label: Option<Entity>,
+    label_source: Option<Handle<Mesh>>,
     preview: Option<Entity>,
+    clip: Option<wyndlet_surface::spatial_clip::ClipRect>,
     label_style: VisualKind,
     preview_style: Option<VisualKind>,
 }
 impl RetainedNode {
+    fn update_clip(&self, commands:&mut Commands, meshes:&mut Assets<Mesh>, assets:&SharedAssets, pose:Pose, layout:WindowLayout) {
+        let mut update=|entity, source:&Handle<Mesh>, kind, solid| {
+            crate::spatial_clip::apply(commands,meshes,entity,source,visual_transform(pose,kind,layout),layout,self.clip,solid);
+        };
+        update(self.solid,&assets.cube,VisualKind::Solid,true);
+        if let Some((entity,source))=self.label.zip(self.label_source.as_ref()) {
+            update(entity,source,self.label_style,false);
+        }
+        if let Some((entity,kind))=self.preview.zip(self.preview_style) {
+            update(entity,&assets.quad,kind,false);
+        }
+    }
     fn despawn(self, commands: &mut Commands) {
         commands.entity(self.solid).despawn();
         if let Some(entity) = self.label { commands.entity(entity).despawn(); }
@@ -573,7 +592,13 @@ impl RetainedScene {
         let fallback = Node { id: 1, parent: 0, actionable: false, rect: [40,180,920,140], depth: 20, elevation: 3, yaw: 0, colour: [45,63,80], label: if target.2 {"FAILED - CLOSE AND REOPEN".into()} else {"LOADING INTERFACE".into()}, preview: None };
         let nodes = scene.as_ref().map_or(std::slice::from_ref(&fallback), |s| s.nodes.as_slice());
         let previous_nodes = previous.as_ref().map(|s| s.nodes.iter().map(|n| (n.id,n)).collect::<BTreeMap<_,_>>()).unwrap_or_default();
-        self.motion = if seconds > 0.0 {
+        use wyndlet_surface::spatial_clip::ClipSet;
+        let clips=scene.as_ref().map(|s|ClipSet::from_groups(&s.groups).expect("validated viewport metadata")).unwrap_or_default();
+        let previous_clips=previous.as_ref().is_some_and(|s|s.groups.iter().any(|g|wyndlet_surface::spatial_clip::is_marker(g.id)));
+        // A moving viewport and pose must use the exact same clipping planes.
+        // Scroll snapshots already carry child-side easing; do not independently
+        // interpolate clipped geometry in the compositor.
+        self.motion = if seconds > 0.0 && clips.is_empty() && !previous_clips {
             previous.as_ref().zip(scene.as_ref()).and_then(|(from,to)| SceneMotion::between(from,to))
                 .map(|plan| ActiveMotion { plan, progress: Progress::new(seconds) })
         } else { None };
@@ -618,15 +643,17 @@ impl RetainedScene {
                 let material = materials.add(StandardMaterial { base_color: solid_colour(node), perceptual_roughness: 0.72, ..default() });
                 let solid = commands.spawn((Name::new("Spatial app solid"), Mesh3d(assets.cube.clone()), MeshMaterial3d(material.clone()), visual_transform(pose,VisualKind::Solid,layout), SpatialVisual, ChildOf(root), hit)).id();
                 self.created += 1;
-                entry.insert(RetainedNode { solid, material, label: None, preview: None, label_style: label_kind(node), preview_style: None })
+                entry.insert(RetainedNode { solid, material, label: None, label_source: None, preview: None, clip: None, label_style: label_kind(node), preview_style: None })
                 }
             };
             retained.label_style = label_kind(node);
             retained.preview_style = node.preview.as_ref().map(image_kind);
             if node.label.is_empty() {
+                retained.label_source=None;
                 if let Some(entity) = retained.label.take() { commands.entity(entity).despawn(); }
             } else if retained.label.is_none() || old.is_none_or(|n| n.label != node.label) {
                 let mesh = meshes.add(crate::geometry::lettering(&node.label, 0.01, 0.004));
+                retained.label_source=Some(mesh.clone());
                 self.label_uploads += 1;
                 if let Some(entity) = retained.label {
                     commands.entity(entity).insert(Mesh3d(mesh));
@@ -645,11 +672,18 @@ impl RetainedScene {
                     }
                 }
             } else if let Some(entity) = retained.preview.take() { commands.entity(entity).despawn(); }
+            let next_clip=clips.for_parent(node.parent);
+            let was_clipped=retained.clip.is_some();
+            retained.clip=next_clip;
+            if was_clipped || next_clip.is_some() {
+                retained.update_clip(commands,meshes,assets,pose,layout);
+            }
         }
         self.previous = scene;
     }
-    fn animate(&mut self, delta: f32, installed: bool, layout: WindowLayout, visuals: &mut Query<&mut Transform, With<SpatialVisual>>) {
+    fn animate(&mut self, delta: f32, installed: bool, layout: WindowLayout, visuals: &mut Query<&mut Transform, With<SpatialVisual>>, commands:&mut Commands, meshes:&mut Assets<Mesh>) {
         if !installed && self.motion.is_none() && self.last_layout == Some(layout) { return; }
+        let resized=self.last_layout!=Some(layout);
         self.last_layout = Some(layout);
         let mut sample = None;
         if let Some(motion) = &mut self.motion {
@@ -678,6 +712,9 @@ impl RetainedScene {
             if let Some((entity, kind)) = node.preview.zip(node.preview_style) {
                 apply(entity,visual_transform(pose,kind,layout));
             }
+            if resized && !installed && node.clip.is_some() {
+                if let Some(assets)=&self.assets { node.update_clip(commands,meshes,assets,pose,layout); }
+            }
         }
     }
 }
@@ -703,7 +740,7 @@ pub(crate) fn sync(mut commands: Commands, mut apps: ResMut<SpatialApp>, present
         app.retained.install(&mut commands,root,id,target,app.scene.clone(),layout,seconds,&mut meshes,&mut materials,&mut images);
         app.displayed = Some(target);
     }
-    app.retained.animate(time.delta_secs(),installed,layout,&mut visuals);
+    app.retained.animate(time.delta_secs(),installed,layout,&mut visuals,&mut commands,&mut meshes);
     }
 }
 

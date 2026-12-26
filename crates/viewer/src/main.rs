@@ -14,6 +14,7 @@ mod session_layout;
 mod spatial_guides;
 mod spatial_app;
 mod spatial_drag;
+mod spatial_clip;
 mod surface_scene;
 mod theme;
 
@@ -1144,11 +1145,11 @@ fn hit_at(
     model: &Desktop,
     presentation: &Presentation,
     camera: (&Camera, &GlobalTransform),
-    hits: &Query<(&Hit, &GlobalTransform)>,
+    hits: &Query<(&Hit, &GlobalTransform, Option<&spatial_clip::ClipCollider>)>,
 ) -> Option<Hit> {
     let ray = camera.0.viewport_to_world(camera.1, cursor).ok()?;
     let mut nearest: Option<(f32, Hit)> = None;
-    for (hit, global) in hits {
+    for (hit, global, clip) in hits {
         if hit.part == Part::Dock && hit.app.is_auxiliary() && model.window(hit.app).mode == Mode::Closed {
             continue;
         }
@@ -1158,7 +1159,8 @@ fn hit_at(
         let inverse = global.affine().inverse();
         let o = inverse.transform_point3(ray.origin);
         let d = inverse.transform_vector3(*ray.direction);
-        if let Some(distance) = ray_box(o.to_array(), d.to_array(), [0.5; 3]) {
+        let distance = if let Some(clip) = clip { clip.ray(o, d) } else { ray_box(o.to_array(), d.to_array(), [0.5; 3]) };
+        if let Some(distance) = distance {
             if nearest.is_none_or(|(best, _)| distance < best) {
                 nearest = Some((distance, *hit));
             }
@@ -1313,7 +1315,7 @@ fn interact(
     desk: Res<keyboard_desk::KeyboardDesk>,
     windows: Query<(Entity, &Window), With<PrimaryWindow>>,
     camera: Query<(&Camera, &GlobalTransform), With<DesktopCamera>>,
-    hits: Query<(&Hit, &GlobalTransform)>,
+    hits: Query<(&Hit, &GlobalTransform, Option<&spatial_clip::ClipCollider>)>,
     content: Query<(&WindowPiece, &GlobalTransform)>,
 ) {
     // Consume the native batch even on a shortcut or focus-loss frame; never
@@ -1561,7 +1563,7 @@ fn interact(
                 if let Some(hit) = hit_at(cursor, &model.0, &presentation, camera, &hits) {
                     if button == MouseButton::Left && matches!(hit.part, Part::Spatial { .. }) {
                         if spatial_drag::is_control(hit) {
-                            if hits.iter().find(|(candidate, _)| **candidate == hit).is_some_and(|(_, solid)| {
+                            if hits.iter().find(|(candidate, _, _)| **candidate == hit).is_some_and(|(_, solid, _)| {
                                 spatial.begin_pointer(hit, solid, camera, cursor, spatial_drag::modifiers(&keys))
                             }) { interaction.press.arm(hit); }
                         } else { interaction.press.arm(hit); }

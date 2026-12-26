@@ -95,10 +95,12 @@ impl Scene {
         if self.revision == 0 || self.nodes.is_empty() || self.nodes.len() > MAX_NODES {
             return Err(invalid("invalid spatial scene revision or node count"));
         }
+        crate::spatial_clip::ClipSet::from_groups(&self.groups)?;
         let transforms = graph::resolve(&self.groups)?;
         let mut ids = self.groups.iter().map(|group| group.id).collect::<BTreeSet<_>>();
         let mut bytes = 0;
         for node in &self.nodes {
+            if crate::spatial_clip::is_marker(node.parent) { return Err(invalid("viewport metadata cannot own nodes")); }
             if !ids.insert(node.id) { return Err(invalid("duplicate spatial node ID")); }
             bytes += node.validate()?;
             let parent = transforms.get(&node.parent).ok_or_else(|| invalid("missing spatial node parent"))?;
