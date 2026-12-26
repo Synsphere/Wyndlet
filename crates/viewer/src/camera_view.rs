@@ -278,13 +278,16 @@ pub(crate) fn controls(
     view.advance(dt);
     let axis =
         |positive, negative| (keys.pressed(positive) as i32 - keys.pressed(negative) as i32) as f32;
-    view.rotate(
-        Vec2::new(
-            axis(KeyCode::ArrowRight, KeyCode::ArrowLeft),
-            axis(KeyCode::ArrowUp, KeyCode::ArrowDown),
-        ) * dt
-            * 0.65,
-    );
+    // Ctrl+arrow belongs to spatial docking, not camera orbit.
+    if !keys.pressed(KeyCode::ControlLeft) && !keys.pressed(KeyCode::ControlRight) {
+        view.rotate(
+            Vec2::new(
+                axis(KeyCode::ArrowRight, KeyCode::ArrowLeft),
+                axis(KeyCode::ArrowUp, KeyCode::ArrowDown),
+            ) * dt
+                * 0.65,
+        );
+    }
     view.zoom(
         -scroll.delta.y.clamp(-5.0, 5.0) * 0.28
             - axis(KeyCode::Equal, KeyCode::Minus) * dt * 5.0,
@@ -303,7 +306,7 @@ pub(crate) fn controls(
         *title_state = Some(title);
         let suffix = if title.1 { " (switching)" } else { "" };
         window.title = format!(
-            "Wyndlet | {} | {:?}{} | Drag title • Right-drag rotate • 1–4 restore • R reset • F7 camera • F8 shadows",
+            "Wyndlet | {} | {:?}{} | Drag title • Right-drag rotate • 1–4 restore • R reset • F7 camera • F8 shadows • Shift align • Ctrl+arrows dock",
             settings.name, title.0, suffix
         );
     }

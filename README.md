@@ -121,6 +121,9 @@ Studio adds warm/cool directional lighting, a shadow-receiving stage, adjustable
 | Left-click window | Focus |
 | Drag lower-right plus handle | Resize width and height independently |
 | Hold Shift at start of resize | Preserve starting shell aspect ratio |
+| Shift + drag title | Snap projected shell edges/centres; show alignment guides |
+| Ctrl + arrow | Dock focused normal window in desk-plane half; same slot toggles restore |
+| Ctrl + Home | Restore pre-dock floating pose |
 | Minimise button or M | Minimise |
 | Square button or F | Maximise / restore |
 | X button or Delete | Close local view |
@@ -135,6 +138,8 @@ Studio adds warm/cool directional lighting, a shadow-receiving stage, adjustable
 Maximising temporarily hides other windows; selecting another restores the maximised one. Title-bar and dock buttons depress and activate on release over the same control; release elsewhere cancels. The dock remains usable when all demo windows are closed. See [M2 motion](docs/m2-motion.md) for the presentation/input contract.
 
 F7 changes only the camera, preserving normal poses, dimensions, focus and dock state. A short dolly-and-zoom transition preserves focal-plane scale, then switches to Bevy’s true parallel-ray orthographic projection. Each mode remembers its own orbit; zoom is shared. Camera motion pauses during a captured drag or control press; F7 during a grab is ignored. Quiet switches immediately. See [M2.6 camera modes](docs/m2-camera.md) for limitations and qualification.
+
+Spatial snapping is opt-in: hold Shift while dragging a title bar to align desk-plane shell edges and centres with nearby visible windows or the desktop bounds. Release Shift while holding the mouse to resume the raw drag. Ctrl+arrow places the focused window in a bounded desk-plane half; repeating that slot or Ctrl+Home restores its floating pose. Other windows remain where they were. See [M2.7 spatial alignment and docking](docs/m2-spatial.md).
 
 Direct drag, rotation and resizing consume ordered native pointer events. Press and release retain their own logical cursor coordinates even when a fast gesture arrives in a single update; ordinary motion is applied without waiting for an animation. The presentation queue requests a one-frame latency hint while retaining vsync. Leaving the host window or losing focus cancels capture. See [pointer responsiveness](docs/pointer-responsiveness.md) for the regression tests, evidence requirements and performance limitations.
 

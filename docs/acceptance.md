@@ -82,3 +82,10 @@ Initial source CI passed Linux compilation/tests and Windows compilation. These 
 - [ ] Move, rotate, resize and operate physical window controls in orthographic mode. Hold a title drag and press F7/orbit keys; the captured window remains attached to the pointer and the camera stays frozen. Resume any paused transition only after release. Check host resize/DPI changes and focus loss separately.
 - [ ] Review the camera Studio lane screenshots and recording (`camera-studio/`). Verify the actual projection type, intermediate camera states, rendered differences, shadows and readable application content; check that no excessive clipping, shadow jumps or final projection pop impair usability.
 - [ ] Measure frame timing and first-motion responsiveness on a real GPU. The finite dolly approximation is not a mathematically continuous morph for all depths; see [M2.6 camera modes](m2-camera.md). A source test or CPU software capture is not hardware qualification.
+
+## M2.7 spatial alignment and docking
+
+- [ ] Free title drag remains unsnapped and responsive; Shift during drag aligns nearby edges/centres, including resized and rotated shell footprints. Release Shift while still dragging to resume the raw pose; hold Shift until mouse-up to commit the snapped position. No guide persists after release, cancellation, reset or focus loss.
+- [ ] Ctrl+arrows place the focused settled normal window in the corresponding desk-plane half, respect dimension constraints and leave other windows and camera orbit unchanged. Verify repeat-slot toggle, Ctrl+Home, minimise/restore, maximise/restore, and direct manipulation after docking.
+- [ ] Confirm guides are visible in actual rendered captures, do not intercept input or cast shadows, and are comprehensible with both camera projections. Inspect the required spatial preview screenshot sequence and preferred MP4. The initial automated fixture uses a straight-on orthographic projection; perspective readability requires additional review.
+- [ ] See [M2.7 spatial design and evidence](m2-spatial.md). A source test or a guide trace alone does not satisfy the UI evidence requirement.

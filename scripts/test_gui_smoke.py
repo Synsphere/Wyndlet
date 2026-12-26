@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from PIL import Image, ImageDraw
 
-from gui_smoke import DesktopSmoke, binary_sha256, changed_pixels, check_camera_switch, check_unlit_content, content_present, content_region
+from gui_smoke import DesktopSmoke, binary_sha256, changed_pixels, check_camera_switch, check_dock_slot, projected_shell_bounds, check_unlit_content, content_present, content_region
 
 
 class SmokeEvidenceTests(unittest.TestCase):
@@ -58,6 +58,19 @@ class SmokeEvidenceTests(unittest.TestCase):
         ):
             with self.assertRaises(RuntimeError):
                 check_camera_switch(before, dict(after, **change), 'Orthographic')
+
+    def test_spatial_bounds_and_docking_reject_wrong_region(self):
+        left, right, bottom, top = projected_shell_bounds([0., 0., 0., 0., 1., 1.])
+        self.assertAlmostEqual(left, -2.24)
+        self.assertAlmostEqual(right, 2.24)
+        self.assertAlmostEqual(top, 1.46)
+        self.assertAlmostEqual(bottom, -1.46)
+        window = {'pose': [-2.65, .8, 0., 0., 1., 1.], 'mode': 'Normal', 'dockSlot': 'Left'}
+        check_dock_slot({'windows': [window]}, 0, 'Left')
+        with self.assertRaises(RuntimeError):
+            check_dock_slot({'windows': [dict(window, dockSlot='Right')]}, 0, 'Right')
+        with self.assertRaises(RuntimeError):
+            check_dock_slot({'windows': [dict(window, pose=[-2.65, .8, .1, 0., 1., 1.])]}, 0, 'Left')
 
     def test_binary_evidence_digest(self):
         with tempfile.TemporaryDirectory() as folder:

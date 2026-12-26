@@ -13,6 +13,7 @@ Start with the active development plan. Design documents are not evidence of imp
 | [M2.4 themes](m2-themes.md) | Local manifest, geometry/material/motion configuration; draft until actual visual evidence |
 | [M2.5 lighting](m2-lighting.md) | Studio lighting, shadows, clearcoat and environment reflections; draft pending evidence |
 | [M2.6 camera modes](m2-camera.md) | Native perspective/orthographic projections, capture-safe transitions; draft pending evidence |
+| [M2.7 spatial alignment and docking](m2-spatial.md) | Modifier-driven alignment guides, bounded slots and restore; draft pending evidence |
 | [Pointer responsiveness](pointer-responsiveness.md) | Ordered native input, rapid drag regression and latency measurement boundaries |
 | [Milestone 1 acceptance](acceptance.md) | Source and real-device tests, evidence requirements |
 | [Repository practices](repository-practices.md) | Potbot-derived portable engineering fixes |

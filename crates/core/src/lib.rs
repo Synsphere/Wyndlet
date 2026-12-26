@@ -2,6 +2,9 @@
 
 pub mod motion;
 pub mod nine_slice;
+pub mod spatial;
+
+use spatial::DockSlot;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AppId {
@@ -213,6 +216,8 @@ pub struct Desktop {
     /// Back to front. A fixed-size order prevents unbounded depth accumulation.
     order: [AppId; 4],
     focused: Option<AppId>,
+    // A docked window retains its original floating pose across slot changes.
+    docking: [Option<(DockSlot, Pose)>; 4],
 }
 impl Default for Desktop {
     fn default() -> Self {
@@ -231,6 +236,7 @@ impl Default for Desktop {
             windows,
             order: AppId::ALL,
             focused: Some(AppId::Notes),
+            docking: [None; 4],
         }
     }
 }
@@ -284,9 +290,42 @@ impl Desktop {
     }
     pub fn set_pose(&mut self, id: AppId, pose: Pose) {
         if self.window(id).mode == Mode::Normal {
-            self.windows[id.index()].pose = pose.constrained();
+            let pose = pose.constrained();
+            if self.windows[id.index()].pose != pose {
+                self.windows[id.index()].pose = pose;
+                self.docking[id.index()] = None;
+            }
         }
     }
+    /// Dock only a normal, visible window. Repeating the same slot restores
+    /// the saved floating pose. Changing slots never overwrites that pose.
+    pub fn dock(&mut self, id: AppId, slot: DockSlot) {
+        if self.window(id).mode != Mode::Normal || !self.presented(id) {
+            return;
+        }
+        if self.docked_slot(id) == Some(slot) {
+            self.undock(id);
+            return;
+        }
+        let original = self.docking[id.index()]
+            .map_or(self.window(id).pose, |(_, pose)| pose);
+        self.docking[id.index()] = Some((slot, original));
+        self.windows[id.index()].pose = slot.pose();
+        self.focus(id);
+    }
+
+    pub fn undock(&mut self, id: AppId) {
+        if self.window(id).mode == Mode::Normal && self.presented(id) {
+            if let Some((_, original)) = self.docking[id.index()].take() {
+                self.windows[id.index()].pose = original;
+            }
+        }
+    }
+
+    pub fn docked_slot(&self, id: AppId) -> Option<DockSlot> {
+        self.docking[id.index()].map(|(slot, _)| slot)
+    }
+
     fn focus(&mut self, id: AppId) {
         if !self.window(id).mode.visible() {
             return;
@@ -399,6 +438,47 @@ pub fn surface_pixel(local_x: f32, local_y: f32, width: u32, height: u32) -> Opt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn docking_restores_original_and_survives_visibility_changes() {
+        let mut d = Desktop::default();
+        let app = AppId::Notes;
+        let original = d.window(app).pose;
+        d.dock(app, DockSlot::Left);
+        assert_eq!(d.docked_slot(app), Some(DockSlot::Left));
+        d.dock(app, DockSlot::Right);
+        d.dispatch(app, Action::Minimise);
+        d.dispatch(app, Action::Restore);
+        d.dispatch(app, Action::ToggleMaximise);
+        d.dispatch(app, Action::ToggleMaximise);
+        assert_eq!(d.window(app).pose, DockSlot::Right.pose());
+        d.dock(app, DockSlot::Right);
+        assert_eq!(d.window(app).pose, original);
+        assert_eq!(d.docked_slot(app), None);
+    }
+
+    #[test]
+    fn manual_manipulation_clears_docking_but_click_does_not() {
+        let mut d = Desktop::default();
+        let app = AppId::Notes;
+        let other = d.window(AppId::Terminal);
+        d.dock(app, DockSlot::Left);
+        let pose = d.window(app).pose;
+        d.set_pose(app, pose);
+        assert_eq!(d.docked_slot(app), Some(DockSlot::Left));
+        d.set_pose(
+            app,
+            Pose {
+                x: pose.x + 0.2,
+                ..pose
+            },
+        );
+        assert_eq!(d.docked_slot(app), None);
+        d.undock(app);
+        assert_eq!(d.window(app).pose.x, pose.x + 0.2);
+        assert_eq!(d.window(AppId::Terminal), other);
+    }
+
     #[test]
     fn minimise_close_and_reopen_preserve_layout() {
         let mut desktop = Desktop::default();

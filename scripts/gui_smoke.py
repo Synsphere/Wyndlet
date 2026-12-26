@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -34,6 +35,29 @@ def check_camera_switch(before, after, expected):
         raise RuntimeError('Camera switch unexpectedly changed shared zoom')
     if before['keyShadows'] != after['keyShadows']:
         raise RuntimeError('Camera switch unexpectedly disabled or enabled shadows')
+
+
+def projected_shell_bounds(pose):
+    """Independent desk-plane rectangle projection for the spatial smoke."""
+    x, y, yaw, pitch, width, height = pose
+    corners = [(x + math.cos(yaw) * u + math.sin(yaw) * math.sin(pitch) * v,
+                y + math.cos(pitch) * v)
+               for u in (-2.24, -2.24 + 4.48 * width)
+               for v in (1.46 - 2.92 * height, 1.46)]
+    return (min(p[0] for p in corners), max(p[0] for p in corners),
+            min(p[1] for p in corners), max(p[1] for p in corners))
+
+
+def check_dock_slot(trace, app, slot):
+    window = state_of(trace, app)
+    if window['dockSlot'] != slot or window['mode'] != 'Normal':
+        raise RuntimeError(f'Window {app} did not dock in {slot}')
+    pose = window['pose']
+    left, right, bottom, top = projected_shell_bounds(pose)
+    if pose[2:4] != [0.0, 0.0] or not (-4.901 <= left < right <= 4.901 and -3.001 <= bottom < top <= 3.201):
+        raise RuntimeError('Docked shell outside the desk region or still rotated')
+    if not {'Left': right < 0, 'Right': left > 0, 'Top': bottom > .1, 'Bottom': top < .1}[slot]:
+        raise RuntimeError(f'Docked shell is not inside the {slot} half')
 
 
 def content_region(trace, app):
@@ -508,6 +532,79 @@ class DesktopSmoke:
                   t['windows'] == initial['windows'] and t['focused'] == initial['focused'])
         self.screenshot('09-camera-reset', regions=regions)
 
+    def spatial_preview(self):
+        self.initial_desktop()
+        ortho = self.switch_camera('Orthographic')
+        initial = self.screenshot('01-spatial-baseline')
+        app = 3  # Initially focused Notes, near the right desk edge.
+        x, y = self.position(app, 'Title')
+        self.move((x, y))
+        self.command('keydown', 'Shift_L')
+        self.command('mousedown', 1)
+        try:
+            self.wait('alignment grab', lambda t: t['grabbed'] == app)
+            self.move((x + 12, y))
+            snapped = self.wait('right desk guide', lambda t: t['grabbed'] == app and
+                                t['snapGuides'][0] is not None and
+                                abs(t['snapGuides'][0][0] - 4.9) < .001)
+            if abs(projected_shell_bounds(state_of(snapped, app)['pose'])[1] - 4.9) > .002:
+                raise RuntimeError('Guide reported a snap without aligning the shell')
+            guide_screen = self.screenshot('02-snap-guide-active', initial, min_change=.00015)
+            self.command('keyup', 'Shift_L')
+            raw = self.wait('free drag while still held', lambda t: t['grabbed'] == app and
+                            t['snapGuides'] == [None, None] and
+                            abs(state_of(t, app)['pose'][0] - state_of(snapped, app)['pose'][0]) > .005)
+            self.screenshot('03-snap-modifier-released', guide_screen, min_change=.0001)
+            self.command('keydown', 'Shift_L')
+            self.wait('re-engaged guide', lambda t: t['grabbed'] == app and t['snapGuides'][0] is not None)
+        finally:
+            try:
+                self.command('mouseup', 1)
+                self.wait('release commits snap and clears guides', lambda t: t['grabbed'] == -1 and
+                          t['snapGuides'] == [None, None])
+            finally:
+                self.command('keyup', 'Shift_L')
+        floating = self.state()
+        saved = state_of(floating, app)['pose']
+        if abs(projected_shell_bounds(saved)[1] - 4.9) > .002:
+            raise RuntimeError('Releasing mouse discarded the snapped placement')
+        released = self.screenshot('04-snap-committed', guide_screen, min_change=.0001)
+
+        def dock_key(key):
+            self.command('keydown', 'Control_L')
+            try:
+                self.key(key)
+            finally:
+                self.command('keyup', 'Control_L')
+
+        for key, slot in [('Left', 'Left'), ('Right', 'Right'), ('Up', 'Top'), ('Down', 'Bottom')]:
+            dock_key(key)
+            docked = self.wait(f'{slot} dock', lambda t: state_of(t, app)['dockSlot'] == slot)
+            check_dock_slot(docked, app, slot)
+            if docked['cameraOrbit'] != ortho['cameraOrbit'] or docked['cameraMode'] != 'Orthographic':
+                raise RuntimeError('Dock shortcut moved the camera')
+            if any(state_of(docked, i) != state_of(floating, i) for i in range(4) if i != app):
+                raise RuntimeError('Docking one window changed a different window')
+            released = self.screenshot(f'05-dock-{slot.lower()}', released)
+        dock_key('Home')
+        restored = self.wait('original undocked pose restored', lambda t: state_of(t, app)['dockSlot'] is None and
+                             state_of(t, app)['pose'] == saved)
+        restored_screen = self.screenshot('06-undocked', released)
+        # Same-slot toggle, minimisation and restoration preserve the saved
+        # floating pose. All operations go through the real X11 input path.
+        dock_key('Left')
+        self.wait('dock left again', lambda t: state_of(t, app)['dockSlot'] == 'Left')
+        self.key('m')
+        self.wait('minimised docked window', lambda t: t['settled'] and state_of(t, app)['mode'] == 'Minimised')
+        self.key('4')
+        self.wait('restored docked window', lambda t: t['settled'] and state_of(t, app)['mode'] == 'Normal' and
+                  state_of(t, app)['dockSlot'] == 'Left')
+        self.screenshot('07-dock-restored', restored_screen)
+        dock_key('Left')
+        self.wait('same slot toggles back to original pose', lambda t: state_of(t, app)['dockSlot'] is None and
+                  state_of(t, app)['pose'] == saved)
+        self.screenshot('08-floating-restored')
+
     def lighting_preview(self):
         initial, regions = self.initial_desktop()
         if not initial['keyShadows']:
@@ -561,13 +658,14 @@ def main():
     previews = parser.add_mutually_exclusive_group()
     previews.add_argument('--lighting-preview', action='store_true', help='Compare a shadow-enabled theme with its own shadow map disabled')
     previews.add_argument('--camera-preview', action='store_true', help='Exercise both native camera projections on an isolated desktop')
+    previews.add_argument('--spatial-preview', action='store_true', help='Exercise alignment guides and docking on an isolated desktop')
     args = parser.parse_args()
     if args.lighting_preview:
         if not args.theme or args.preview_baseline:
             parser.error('--lighting-preview requires --theme and forbids --preview-baseline')
-    elif args.camera_preview:
+    elif args.camera_preview or args.spatial_preview:
         if args.preview_baseline:
-            parser.error('--camera-preview forbids --preview-baseline')
+            parser.error('Camera/spatial previews forbid --preview-baseline')
     elif bool(args.theme) != bool(args.preview_baseline):
         parser.error('--theme and --preview-baseline must be used together')
     if os.name != 'posix' or not os.environ.get('DISPLAY'):
@@ -584,6 +682,8 @@ def main():
             run.lighting_preview()
         elif args.camera_preview:
             run.camera_preview()
+        elif args.spatial_preview:
+            run.spatial_preview()
         elif theme is not None:
             run.theme_preview(theme, baseline)
         else:
@@ -598,6 +698,7 @@ def main():
             'recording': run.recording,
             'lightingPreview': args.lighting_preview,
             'cameraPreview': args.camera_preview,
+            'spatialPreview': args.spatial_preview,
             'cameraTransitionsObserved': sorted(run.camera_motion_seen),
             'ciSourceCommit': os.environ.get('GITHUB_SHA'),
             'binarySha256': digest, 'requestedBackend': 'vulkan',

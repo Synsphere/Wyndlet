@@ -50,8 +50,12 @@ pub(crate) fn trace_scene(
         let state = model.0.window(id);
         let pose = state.pose;
         let visual = presentation.window(id);
+        let dock = model
+            .0
+            .docked_slot(id)
+            .map_or_else(|| "null".to_owned(), |slot| format!("\"{slot:?}\""));
         states.push(format!(
-            "{{\"id\":{},\"mode\":\"{:?}\",\"presented\":{},\"animating\":{},\"drawn\":{},\"visualScale\":{:.5},\"pose\":[{:.5},{:.5},{:.5},{:.5},{:.5},{:.5}]}}",
+            "{{\"id\":{},\"mode\":\"{:?}\",\"dockSlot\":{dock},\"presented\":{},\"animating\":{},\"drawn\":{},\"visualScale\":{:.5},\"pose\":[{:.5},{:.5},{:.5},{:.5},{:.5},{:.5}]}}",
             id.index(), state.mode, model.0.presented(id), visual.animating(), visual.drawn(), visual.current.transform.scale.x, pose.x, pose.y, pose.yaw, pose.pitch, pose.width_scale, pose.height_scale,
         ));
         for part in [
@@ -114,9 +118,17 @@ pub(crate) fn trace_scene(
         Projection::Orthographic(_) => "Orthographic",
         Projection::Custom(_) => "Custom",
     };
+    let guide_value = |guide: Option<wyndlet_core::spatial::Guide>| {
+        guide.map_or_else(
+            || "null".to_owned(),
+            |g| format!("[{:.5},{:.5},{:.5}]", g.coordinate, g.start, g.end),
+        )
+    };
+    let guide_x = guide_value(interaction.guides.x);
+    let guide_y = guide_value(interaction.guides.y);
     let orbit = view.orbit();
     let line = format!(
-        "{{\"focused\":{focused},\"grabbed\":{grabbed},\"pressed\":{pressed},\"hovered\":{hovered},\"depression\":{depression:.5},\"settled\":{settled},\"keyShadows\":{shadows},\"cameraMode\":\"{mode}\",\"cameraTarget\":\"{:?}\",\"cameraTransition\":{},\"cameraFlatten\":{:.5},\"cameraOrbit\":[{:.5},{:.5}],\"cameraZoom\":{:.5},\"windowFocused\":{},\"windows\":[{}],\"points\":{{{}}}}}",
+        "{{\"focused\":{focused},\"grabbed\":{grabbed},\"snapGuides\":[{guide_x},{guide_y}],\"pressed\":{pressed},\"hovered\":{hovered},\"depression\":{depression:.5},\"settled\":{settled},\"keyShadows\":{shadows},\"cameraMode\":\"{mode}\",\"cameraTarget\":\"{:?}\",\"cameraTransition\":{},\"cameraFlatten\":{:.5},\"cameraOrbit\":[{:.5},{:.5}],\"cameraZoom\":{:.5},\"windowFocused\":{},\"windows\":[{}],\"points\":{{{}}}}}",
         view.target(),
         view.transitioning(),
         view.flatten(),

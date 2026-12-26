@@ -5,6 +5,7 @@ mod camera_view;
 mod geometry;
 mod pointer;
 mod presentation;
+mod spatial_guides;
 mod theme;
 
 use bevy::{
@@ -23,6 +24,7 @@ use presentation::{Feedback, Presentation};
 use theme::{GeometrySettings, MaterialSettings, PreparedChrome, ThemeConfig};
 use wyndlet_core::motion::ClickCapture;
 use wyndlet_core::nine_slice::NineSlice;
+use wyndlet_core::spatial::{self, DockSlot, Guides};
 use wyndlet_core::{Action, AppId, Desktop, Mode, Pose, WindowLayout, ray_box};
 
 #[derive(Resource, Default)]
@@ -127,12 +129,14 @@ struct Interaction {
     hovered: Option<Hit>,
     press: ClickCapture<Hit>,
     pointer: PointerTimeline,
+    guides: Guides,
 }
 impl Interaction {
     fn cancel(&mut self) {
         self.grab = None;
         self.hovered = None;
         self.press.cancel();
+        self.guides = Guides::default();
     }
 }
 #[derive(Resource)]
@@ -185,7 +189,7 @@ fn main() {
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {
                 title: format!(
-                    "Wyndlet | {} | Perspective | Drag title • Right-drag rotate • 1–4 restore • R reset • F7 camera • F8 shadows",
+                    "Wyndlet | {} | Perspective | Drag title • Right-drag rotate • 1–4 restore • R reset • F7 camera • F8 shadows • Shift align • Ctrl+arrows dock",
                     settings.name
                 ),
                 resolution: WindowResolution::new(1440, 900),
@@ -211,7 +215,7 @@ fn main() {
         .init_resource::<Presentation>()
         .init_resource::<Feedback>()
         .insert_resource(acceptance::Trace::from_args())
-        .add_systems(Startup, setup)
+        .add_systems(Startup, (setup, spatial_guides::setup))
         .add_systems(
             Update,
             (
@@ -225,6 +229,7 @@ fn main() {
                 sync_dock,
                 sync_chrome,
                 style_scene,
+                spatial_guides::sync,
             )
                 .chain(),
         )
@@ -1103,15 +1108,33 @@ fn drag_pose(grab: Grab, cursor: Vec2, origin: Vec3, dir: Vec3) -> Pose {
 
 fn update_grab(
     model: &mut Desktop,
+    presentation: &Presentation,
     grab: Grab,
     cursor: Vec2,
     camera: (&Camera, &GlobalTransform),
-) {
+    align: bool,
+) -> Guides {
     if model.presented(grab.app) && model.window(grab.app).mode == Mode::Normal {
         if let Ok(ray) = camera.0.viewport_to_world(camera.1, cursor) {
-            model.set_pose(grab.app, drag_pose(grab, cursor, ray.origin, *ray.direction));
+            let raw = drag_pose(grab, cursor, ray.origin, *ray.direction);
+            if align && matches!(grab.kind, GrabKind::Move { .. }) && cursor != grab.cursor {
+                let neighbours = AppId::ALL
+                    .into_iter()
+                    .filter(|&id| {
+                        id != grab.app
+                            && model.presented(id)
+                            && model.window(id).mode == Mode::Normal
+                            && presentation.window(id).interactive()
+                    })
+                    .map(|id| (id, model.window(id).pose));
+                let (pose, guides) = spatial::align(raw, neighbours);
+                model.set_pose(grab.app, pose);
+                return guides;
+            }
+            model.set_pose(grab.app, raw);
         }
     }
+    Guides::default()
 }
 
 fn interact(
@@ -1178,6 +1201,37 @@ fn interact(
             }
         }
     }
+    let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
+    let align = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+    // Dock shortcuts only affect a settled normal window; never steal capture.
+    if ctrl && interaction.grab.is_none() && interaction.press.held().is_none() {
+        if let Some(id) = model
+            .0
+            .focused()
+            .filter(|&id| presentation.window(id).interactive())
+        {
+            let slot = [
+                (KeyCode::ArrowLeft, DockSlot::Left),
+                (KeyCode::ArrowRight, DockSlot::Right),
+                (KeyCode::ArrowUp, DockSlot::Top),
+                (KeyCode::ArrowDown, DockSlot::Bottom),
+            ]
+            .into_iter()
+            .find_map(|(key, slot)| keys.just_pressed(key).then_some(slot));
+            if let Some(slot) = slot {
+                model.0.dock(id, slot);
+                interaction.cancel();
+                interaction.pointer.reset(true, window.cursor_position());
+                return;
+            }
+            if keys.just_pressed(KeyCode::Home) {
+                model.0.undock(id);
+                interaction.cancel();
+                interaction.pointer.reset(true, window.cursor_position());
+                return;
+            }
+        }
+    }
     if interaction.grab.is_some_and(|grab| {
         !model.0.presented(grab.app) || model.0.window(grab.app).mode != Mode::Normal
     }) {
@@ -1222,9 +1276,10 @@ fn interact(
                     // Apply the final sample before relinquishing capture, even
                     // if down, motion and up all arrived in this update.
                     if let Some(cursor) = cursor {
-                        update_grab(&mut model.0, grab, cursor, camera);
+                        update_grab(&mut model.0, &presentation, grab, cursor, camera, align);
                     }
                     interaction.grab = None;
+                    interaction.guides = Guides::default();
                 } else if button == MouseButton::Left && interaction.press.held().is_some() {
                     let over = cursor.and_then(|cursor| {
                         hit_at(cursor, &model.0, &presentation, camera, &hits)
@@ -1243,13 +1298,23 @@ fn interact(
     if let Some(grab) = interaction.grab {
         if buttons.pressed(grab.button) {
             if let Some(cursor) = interaction.pointer.cursor() {
-                update_grab(&mut model.0, grab, cursor, camera);
+                interaction.guides = update_grab(
+                    &mut model.0,
+                    &presentation,
+                    grab,
+                    cursor,
+                    camera,
+                    align,
+                );
+            } else {
+                interaction.guides = Guides::default();
             }
             interaction.hovered = None;
             return;
         }
         interaction.grab = None;
     }
+    interaction.guides = Guides::default();
     if !buttons.pressed(MouseButton::Left) {
         interaction.press.cancel();
     }
