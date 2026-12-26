@@ -9,12 +9,16 @@ use bevy::{
     asset::RenderAssetUsages,
     image::{CompressedImageFormats, ImageSampler, ImageType},
     input::mouse::AccumulatedMouseScroll,
+    light::{
+        CascadeShadowConfigBuilder, DirectionalLightShadowMap, EnvironmentMapLight, NotShadowCaster,
+        NotShadowReceiver,
+    },
     prelude::*,
     window::{PrimaryWindow, WindowResolution},
 };
 use presentation::{Feedback, Presentation};
-use wyndlet_core::motion::ClickCapture;
 use theme::{GeometrySettings, MaterialSettings, PreparedChrome, ThemeConfig};
+use wyndlet_core::motion::ClickCapture;
 use wyndlet_core::nine_slice::NineSlice;
 use wyndlet_core::{Action, AppId, Desktop, Mode, Pose, WindowLayout, ray_box};
 
@@ -47,6 +51,8 @@ struct SlicedChrome {
 }
 #[derive(Component)]
 struct DesktopCamera;
+#[derive(Component)]
+struct KeyLight;
 #[derive(Component)]
 struct DockPiece {
     app: AppId,
@@ -190,7 +196,7 @@ fn main() {
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {
                 title: format!(
-                    "Wyndlet | {} | Drag title • Right-drag rotate • 1–4 restore • R reset",
+                    "Wyndlet | {} | Drag title • Right-drag rotate • 1–4 restore • R reset • F8 shadows",
                     settings.name
                 ),
                 resolution: WindowResolution::new(1440, 900),
@@ -202,6 +208,9 @@ fn main() {
         .insert_resource(GlobalAmbientLight {
             brightness: settings.lighting.ambient,
             ..default()
+        })
+        .insert_resource(DirectionalLightShadowMap {
+            size: settings.lighting.shadow_map_size,
         })
         .insert_resource(settings)
         .insert_resource(loaded.chrome)
@@ -217,6 +226,7 @@ fn main() {
             (
                 interact,
                 camera_controls,
+                toggle_shadows,
                 presentation::animate_windows,
                 presentation::animate_controls,
                 sync_scene,
@@ -246,6 +256,9 @@ fn colour(
         unlit,
         perceptual_roughness: settings.roughness,
         metallic: settings.metallic,
+        reflectance: settings.reflectance,
+        clearcoat: settings.clearcoat,
+        clearcoat_perceptual_roughness: settings.clearcoat_roughness,
         ..default()
     })
 }
@@ -308,6 +321,8 @@ fn label(
     commands
         .spawn((
             Name::new(name),
+            NotShadowCaster,
+            NotShadowReceiver,
             Mesh3d(meshes.add(geometry::lettering(text, pixel, 0.028))),
             MeshMaterial3d(material.clone()),
             Transform::from_translation(pos),
@@ -328,25 +343,55 @@ fn setup(
     let p = &settings.palette;
     let geometry = &settings.geometry;
     let surface_material = settings.material;
+    let camera = commands
+        .spawn((
+            Camera3d::default(),
+            DesktopCamera,
+            Transform::from_xyz(0., 0.5, 12.8).looking_at(Vec3::ZERO, Vec3::Y),
+        ))
+        .id();
+    if let Some(environment) = settings.lighting.environment {
+        // A small static environment probe: genuine image-based highlights,
+        // not reflections of other live windows or a screen capture.
+        let light = EnvironmentMapLight::hemispherical_gradient(
+            &mut images,
+            theme_colour(environment.top_colour),
+            theme_colour(environment.horizon_colour),
+            theme_colour(environment.bottom_colour),
+        )
+        .with_intensity(environment.intensity);
+        commands.entity(camera).insert(light);
+    }
     commands.spawn((
-        Camera3d::default(),
-        DesktopCamera,
-        Transform::from_xyz(0., 0.5, 12.8).looking_at(Vec3::ZERO, Vec3::Y),
-    ));
-    commands.spawn((
+        Name::new("Desktop key light"),
+        KeyLight,
         DirectionalLight {
             illuminance: settings.lighting.key_lux,
+            color: theme_colour(settings.lighting.key_colour),
+            shadow_maps_enabled: settings.lighting.key_shadows,
             ..default()
         },
-        Transform::from_xyz(-4., 7., 8.).looking_at(Vec3::ZERO, Vec3::Y),
+        // The desktop is shallow and the camera's orbit radius is bounded.
+        // One cascade avoids unnecessary shadow passes for distant scenery.
+        CascadeShadowConfigBuilder {
+            num_cascades: 1,
+            maximum_distance: 32.0,
+            ..default()
+        }
+        .build(),
+        Transform::from_translation(Vec3::from_array(settings.lighting.key_position))
+            .looking_at(Vec3::ZERO, Vec3::Y),
     ));
     commands.spawn((
+        Name::new("Desktop fill light"),
         DirectionalLight {
             illuminance: settings.lighting.fill_lux,
             color: theme_colour(settings.lighting.fill_colour),
+            shadow_maps_enabled: false,
             ..default()
         },
-        Transform::from_xyz(5., -2., 2.).looking_at(Vec3::ZERO, Vec3::Y),
+        Transform::from_translation(Vec3::from_array(settings.lighting.fill_position))
+            .looking_at(Vec3::ZERO, Vec3::Y),
     ));
     let cube = meshes.add(Cuboid::new(1., 1., 1.));
     let quad = meshes.add(Rectangle::new(1., 1.));
@@ -357,31 +402,56 @@ fn setup(
     let title_slice = title.slice;
     let body_image = images.add(body.image);
     let title_image = images.add(title.image);
-    let chrome_material = |materials: &mut Assets<StandardMaterial>,
-                           tint: [f32; 3],
-                           texture: &Handle<Image>| {
-        materials.add(StandardMaterial {
-            base_color: theme_colour(tint),
-            base_color_texture: Some(texture.clone()),
-            perceptual_roughness: surface_material.roughness,
-            metallic: surface_material.metallic,
-            ..default()
-        })
-    };
+    let chrome_material =
+        |materials: &mut Assets<StandardMaterial>, tint: [f32; 3], texture: &Handle<Image>| {
+            materials.add(StandardMaterial {
+                base_color: theme_colour(tint),
+                base_color_texture: Some(texture.clone()),
+                perceptual_roughness: surface_material.roughness,
+                metallic: surface_material.metallic,
+                reflectance: surface_material.reflectance,
+                clearcoat: surface_material.clearcoat,
+                clearcoat_perceptual_roughness: surface_material.clearcoat_roughness,
+                ..default()
+            })
+        };
     let window_frame = chrome_material(&mut materials, p.body, &body_image);
     let bezel = colour(&mut materials, p.bezel, false, surface_material);
     let white = colour(&mut materials, p.lettering, true, surface_material);
     let button = colour(&mut materials, p.button, false, surface_material);
     let close = colour(&mut materials, p.close, false, surface_material);
-    let title_active = p.accents.map(|c| chrome_material(&mut materials, c, &title_image));
+    let title_active = p
+        .accents
+        .map(|c| chrome_material(&mut materials, c, &title_image));
     let title_idle = p.accents.map(|c| {
-        chrome_material(&mut materials, c.map(|v| v * p.idle_title_factor), &title_image)
+        chrome_material(
+            &mut materials,
+            c.map(|v| v * p.idle_title_factor),
+            &title_image,
+        )
     });
     let dock_active = colour(&mut materials, p.dock_active, false, surface_material);
     let dock_idle = colour(&mut materials, p.dock_idle, false, surface_material);
     let dock_hidden = colour(&mut materials, p.dock_hidden, false, surface_material);
     let dock_closed = colour(&mut materials, p.dock_closed, false, surface_material);
 
+    // The optional matte stage receives actual shadows behind the 3D windows.
+    // It is not pickable and never casts shadows onto the application content.
+    if let Some(stage_colour) = settings.lighting.stage_colour {
+        commands.spawn((
+            Name::new("Shadow receiving stage"),
+            NotShadowCaster,
+            Mesh3d(quad.clone()),
+            MeshMaterial3d(materials.add(StandardMaterial {
+                base_color: theme_colour(stage_colour),
+                perceptual_roughness: 1.0,
+                metallic: 0.0,
+                reflectance: 0.0,
+                ..default()
+            })),
+            Transform::from_xyz(0.0, 0.0, -3.55).with_scale(Vec3::new(36.0, 24.0, 1.0)),
+        ));
+    }
     // The backdrop is genuine geometry, not a desktop screenshot.
     let grid = colour(&mut materials, p.grid, true, surface_material);
     let backdrop = commands
@@ -392,7 +462,7 @@ fn setup(
         ))
         .id();
     for i in -9..=9 {
-        box_part(
+        let line = box_part(
             &mut commands,
             backdrop,
             &cube,
@@ -402,9 +472,10 @@ fn setup(
             Vec3::new(0.012, 12., 0.012),
             None,
         );
+        commands.entity(line).insert((NotShadowCaster, NotShadowReceiver));
     }
     for i in -6..=6 {
-        box_part(
+        let line = box_part(
             &mut commands,
             backdrop,
             &cube,
@@ -414,6 +485,7 @@ fn setup(
             Vec3::new(18., 0.012, 0.012),
             None,
         );
+        commands.entity(line).insert((NotShadowCaster, NotShadowReceiver));
     }
 
     for id in AppId::ALL {
@@ -459,7 +531,14 @@ fn setup(
             Vec3::ONE,
             hit(Part::Surface),
         );
-        register_piece(&mut commands, bezel_entity, id, layout, PieceKind::Bezel, geometry);
+        register_piece(
+            &mut commands,
+            bezel_entity,
+            id,
+            layout,
+            PieceKind::Bezel,
+            geometry,
+        );
         let surface_mat = materials.add(StandardMaterial {
             base_color_texture: Some(images.add(image_for(id))),
             unlit: true,
@@ -468,13 +547,22 @@ fn setup(
         let surface = commands
             .spawn((
                 Name::new("Application content surface"),
+                NotShadowCaster,
+                NotShadowReceiver,
                 Mesh3d(quad.clone()),
                 MeshMaterial3d(surface_mat),
                 Transform::IDENTITY,
                 ChildOf(root),
             ))
             .id();
-        register_piece(&mut commands, surface, id, layout, PieceKind::Content, geometry);
+        register_piece(
+            &mut commands,
+            surface,
+            id,
+            layout,
+            PieceKind::Content,
+            geometry,
+        );
         let title = box_part(
             &mut commands,
             root,
@@ -505,7 +593,14 @@ fn setup(
             Vec3::ZERO,
             0.027,
         );
-        register_piece(&mut commands, title_text, id, layout, PieceKind::TitleText, geometry);
+        register_piece(
+            &mut commands,
+            title_text,
+            id,
+            layout,
+            PieceKind::TitleText,
+            geometry,
+        );
         for (i, part, symbol, name, mat) in [
             (0, Part::Minimise, "-", "Minimise button", &button),
             (1, Part::Maximise, "#", "Maximise button", &button),
@@ -521,7 +616,14 @@ fn setup(
                 Vec3::ONE,
                 hit(part),
             );
-            register_piece(&mut commands, cap, id, layout, PieceKind::Button(i), geometry);
+            register_piece(
+                &mut commands,
+                cap,
+                id,
+                layout,
+                PieceKind::Button(i),
+                geometry,
+            );
             let symbol = label(
                 &mut commands,
                 &mut meshes,
@@ -532,7 +634,14 @@ fn setup(
                 Vec3::ZERO,
                 0.025,
             );
-            register_piece(&mut commands, symbol, id, layout, PieceKind::ButtonText(i), geometry);
+            register_piece(
+                &mut commands,
+                symbol,
+                id,
+                layout,
+                PieceKind::ButtonText(i),
+                geometry,
+            );
         }
         let resize = box_part(
             &mut commands,
@@ -544,7 +653,14 @@ fn setup(
             Vec3::ONE,
             hit(Part::Resize),
         );
-        register_piece(&mut commands, resize, id, layout, PieceKind::Resize, geometry);
+        register_piece(
+            &mut commands,
+            resize,
+            id,
+            layout,
+            PieceKind::Resize,
+            geometry,
+        );
         let mark = label(
             &mut commands,
             &mut meshes,
@@ -555,7 +671,14 @@ fn setup(
             Vec3::ZERO,
             0.018,
         );
-        register_piece(&mut commands, mark, id, layout, PieceKind::ResizeMark, geometry);
+        register_piece(
+            &mut commands,
+            mark,
+            id,
+            layout,
+            PieceKind::ResizeMark,
+            geometry,
+        );
     }
     // A separate physical launcher restores closed/minimised local demo windows.
     let dock = commands
@@ -669,7 +792,11 @@ fn register_piece(
     ));
 }
 
-fn piece_transform(layout: WindowLayout, kind: PieceKind, geometry: &GeometrySettings) -> Transform {
+fn piece_transform(
+    layout: WindowLayout,
+    kind: PieceKind,
+    geometry: &GeometrySettings,
+) -> Transform {
     let button_x = |i: u8| layout.right() - 1.14 + f32::from(i) * 0.365;
     let (position, size) = match kind {
         PieceKind::Body => (
@@ -1113,5 +1240,25 @@ fn camera_controls(
         Quat::from_euler(EulerRot::YXZ, view.yaw, view.pitch, 0.) * Vec3::new(0., 0., view.radius);
     if let Ok(mut transform) = camera.single_mut() {
         *transform = Transform::from_translation(pos).looking_at(Vec3::ZERO, Vec3::Y);
+    }
+}
+
+/// Toggle only the shadow map. Camera, materials, local window state and the
+/// environment probe stay fixed, allowing an exact same-scene comparison.
+fn toggle_shadows(
+    keys: Res<ButtonInput<KeyCode>>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    interaction: Res<Interaction>,
+    mut light: Query<&mut DirectionalLight, With<KeyLight>>,
+) {
+    if !keys.just_pressed(KeyCode::F8)
+        || !windows.single().is_ok_and(|window| window.focused)
+        || interaction.grab.is_some()
+        || interaction.press.held().is_some()
+    {
+        return;
+    }
+    if let Ok(mut light) = light.single_mut() {
+        light.shadow_maps_enabled = !light.shadow_maps_enabled;
     }
 }

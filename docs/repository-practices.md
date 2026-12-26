@@ -32,3 +32,7 @@ The [contribution instructions](../CONTRIBUTING.md#required-visual-evidence-for-
 ## Before first release
 
 Commit the reviewed Cargo.lock; normalise formatting; pass both source lanes and strict release checks; perform real-device [acceptance](acceptance.md); select the project license and distribution metadata with the owner; define platform packages, checksums and third-party notices. Publishing remains explicit.
+
+### Main-branch evidence retention
+
+Wyndlet CI does not interrupt an already-running main-branch workflow merely because another merge lands. GitHub may still replace a pending run with the latest head. Evidence remains scoped to the commit that produced it; a pass from an older commit is not qualification of a newer change. Other branch/PR runs may still cancel stale runs. Independent rendered smoke scenarios collect their own evidence, and the graphical step fails if any required scenario fails.

@@ -60,3 +60,11 @@ Initial source CI passed Linux compilation/tests and Windows compilation. These 
 - [ ] Resize an Aurora window, verify nine-slice corners and title geometry remain intact, and review the before/after screenshots.
 - [ ] Run Quiet, verify immediate transitions and no physical hover/press movement. Colour feedback and click ownership remain active.
 - [ ] Capture at least one actual screenshot; review the optional FFmpeg recording in the isolated smoke artifact or record a real host demonstration. Record OS, backend and tested commit. Physical GPU qualification remains separate.
+
+## M2.5 studio lighting evidence (draft)
+
+- [ ] Validate Studio headlessly and run it with the same locked binary on Windows/Linux.
+- [ ] Review actual shadows-on, shadows-off, shadows-restored and rotated-window captures. F8 must leave logical window modes, normal poses and projected hit points unchanged.
+- [ ] Verify a visible shadow change and compare the centre of every unlit app texture: shadow settings must not recolour the app pixels.
+- [ ] Check specular/clearcoat highlights and the static environment probe on rotated shells; verify no shadow acne, severe aliasing, chrome obscuring content, or excessive contrast loss.
+- [ ] Retain screenshots and preferably video with actual build identity, GPU/driver and backend. Measure shadow on/off frame time and GPU memory on physical hardware before selecting a default quality level. See [M2.5 lighting](m2-lighting.md).

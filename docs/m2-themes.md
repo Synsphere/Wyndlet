@@ -39,4 +39,4 @@ The Linux disposable X11 software-Vulkan smoke captures the default scene, loads
 
 ## Deferred
 
-Runtime theme switching, arbitrary glTF/GLB shell geometry and mesh picking, custom shaders/material maps, shadow/reflection quality profiles, theme editor and persistent selection are later M2 increments. No Xpra or Potbot integration is introduced.
+[M2.5 lighting](m2-lighting.md) extends the same manifest with optional shadows, specular and clearcoat controls and simple environment lighting. Runtime theme switching, arbitrary glTF/GLB shell geometry and mesh picking, custom shaders/material maps, dynamic scene reflections, transparency, theme editor and persistent selection remain later increments. No Xpra or Potbot integration is introduced.

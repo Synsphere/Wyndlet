@@ -140,6 +140,9 @@ impl Default for Palette {
 pub(crate) struct MaterialSettings {
     pub roughness: f32,
     pub metallic: f32,
+    pub reflectance: f32,
+    pub clearcoat: f32,
+    pub clearcoat_roughness: f32,
 }
 
 impl Default for MaterialSettings {
@@ -147,6 +150,29 @@ impl Default for MaterialSettings {
         Self {
             roughness: 0.45,
             metallic: 0.0,
+            reflectance: 0.5,
+            clearcoat: 0.0,
+            clearcoat_roughness: 0.5,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct EnvironmentSettings {
+    pub intensity: f32,
+    pub top_colour: [f32; 3],
+    pub horizon_colour: [f32; 3],
+    pub bottom_colour: [f32; 3],
+}
+
+impl Default for EnvironmentSettings {
+    fn default() -> Self {
+        Self {
+            intensity: 160.0,
+            top_colour: [0.8, 0.9, 1.0],
+            horizon_colour: [0.45, 0.55, 0.70],
+            bottom_colour: [0.16, 0.12, 0.20],
         }
     }
 }
@@ -158,6 +184,13 @@ pub(crate) struct LightSettings {
     pub key_lux: f32,
     pub fill_lux: f32,
     pub fill_colour: [f32; 3],
+    pub key_colour: [f32; 3],
+    pub key_position: [f32; 3],
+    pub fill_position: [f32; 3],
+    pub key_shadows: bool,
+    pub shadow_map_size: usize,
+    pub stage_colour: Option<[f32; 3]>,
+    pub environment: Option<EnvironmentSettings>,
 }
 
 impl Default for LightSettings {
@@ -167,6 +200,13 @@ impl Default for LightSettings {
             key_lux: 5200.0,
             fill_lux: 1100.0,
             fill_colour: [0.5, 0.7, 1.0],
+            key_colour: [1.0, 1.0, 1.0],
+            key_position: [-4.0, 7.0, 8.0],
+            fill_position: [5.0, -2.0, 2.0],
+            key_shadows: false,
+            shadow_map_size: 1024,
+            stage_colour: None,
+            environment: None,
         }
     }
 }
@@ -256,6 +296,19 @@ fn rgb(label: &str, colour: [f32; 3]) -> Result<(), String> {
     Ok(())
 }
 
+/// Directional lights look at the scene origin with +Y up. Reject zero and
+/// near-vertical vectors rather than creating a degenerate look-at transform.
+fn light_position(label: &str, position: [f32; 3]) -> Result<(), String> {
+    for axis in position {
+        range(label, axis, -20.0, 20.0)?;
+    }
+    let [x, _, z] = position;
+    if x * x + z * z < 0.04 {
+        return Err(format!("{label} must not be zero or parallel to the up axis"));
+    }
+    Ok(())
+}
+
 impl ThemeConfig {
     fn validate(&self) -> Result<(), String> {
         if self.profile != PROFILE {
@@ -286,8 +339,23 @@ impl ThemeConfig {
             ("close_hover", p.close_hover),
             ("close_pressed", p.close_pressed),
             ("fill_colour", self.lighting.fill_colour),
+            ("key_colour", self.lighting.key_colour),
         ] {
             rgb(name, value)?;
+        }
+        if let Some(colour) = self.lighting.stage_colour {
+            rgb("stage_colour", colour)?;
+        }
+        if let Some(environment) = self.lighting.environment {
+            range("environment intensity", environment.intensity, 0.0, 2000.0)?;
+            rgb("environment top_colour", environment.top_colour)?;
+            rgb("environment horizon_colour", environment.horizon_colour)?;
+            rgb("environment bottom_colour", environment.bottom_colour)?;
+        }
+        light_position("key_position", self.lighting.key_position)?;
+        light_position("fill_position", self.lighting.fill_position)?;
+        if !matches!(self.lighting.shadow_map_size, 512 | 1024 | 2048 | 4096) {
+            return Err("shadow_map_size must be 512, 1024, 2048 or 4096".into());
         }
         for accent in p.accents {
             rgb("accents", accent)?;
@@ -296,13 +364,26 @@ impl ThemeConfig {
             ("idle_title_factor", p.idle_title_factor, 0.0, 1.0),
             ("roughness", self.material.roughness, 0.089, 1.0),
             ("metallic", self.material.metallic, 0.0, 1.0),
+            ("reflectance", self.material.reflectance, 0.0, 1.0),
+            ("clearcoat", self.material.clearcoat, 0.0, 1.0),
+            (
+                "clearcoat_roughness",
+                self.material.clearcoat_roughness,
+                0.089,
+                1.0,
+            ),
             ("ambient", self.lighting.ambient, 0.0, 2000.0),
             ("key_lux", self.lighting.key_lux, 0.0, 20000.0),
             ("fill_lux", self.lighting.fill_lux, 0.0, 20000.0),
             ("body_depth", self.geometry.body_depth, 0.12, 0.60),
             ("button_width", self.geometry.button_width, 0.24, 0.32),
             ("button_height", self.geometry.button_height, 0.22, 0.30),
-            ("transition_seconds", self.motion.transition_seconds, 0.0, 1.5),
+            (
+                "transition_seconds",
+                self.motion.transition_seconds,
+                0.0,
+                1.5,
+            ),
             ("hover_seconds", self.motion.hover_seconds, 0.0, 1.0),
             ("press_seconds", self.motion.press_seconds, 0.0, 1.0),
             ("hover_distance", self.motion.hover_distance, 0.0, 0.02),
@@ -351,12 +432,19 @@ fn local_asset(root: &Path, source: &str) -> Result<PathBuf, String> {
     if source.is_empty()
         || source.contains([':', '\\'])
         || source.chars().any(char::is_control)
-        || relative.components().any(|part| !matches!(part, PathComponent::Normal(_)))
-        || !relative.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+        || relative
+            .components()
+            .any(|part| !matches!(part, PathComponent::Normal(_)))
+        || !relative
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
     {
         return Err("Theme texture must be a relative PNG path or 'embedded'".into());
     }
-    let resolved = root.join(relative).canonicalize().map_err(|e| e.to_string())?;
+    let resolved = root
+        .join(relative)
+        .canonicalize()
+        .map_err(|e| e.to_string())?;
     if !resolved.starts_with(root) {
         return Err("Theme texture resolves outside its manifest directory".into());
     }
@@ -374,12 +462,18 @@ fn png_dimensions(data: &[u8]) -> Result<[u32; 2], String> {
     let width = u32::from_be_bytes(data[16..20].try_into().expect("IHDR width"));
     let height = u32::from_be_bytes(data[20..24].try_into().expect("IHDR height"));
     if width == 0 || height == 0 || width > MAX_DIMENSION || height > MAX_DIMENSION {
-        return Err(format!("Texture dimensions must be 1–{MAX_DIMENSION} pixels"));
+        return Err(format!(
+            "Texture dimensions must be 1–{MAX_DIMENSION} pixels"
+        ));
     }
     Ok([width, height])
 }
 
-fn prepare(texture: &Texture, root: Option<&Path>, max_size: [f32; 3]) -> Result<ChromeImage, String> {
+fn prepare(
+    texture: &Texture,
+    root: Option<&Path>,
+    max_size: [f32; 3],
+) -> Result<ChromeImage, String> {
     let owned;
     let data = if texture.source == "embedded" {
         EMBEDDED
@@ -396,8 +490,10 @@ fn prepare(texture: &Texture, root: Option<&Path>, max_size: [f32; 3]) -> Result
     // per-solid budget even after a resize. Check the source borders in both modes.
     let mut quads = 0;
     for [a, b] in [[0, 1], [0, 2], [1, 2]] {
-        quads += 2 * spec.quads([max_size[a], max_size[b]])
-            .map_err(|e| format!("Texture {}: {e}", texture.source))?.len();
+        quads += 2 * spec
+            .quads([max_size[a], max_size[b]])
+            .map_err(|e| format!("Texture {}: {e}", texture.source))?
+            .len();
     }
     if texture.geometry == MeshStyle::NineSlice && quads > 2048 {
         return Err("Theme exceeds 2048 nine-slice quads per solid at maximum size".into());
@@ -435,11 +531,22 @@ impl LoadedTheme {
         // Wyndlet's maximised layout is 1.65 × the normal shell dimensions.
         let width = wyndlet_core::WINDOW_WIDTH * 1.65;
         let height = wyndlet_core::WINDOW_HEIGHT * 1.65;
-        let body = prepare(&config.body_texture, root.as_deref(), [width, height, config.geometry.body_depth])?;
-        let title = prepare(&config.title_texture, root.as_deref(), [width - 0.11, 0.36, 0.10])?;
+        let body = prepare(
+            &config.body_texture,
+            root.as_deref(),
+            [width, height, config.geometry.body_depth],
+        )?;
+        let title = prepare(
+            &config.title_texture,
+            root.as_deref(),
+            [width - 0.11, 0.36, 0.10],
+        )?;
         Ok(Self {
             config,
-            chrome: PreparedChrome { body: Some(body), title: Some(title) },
+            chrome: PreparedChrome {
+                body: Some(body),
+                title: Some(title),
+            },
         })
     }
 }
@@ -468,10 +575,17 @@ pub(crate) fn arguments(args: impl IntoIterator<Item = OsString>) -> Result<Laun
             if path.is_empty() || path.to_string_lossy().starts_with("--") {
                 return Err("Theme option requires a manifest path".into());
             }
-            launch = if arg == "--theme" { Launch::Run(Some(path.into())) } else { Launch::Check(path.into()) };
+            launch = if arg == "--theme" {
+                Launch::Run(Some(path.into()))
+            } else {
+                Launch::Check(path.into())
+            };
             selected = true;
         } else {
-            return Err(format!("Unknown Wyndlet argument: {}", arg.to_string_lossy()));
+            return Err(format!(
+                "Unknown Wyndlet argument: {}",
+                arg.to_string_lossy()
+            ));
         }
     }
     if trace && matches!(&launch, Launch::Check(_)) {
@@ -492,7 +606,10 @@ mod tests {
         let body = theme.chrome.body.unwrap().slice.unwrap();
         assert_eq!(body.texture, [64, 64]);
         assert_eq!(body.mode, SliceMode::Tiled);
-        assert_eq!(theme.chrome.title.unwrap().slice.unwrap().mode, SliceMode::Sliced);
+        assert_eq!(
+            theme.chrome.title.unwrap().slice.unwrap().mode,
+            SliceMode::Sliced
+        );
     }
 
     #[test]
@@ -527,7 +644,14 @@ mod tests {
         huge[16..20].copy_from_slice(&u32::MAX.to_be_bytes());
         assert!(png_dimensions(&huge).is_err());
         assert!(png_dimensions(b"not png").is_err());
-        for path in ["../escape.png", "/absolute.png", "C:/escape.png", "https://x/y.png", "a\\b.png", "mesh.glb"] {
+        for path in [
+            "../escape.png",
+            "/absolute.png",
+            "C:/escape.png",
+            "https://x/y.png",
+            "a\\b.png",
+            "mesh.glb",
+        ] {
             assert!(local_asset(Path::new("."), path).is_err(), "{path}");
         }
     }
@@ -537,17 +661,70 @@ mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../themes");
         let aurora = LoadedTheme::load(Some(&root.join("aurora.json"))).unwrap();
         assert_eq!(aurora.config.name, "Aurora");
-        assert_eq!(aurora.chrome.title.unwrap().slice.unwrap().texture, [96, 48]);
+        assert_eq!(
+            aurora.chrome.title.unwrap().slice.unwrap().texture,
+            [96, 48]
+        );
         let quiet = LoadedTheme::load(Some(&root.join("quiet.json"))).unwrap();
         assert!(quiet.chrome.body.unwrap().slice.is_none());
         assert_eq!(quiet.config.motion.transition_seconds, 0.0);
     }
 
     #[test]
+    fn lighting_defaults_preserve_existing_appearance() {
+        let config = ThemeConfig::default();
+        assert!(!config.lighting.key_shadows);
+        assert!(config.lighting.stage_colour.is_none());
+        assert!(config.lighting.environment.is_none());
+        assert_eq!(config.lighting.key_position, [-4.0, 7.0, 8.0]);
+        assert_eq!(config.material.reflectance, 0.5);
+        assert_eq!(config.material.clearcoat, 0.0);
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn lighting_rejects_invalid_shadow_quality_and_degenerate_directions() {
+        let mut config = ThemeConfig::default();
+        config.lighting.shadow_map_size = 3000;
+        assert!(config.validate().is_err());
+        config.lighting = LightSettings::default();
+        config.lighting.key_position = [0.0, 4.0, 0.0];
+        assert!(config.validate().is_err());
+        config.lighting = LightSettings::default();
+        config.lighting.fill_position = [f32::NAN, 0.0, 1.0];
+        assert!(config.validate().is_err());
+        config.lighting = LightSettings::default();
+        config.lighting.environment = Some(EnvironmentSettings {
+            intensity: -1.0,
+            ..EnvironmentSettings::default()
+        });
+        assert!(config.validate().is_err());
+        config.lighting = LightSettings::default();
+        config.material.clearcoat = 1.1;
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn studio_theme_loads_shadow_and_reflection_settings() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../themes/studio.json");
+        let studio = LoadedTheme::load(Some(&path)).expect("studio theme");
+        assert!(studio.config.lighting.key_shadows);
+        assert!(studio.config.lighting.environment.is_some());
+        assert!(studio.config.lighting.stage_colour.is_some());
+        assert_eq!(studio.config.material.clearcoat, 0.65);
+    }
+
+    #[test]
     fn theme_arguments_are_explicit_and_unambiguous() {
         let parse = |args: &[&str]| arguments(args.iter().map(|arg| OsString::from(*arg)));
-        assert!(matches!(parse(&["--theme", "test.json"]).unwrap(), Launch::Run(Some(_))));
-        assert!(matches!(parse(&["--check-theme", "test.json"]).unwrap(), Launch::Check(_)));
+        assert!(matches!(
+            parse(&["--theme", "test.json"]).unwrap(),
+            Launch::Run(Some(_))
+        ));
+        assert!(matches!(
+            parse(&["--check-theme", "test.json"]).unwrap(),
+            Launch::Check(_)
+        ));
         assert!(parse(&["--theme"]).is_err());
         assert!(parse(&["--theme", "a", "--theme", "b"]).is_err());
         assert!(parse(&["--check-theme", "a", "--acceptance-trace"]).is_err());

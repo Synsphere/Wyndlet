@@ -1,0 +1,35 @@
+{
+  "profile": "wyndlet.theme/1",
+  "name": "Studio",
+  "palette": {
+    "body": [0.38, 0.45, 0.55],
+    "grid": [0.13, 0.17, 0.22],
+    "dock_frame": [0.28, 0.34, 0.44]
+  },
+  "material": {
+    "roughness": 0.28,
+    "metallic": 0.28,
+    "reflectance": 0.65,
+    "clearcoat": 0.65,
+    "clearcoat_roughness": 0.18
+  },
+  "lighting": {
+    "ambient": 150,
+    "key_lux": 7000,
+    "key_colour": [1.0, 0.89, 0.76],
+    "key_position": [-4.0, 5.0, 8.0],
+    "fill_lux": 900,
+    "fill_colour": [0.48, 0.70, 1.0],
+    "fill_position": [5.0, -2.0, 3.0],
+    "key_shadows": true,
+    "shadow_map_size": 1024,
+    "stage_colour": [0.20, 0.25, 0.33],
+    "environment": {
+      "intensity": 160,
+      "top_colour": [0.95, 0.88, 0.80],
+      "horizon_colour": [0.40, 0.55, 0.75],
+      "bottom_colour": [0.12, 0.18, 0.28]
+    }
+  },
+  "geometry": {"body_depth": 0.42}
+}

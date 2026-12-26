@@ -7,6 +7,7 @@ software-rendered graphical acceptance, not physical-GPU or Xpra evidence.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import shutil
@@ -48,6 +49,26 @@ def changed_pixels(a: Image.Image, b: Image.Image) -> float:
     # A real visible change must affect more than a few pixels of noise.
     mask = delta.convert('L').point(lambda p: 255 if p > 12 else 0)
     return mask.histogram()[255] / (a.width * a.height)
+
+
+def check_unlit_content(before, after, regions):
+    """Use the centre of each app so chrome/edge AA cannot satisfy the test."""
+    for left, top, right, bottom in regions:
+        if not (0 <= left < right <= before.width and 0 <= top < bottom <= before.height):
+            raise RuntimeError('Unlit content region outside the captured window')
+        margin_x = (right - left) // 4
+        margin_y = (bottom - top) // 4
+        region = (left + margin_x, top + margin_y, right - margin_x, bottom - margin_y)
+        if changed_pixels(before.crop(region), after.crop(region)) > .02:
+            raise RuntimeError('Shadow toggle changed the unlit application interior')
+
+
+def binary_sha256(path):
+    digest = hashlib.sha256()
+    with path.open('rb') as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 class DesktopSmoke:
@@ -343,6 +364,33 @@ class DesktopSmoke:
         self.screenshot('08-reset', regions=regions)
 
 
+    def lighting_preview(self):
+        initial, regions = self.initial_desktop()
+        if not initial['keyShadows']:
+            raise RuntimeError('Lighting preview requires a theme with key_shadows enabled')
+        # Park the mouse outside the 3D controls; no hover or focus changes
+        # should be responsible for the comparison.
+        self.move((5, 5))
+        self.wait('settled and no hovered control', lambda t: t['settled'] and t['hovered'] is None)
+        with_shadows = self.screenshot('01-shadows-on', regions=regions)
+        initial = self.state()
+        if not initial['keyShadows']:
+            raise RuntimeError('Shadow-enabled baseline was lost')
+        self.key('F8')
+        without = self.wait('key shadows off', lambda t: not t['keyShadows'])
+        if initial['windows'] != without['windows'] or initial['points'] != without['points']:
+            raise RuntimeError('Shadow toggle unexpectedly changed window presentation')
+        no_shadows = self.screenshot('02-shadows-off', with_shadows, regions=regions,
+                                     min_change=.001)
+        check_unlit_content(with_shadows, no_shadows, regions)
+        self.key('F8')
+        self.wait('key shadows restored', lambda t: t['keyShadows'])
+        self.screenshot('03-shadows-restored', no_shadows, regions=regions, min_change=.001)
+        before = state_of(initial, 0)['pose']
+        self.drag(0, 'Surface', 3, 65, 25,
+                  lambda t: abs(state_of(t, 0)['pose'][2] - before[2]) > .1)
+        self.screenshot('04-studio-rotated', with_shadows, min_change=.005)
+
     def theme_preview(self, manifest: Path, baseline: Path):
         initial, regions = self.initial_desktop()
         name = json.loads(manifest.read_text(encoding='utf-8')).get('name', 'Wyndlet Default')
@@ -366,18 +414,26 @@ def main():
     parser.add_argument('--record', action='store_true', help='Retain an optional bounded FFmpeg recording of the isolated viewer')
     parser.add_argument('--theme', type=Path, help='Theme for a separate rendered preview')
     parser.add_argument('--preview-baseline', type=Path, help='Default desktop screenshot to compare')
+    parser.add_argument('--lighting-preview', action='store_true', help='Compare a shadow-enabled theme with its own shadow map disabled')
     args = parser.parse_args()
-    if bool(args.theme) != bool(args.preview_baseline):
+    if args.lighting_preview:
+        if not args.theme or args.preview_baseline:
+            parser.error('--lighting-preview requires --theme and forbids --preview-baseline')
+    elif bool(args.theme) != bool(args.preview_baseline):
         parser.error('--theme and --preview-baseline must be used together')
     if os.name != 'posix' or not os.environ.get('DISPLAY'):
         parser.error('An isolated Linux X11 display is required')
     args.out.mkdir(parents=True, exist_ok=False)
     theme = args.theme.resolve(strict=True) if args.theme else None
     baseline = args.preview_baseline.resolve(strict=True) if args.preview_baseline else None
-    run = DesktopSmoke(args.binary.resolve(strict=True), args.out, theme, args.record)
+    binary = args.binary.resolve(strict=True)
+    digest = binary_sha256(binary)
+    run = DesktopSmoke(binary, args.out, theme, args.record)
     passed = False
     try:
-        if theme is not None:
+        if args.lighting_preview:
+            run.lighting_preview()
+        elif theme is not None:
             run.theme_preview(theme, baseline)
         else:
             run.run()
@@ -388,6 +444,10 @@ def main():
             'profile': 'wyndlet.x11-software-smoke/2', 'passed': passed,
             'captures': run.results, 'themePreview': theme.name if theme else None,
             'recording': run.recording,
+            'lightingPreview': args.lighting_preview,
+            'ciSourceCommit': os.environ.get('GITHUB_SHA'),
+            'binarySha256': digest, 'requestedBackend': 'vulkan',
+            'requestedDevice': 'software',
             'physicalGpuQualified': False, 'xpraQualified': False,
         }, indent=2) + '\n', encoding='utf-8')
     print('Software-rendered graphical/input smoke passed; physical GPU acceptance is separate.')

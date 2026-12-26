@@ -2,7 +2,7 @@
 //! The smoke runner drives the normal OS input path, not synthetic model calls.
 //! This mode grants no input privileges and changes no desktop behaviour.
 use super::presentation::{Feedback, Presentation};
-use super::{DesktopCamera, Hit, Interaction, Model, Part};
+use super::{DesktopCamera, Hit, Interaction, KeyLight, Model, Part};
 use bevy::{prelude::*, window::PrimaryWindow};
 use std::io::{self, Write};
 use wyndlet_core::AppId;
@@ -33,6 +33,7 @@ pub(crate) fn trace_scene(
     windows: Query<&Window, With<PrimaryWindow>>,
     camera: Query<(&Camera, &GlobalTransform), With<DesktopCamera>>,
     hits: Query<(&Hit, &GlobalTransform)>,
+    light: Query<&DirectionalLight, With<KeyLight>>,
 ) {
     if !trace.enabled {
         return;
@@ -104,8 +105,9 @@ pub(crate) fn trace_scene(
     let settled = AppId::ALL
         .into_iter()
         .all(|id| !presentation.window(id).animating());
+    let shadows = light.single().is_ok_and(|light| light.shadow_maps_enabled);
     let line = format!(
-        "{{\"focused\":{focused},\"grabbed\":{grabbed},\"pressed\":{pressed},\"hovered\":{hovered},\"depression\":{depression:.5},\"settled\":{settled},\"windowFocused\":{},\"windows\":[{}],\"points\":{{{}}}}}",
+        "{{\"focused\":{focused},\"grabbed\":{grabbed},\"pressed\":{pressed},\"hovered\":{hovered},\"depression\":{depression:.5},\"settled\":{settled},\"keyShadows\":{shadows},\"windowFocused\":{},\"windows\":[{}],\"points\":{{{}}}}}",
         window.focused,
         states.join(","),
         points.join(","),

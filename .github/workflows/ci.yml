@@ -9,7 +9,9 @@ permissions:
 
 concurrency:
   group: wyndlet-ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # Preserve a running main build and its visual evidence when a new commit lands.
+  # GitHub may replace an older pending run with the latest head.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   repository-policy:
@@ -98,6 +100,7 @@ jobs:
         run: |
           cargo run --release --locked -- --check-theme themes/aurora.json
           cargo run --release --locked -- --check-theme themes/quiet.json
+          cargo run --release --locked -- --check-theme themes/studio.json
       - name: Graphical evidence helper tests
         if: runner.os == 'Linux'
         run: /usr/bin/python3 -B -m unittest discover -s scripts -p test_gui_smoke.py
@@ -115,8 +118,17 @@ jobs:
           export LIBGL_ALWAYS_SOFTWARE=1
           unset WAYLAND_DISPLAY
           mkdir -p artifacts
-          xvfb-run -a -s '-screen 0 1600x1000x24 -nolisten tcp' /usr/bin/python3 -B scripts/gui_smoke.py --disposable-display --binary target/release/wyndlet --out artifacts/gui-smoke --record
-          xvfb-run -a -s '-screen 0 1600x1000x24 -nolisten tcp' /usr/bin/python3 -B scripts/gui_smoke.py --disposable-display --binary target/release/wyndlet --out artifacts/gui-smoke/theme-aurora --theme themes/aurora.json --preview-baseline artifacts/gui-smoke/01-initial.png --record
+          status=0
+          # Each visual lane gets its own evidence even if another lane fails.
+          xvfb-run -a -s '-screen 0 1600x1000x24 -nolisten tcp' /usr/bin/python3 -B scripts/gui_smoke.py --disposable-display --binary target/release/wyndlet --out artifacts/gui-smoke --record || status=1
+          if test -s artifacts/gui-smoke/01-initial.png; then
+            xvfb-run -a -s '-screen 0 1600x1000x24 -nolisten tcp' /usr/bin/python3 -B scripts/gui_smoke.py --disposable-display --binary target/release/wyndlet --out artifacts/gui-smoke/theme-aurora --theme themes/aurora.json --preview-baseline artifacts/gui-smoke/01-initial.png --record || status=1
+          else
+            echo '::error::Default screenshot missing; Aurora comparison unavailable.'
+            status=1
+          fi
+          xvfb-run -a -s '-screen 0 1600x1000x24 -nolisten tcp' /usr/bin/python3 -B scripts/gui_smoke.py --disposable-display --binary target/release/wyndlet --out artifacts/gui-smoke/theme-studio --theme themes/studio.json --lighting-preview --record || status=1
+          exit "$status"
       - name: Retain rendered evidence and logs (including failed smoke)
         if: always() && runner.os == 'Linux'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a

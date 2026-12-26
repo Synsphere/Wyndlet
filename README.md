@@ -97,17 +97,20 @@ Run the bootstrap first if necessary. If the current Windows terminal has not in
 
 Use the wgpu backend selection (e.g. `WGPU_BACKEND=vulkan` or `WGPU_BACKEND=dx12`) to diagnose adapter/driver issues. Prefer a host-native Windows build before testing WSL graphics.
 
-### Themes (M2.4 source candidate)
+### Themes and lighting (M2.4–M2.5 source candidates)
 
 Choose a theme without recompiling:
 
 ```sh
 cargo run --release --locked -- --theme themes/aurora.json
 cargo run --release --locked -- --theme themes/quiet.json
+cargo run --release --locked -- --theme themes/studio.json
 cargo run --release --locked -- --check-theme themes/aurora.json
 ```
 
 The existing launch wrappers also forward `--theme` and `--check-theme`. Aurora has separate custom textures and deeper shells; Quiet uses reduced motion and simpler body geometry. Omitting the option selects the original default. The headless theme check validates the manifest, bounded PNG assets and maximum nine-slice mesh budgets before creating the scene. See [theme format and examples](docs/m2-themes.md). This feature is awaiting a real rendered screenshot and remains a draft until visual evidence is available.
+
+Studio adds warm/cool directional lighting, a shadow-receiving stage, adjustable material highlights, clearcoat and a small local environment map. Press F8 to compare the same scene with shadows on and off. These are opt-in settings; the default retains the previous lights and materials. See [M2.5 lighting](docs/m2-lighting.md). Scene-to-scene mirror reflections and physical GPU performance remain unqualified.
 
 ### Controls
 
@@ -126,6 +129,7 @@ The existing launch wrappers also forward `--theme` and `--check-theme`. Aurora 
 | Arrow keys | Orbit camera |
 | Scroll or +/- | Zoom |
 | R | Reset camera and windows |
+| F8 | Toggle key-light shadows without changing window layout |
 
 Maximising temporarily hides other windows; selecting another restores the maximised one. Title-bar and dock buttons depress and activate on release over the same control; release elsewhere cancels. The dock remains usable when all demo windows are closed. See [M2 motion](docs/m2-motion.md) for the presentation/input contract.
 

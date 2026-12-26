@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from PIL import Image, ImageDraw
 
-from gui_smoke import DesktopSmoke, changed_pixels, content_present, content_region
+from gui_smoke import DesktopSmoke, binary_sha256, changed_pixels, check_unlit_content, content_present, content_region
 
 
 class SmokeEvidenceTests(unittest.TestCase):
@@ -31,6 +31,24 @@ class SmokeEvidenceTests(unittest.TestCase):
         self.assertAlmostEqual(changed_pixels(a, b), .5)
         with self.assertRaisesRegex(RuntimeError, 'size'):
             changed_pixels(a, Image.new('RGB', (90, 90)))
+
+    def test_unlit_content_comparison_excludes_edges(self):
+        a = Image.new('RGB', (120, 100), 'black')
+        b = a.copy()
+        ImageDraw.Draw(b).rectangle((0, 0, 30, 99), fill='white')
+        check_unlit_content(a, b, [(30, 20, 100, 80)])
+        ImageDraw.Draw(b).rectangle((50, 35, 80, 65), fill='white')
+        with self.assertRaisesRegex(RuntimeError, 'unlit application interior'):
+            check_unlit_content(a, b, [(30, 20, 100, 80)])
+        with self.assertRaisesRegex(RuntimeError, 'outside'):
+            check_unlit_content(a, b, [(-1, 0, 100, 80)])
+
+    def test_binary_evidence_digest(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'fixture'
+            path.write_bytes(b'abc')
+            self.assertEqual(binary_sha256(path),
+                             'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad')
 
     def test_optional_recording_missing_encoder(self):
         run = DesktopSmoke.__new__(DesktopSmoke)
