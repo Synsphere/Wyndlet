@@ -14,6 +14,7 @@ pub mod spatial_motion;
 pub mod spatial_pointer;
 pub mod spatial_events;
 pub mod spatial_pointer_wire;
+pub mod spatial_hover;
 pub mod spatial_ui;
 
 pub const WIDTH: u32 = 480;

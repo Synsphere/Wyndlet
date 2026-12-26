@@ -66,7 +66,8 @@ impl Source {
 
 
 const TIMEOUT: Duration = Duration::from_secs(15);
-enum Reply { Started(u32), Scene(Scene), Failed }
+use wyndlet_surface::spatial_hover as hover;
+enum Reply { Started(u32), Scene(Scene), Hover(hover::HoverReply), Failed }
 struct Worker {
     tx: SyncSender<Request>,
     rx: Mutex<Receiver<Reply>>,
@@ -117,7 +118,7 @@ fn run_child(exe: PathBuf, source: Source, endpoint: String, stop: &AtomicBool, 
     let (send, receive) = mpsc::sync_channel(1);
     let reader = thread::Builder::new().name("wyndlet-spatial-reader".into()).spawn(move || {
         loop {
-            let result = wire::read_scene(&mut output);
+            let result = hover::read_packet(&mut output);
             let failed = result.is_err();
             if send.send(result).is_err() || failed { break; }
         }
@@ -134,7 +135,10 @@ fn run_child(exe: PathBuf, source: Source, endpoint: String, stop: &AtomicBool, 
                 if stop.load(Ordering::Acquire) { return Ok(()); }
                 if Instant::now() >= deadline { return Err("spatial scene timed out".into()); }
                 match receive.recv_timeout(Duration::from_millis(15)) {
-                    Ok(result) => break result.map_err(|e| e.to_string())?,
+                    Ok(result) => match result.map_err(|e|e.to_string())? {
+                        hover::Packet::Scene(scene)=>break scene,
+                        hover::Packet::Hover(_)=>return Err("unexpected hover reply".into()),
+                    },
                     Err(mpsc::RecvTimeoutError::Timeout) => {},
                     Err(_) => return Err("spatial process disconnected".into()),
                 }
@@ -146,6 +150,7 @@ fn run_child(exe: PathBuf, source: Source, endpoint: String, stop: &AtomicBool, 
             clip_enabled = root_input && wyndlet_surface::spatial_clip::advertised(&scene);
             let mouse_enabled = root_input && wyndlet_surface::spatial_clip::mouse_advertised(&scene);
             let edges_enabled = root_input && wyndlet_surface::spatial_clip::mouse_edges_advertised(&scene);
+            let hover_enabled=root_input && hover::advertised(&scene);
             let current = scene.nodes.iter().filter(|node| {
                 if node.id == pointer::ROOT_INPUT_NODE { root_input && !node.actionable }
                 else { node.actionable || (node.id == wire::POLL_NODE && !node.actionable) }
@@ -157,6 +162,27 @@ fn run_child(exe: PathBuf, source: Source, endpoint: String, stop: &AtomicBool, 
                 if link.exited().map_err(|e| e.to_string())? { return Err("spatial process exited".into()); }
                 if !matches!(receive.try_recv(), Err(TryRecvError::Empty)) { return Err("unsolicited spatial scene".into()); }
                 match commands.recv_timeout(Duration::from_millis(15)) {
+                    Ok(request) if hover::request_node(request).is_some() => {
+                        let node=hover::request_node(request).unwrap();
+                        if !hover_enabled || request.revision()!=revision || !current.contains(&u32::from(node)) {
+                            return Err("stale or unnegotiated hover query".into());
+                        }
+                        wyndlet_surface::spatial_clip::write_request(&mut input,request,clip_enabled).map_err(|e|e.to_string())?;
+                        let deadline=Instant::now()+TIMEOUT;
+                        let reply=loop {
+                            if stop.load(Ordering::Acquire) {return Ok(());}
+                            if Instant::now()>=deadline {return Err("hover reply timed out".into());}
+                            match receive.recv_timeout(Duration::from_millis(15)) {
+                                Ok(result)=>match result.map_err(|e|e.to_string())? {
+                                    hover::Packet::Hover(reply) if reply.matches(revision,node)=>break reply,
+                                    _=>return Err("uncorrelated hover reply".into()),
+                                },
+                                Err(mpsc::RecvTimeoutError::Timeout)=>{},
+                                Err(_)=>return Err("spatial process disconnected".into()),
+                            }
+                        };
+                        replies.try_send(Reply::Hover(reply)).map_err(|_|"hover response backpressure")?;
+                    }
                     Ok(request) if request.admitted(revision, &current)
                         && (!matches!(request, Request::Input(_)) || root_input)
                         && (!matches!(request, Request::Input(i) if i.event.mouse()) || mouse_enabled)
@@ -191,10 +217,13 @@ struct Instance {
     ordinary_press: Option<(Hit,RootInput)>,
     popup_dismiss: bool,
     tooltip: HoverTooltip,
+    hover_reply: Option<hover::HoverReply>,
+    hover_inflight: Option<TooltipKey>,
+    hover_retry: Option<(TooltipKey,Instant)>,
 }
 impl Instance {
     fn new(root: Source, endpoint: String, profile: Option<Arc<Profile>>) -> Self {
-        Self { root, endpoint, profile, worker: None, scene: None, epoch: 0, pid: None, busy: false, failed: false, last_poll: Instant::now(), displayed: None, retained: RetainedScene::default(), drag: None, input: VecDeque::new(), input_reply: None, hover_sent: None, ordinary_press: None, popup_dismiss: false, tooltip: HoverTooltip::default() }
+        Self { root, endpoint, profile, worker: None, scene: None, epoch: 0, pid: None, busy: false, failed: false, last_poll: Instant::now(), displayed: None, retained: RetainedScene::default(), drag: None, input: VecDeque::new(), input_reply: None, hover_sent: None, ordinary_press: None, popup_dismiss: false, tooltip: HoverTooltip::default(), hover_reply:None,hover_inflight:None,hover_retry:None }
     }
     pub(crate) fn reset(&mut self) { self.clear(true); }
     fn clear(&mut self, terminate: bool) {
@@ -209,6 +238,7 @@ impl Instance {
         self.ordinary_press = None;
         self.popup_dismiss = false;
         self.tooltip.dwell.clear();
+        self.hover_reply=None;self.hover_inflight=None;self.hover_retry=None;
     }
     // Cancel at the original revision only. Retry on backpressure; never
     // rebase an old press onto a newly recycled card slot.
@@ -506,7 +536,15 @@ fn update_instance(app: &mut Instance, closed: bool, quiet: bool) {
             Ok(Reply::Started(pid)) => app.pid = Some(pid),
             Ok(Reply::Scene(scene)) => {
                 if let Some(drag) = app.drag.as_mut() { drag.acknowledge(&scene); }
+                app.hover_reply=None;app.hover_retry=None;
                 app.scene = Some(Arc::new(scene)); app.busy = false;
+            }
+            Ok(Reply::Hover(reply)) => {
+                let key=(app.epoch,reply.revision,reply.node);
+                if app.hover_inflight.take()==Some(key) && app.scene.as_ref().is_some_and(|s|s.revision==reply.revision) {
+                    app.hover_retry=Some((key,Instant::now()));
+                    if !reply.pending {app.hover_reply=Some(reply);}
+                }
             }
             Ok(Reply::Failed) | Err(TryRecvError::Disconnected) => {
                 app.clear(false); app.failed = true; break;
@@ -708,14 +746,14 @@ fn image_kind(preview: &Preview) -> VisualKind {
     VisualKind::Image { aspect: f32::from(preview.width)/f32::from(preview.height) }
 }
 
-// Passive host-local decoration: no Hit, no child request, no revision,
-// no scene-node budget. Use only the current admitted card label/preview.
+// Passive host-local decoration: no Hit, no revision or scene-node budget.
+// HPR1 may enrich the current admitted card without replacing its scene.
 type TooltipKey = (u64,u64,u16);
 type TooltipCandidate = (TooltipKey,[f32;2],[f32;2]);
 #[derive(Default)]
 struct HoverTooltip {
     dwell: wyndlet_surface::spatial_controls::HoverDwell3D<TooltipKey>,
-    shown: Option<(TooltipKey,WindowLayout)>,
+    shown: Option<(TooltipKey,WindowLayout,bool)>,
     entities: Vec<Entity>,
 }
 impl HoverTooltip {
@@ -724,15 +762,19 @@ impl HoverTooltip {
         self.shown=None;
     }
     fn update(&mut self, commands: &mut Commands, candidate: Option<TooltipCandidate>,
-        scene: Option<&Scene>, root: Option<Entity>, layout: WindowLayout, assets: Option<&SharedAssets>,
+        scene: Option<&Scene>, rich:Option<&hover::HoverReply>, root: Option<Entity>, layout: WindowLayout, assets: Option<&SharedAssets>,
         now: Instant, meshes: &mut Assets<Mesh>, materials: &mut Assets<StandardMaterial>, images: &mut Assets<Image>) {
         let ready=self.dwell.observe(candidate.map(|(key,client,_)|(key,client)),now,Duration::from_millis(450),4.);
         let Some((key,_,anchor))=candidate.filter(|_|ready) else {self.hide(commands);return;};
         let Some((root,assets))=root.zip(assets) else {self.hide(commands);return;};
         let Some(node)=scene.filter(|s|s.revision==key.1).and_then(|s|s.nodes.iter().find(|n|n.id==u32::from(key.2))) else {self.hide(commands);return;};
-        if self.shown==Some((key,layout)) {return;}
+        let rich=rich.filter(|r|r.matches(key.1,key.2) && !r.pending);
+        if self.shown==Some((key,layout,rich.is_some())) {return;}
         self.hide(commands);
-        let size=if node.preview.is_some() {[340,228]} else {[340,48]};
+        let preview=rich.and_then(|r|r.preview.as_ref()).or(node.preview.as_ref());
+        let size=match (rich.is_some(),preview.is_some()) {
+            (true,true)=>[440,320],(true,false)=>[440,96],(false,true)=>[340,228],(false,false)=>[340,48],
+        };
         let Some(popup)=wyndlet_surface::spatial_controls::Popover3D::place(anchor,[10,8,980,542],size) else {return;};
         let [x,y,w,h]=popup.bounds().map(f32::from);
         // Keep the decoration at the front of the existing Cog volume.
@@ -740,17 +782,26 @@ impl HoverTooltip {
         let material=materials.add(StandardMaterial {base_color:Color::srgb(0.08,0.14,0.19),unlit:true,..default()});
         self.entities.push(commands.spawn((Name::new("Spatial hover popover"),Mesh3d(assets.cube.clone()),MeshMaterial3d(material),
             visual_transform(pose,VisualKind::Solid,layout),ChildOf(root),NotShadowCaster,NotShadowReceiver)).id());
-        if !node.label.is_empty() {
+        if let Some(r)=rich {
+            // Separate filename and metadata faces below the image.
+            for (line,text) in [&r.name,&r.details].into_iter().enumerate() {
+                if text.is_empty() {continue;}
+                let mut row=pose;row.center[1]=pose.center[1]-h/2.+(if line==0 {54.} else {22.});row.extent[1]=13.;
+                let mesh=meshes.add(crate::geometry::lettering(text,0.01,0.004));
+                self.entities.push(commands.spawn((Name::new("Spatial hover metadata"),Mesh3d(mesh),MeshMaterial3d(assets.white.clone()),
+                    visual_transform(row,VisualKind::Label {count:text.len(),preview:false},layout),ChildOf(root),NotShadowCaster,NotShadowReceiver)).id());
+            }
+        } else if !node.label.is_empty() {
             let mesh=meshes.add(crate::geometry::lettering(&node.label,0.01,0.004));
             self.entities.push(commands.spawn((Name::new("Spatial hover label"),Mesh3d(mesh),MeshMaterial3d(assets.white.clone()),
                 visual_transform(pose,label_kind(node),layout),ChildOf(root),NotShadowCaster,NotShadowReceiver)).id());
         }
-        if let Some(preview)=&node.preview {
+        if let Some(preview)=preview {
             let material=preview_material(preview,materials,images);
             self.entities.push(commands.spawn((Name::new("Spatial hover image"),Mesh3d(assets.quad.clone()),MeshMaterial3d(material),
                 visual_transform(pose,image_kind(preview),layout),ChildOf(root),NotShadowCaster,NotShadowReceiver)).id());
         }
-        self.shown=Some((key,layout));
+        self.shown=Some((key,layout,rich.is_some()));
     }
 }
 impl Instance {
@@ -943,8 +994,20 @@ pub(crate) fn sync(mut commands: Commands, mut apps: ResMut<SpatialApp>, present
         app.tooltip_candidate(id,&interaction)
     } else {None};
     let root=roots.iter().find_map(|(entity, root)| (root.0==id).then_some(entity));
-    app.tooltip.update(&mut commands,candidate,app.scene.as_deref(),root,layout,app.retained.assets.as_ref(),
-        Instant::now(),&mut meshes,&mut materials,&mut images);
+    if app.hover_reply.as_ref().is_some_and(|r|!candidate.is_some_and(|(key,_,_)|r.matches(key.1,key.2))) {app.hover_reply=None;}
+    let now=Instant::now();
+    app.tooltip.update(&mut commands,candidate,app.scene.as_deref(),app.hover_reply.as_ref(),root,layout,app.retained.assets.as_ref(),
+        now,&mut meshes,&mut materials,&mut images);
+    // Request only after dwell, one at a time. Pending cache jobs return
+    // promptly; retry no more often than four times per second.
+    if let Some((key,_,_))=app.tooltip.shown {
+        if app.hover_reply.is_none() && app.hover_inflight.is_none()
+            && app.scene.as_ref().is_some_and(|s|hover::advertised(s))
+            && app.hover_retry.is_none_or(|(old,t)|old!=key || now.saturating_duration_since(t)>=Duration::from_millis(250))
+            && app.worker.as_ref().is_some_and(|w|w.tx.try_send(hover::request(key.1,key.2)).is_ok()) {
+            app.hover_inflight=Some(key);
+        }
+    }
     }
 }
 

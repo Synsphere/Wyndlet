@@ -21,7 +21,9 @@ def read_exact(stream, length):
     return bytes(data)
 
 
-def serve(source, sink, lookup):
+def serve(source, sink, lookup, edge=EDGE):
+    if edge not in (256, 768):
+        raise ValueError("invalid preview edge")
     while True:
         header = read_exact(source, 4)
         if header is None:
@@ -34,12 +36,12 @@ def serve(source, sink, lookup):
             return
         packet = b'\0' * 4
         try:
-            image = lookup(raw.decode('utf-8'), (EDGE, EDGE))
+            image = lookup(raw.decode('utf-8'), (edge, edge))
             if image is not None:
                 image = image.convert('RGBA')
-                image.thumbnail((EDGE, EDGE))
+                image.thumbnail((edge, edge))
                 width, height = image.size
-                if 0 < width <= EDGE and 0 < height <= EDGE:
+                if 0 < width <= edge and 0 < height <= edge:
                     rgba = image.tobytes()
                     if len(rgba) == width * height * 4:
                         packet = struct.pack('<HH', width, height) + rgba
@@ -54,4 +56,5 @@ if __name__ == '__main__':
     sink = sys.stdout.buffer
     sys.stdout = sys.stderr  # third-party diagnostics cannot corrupt framing
     from thumbmoves import get_cached_thumbnail_image
-    serve(sys.stdin.buffer, sink, get_cached_thumbnail_image)
+    serve(sys.stdin.buffer, sink, get_cached_thumbnail_image,
+          int(sys.argv[1]) if len(sys.argv) > 1 else EDGE)

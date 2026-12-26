@@ -8,6 +8,7 @@ use std::{collections::{BTreeMap, BTreeSet, VecDeque}, io::{self, Read, Write},
 use wyndlet_surface::spatial_ui::{Preview, MAX_IMAGE_EDGE};
 
 const EDGE: u16 = MAX_IMAGE_EDGE;
+const HOVER_EDGE: u16 = wyndlet_surface::spatial_hover::MAX_EDGE;
 const MAX_PATH_BYTES: usize = 32768;
 const MAX_QUEUE: usize = 16;
 const MAX_CACHED: usize = 64;
@@ -19,11 +20,11 @@ struct Bridge {
     output: ChildStdout,
 }
 impl Bridge {
-    fn start() -> io::Result<Self> {
+    fn start(edge:u16) -> io::Result<Self> {
         let python=std::env::var_os("WYNDLET_THUMBMOVES_PYTHON")
             .unwrap_or_else(|| if cfg!(windows) { "python".into() } else { "python3".into() });
         let mut command=Command::new(python);
-        command.args(["-u","-c",include_str!("bridge.py")])
+        command.args(["-u","-c",include_str!("bridge.py")]).arg(edge.to_string())
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
         #[cfg(windows)] {
             use std::os::windows::process::CommandExt;
@@ -34,7 +35,7 @@ impl Bridge {
         let output=child.stdout.take().expect("piped stdout");
         Ok(Self {child:Mutex::new(child),input,output})
     }
-    fn lookup(&mut self,path:&Path) -> io::Result<Option<Preview>> {
+    fn lookup(&mut self,path:&Path,edge:u16) -> io::Result<Option<Preview>> {
         let Some(path)=path.to_str().filter(|p|!p.is_empty() && p.len()<=MAX_PATH_BYTES) else {return Ok(None);};
         let child=&self.child;
         let input=&mut self.input;
@@ -52,7 +53,7 @@ impl Bridge {
                 input.write_all(&(path.len() as u32).to_le_bytes())?;
                 input.write_all(path.as_bytes())?;
                 input.flush()?;
-                read_preview(output)
+                read_preview(output,edge)
             })();
             let _=done.send(());
             result
@@ -64,13 +65,13 @@ impl Drop for Bridge {
         if let Ok(child)=self.child.get_mut() {let _=child.kill();let _=child.wait();}
     }
 }
-fn read_preview(mut input:impl Read) -> io::Result<Option<Preview>> {
+fn read_preview(mut input:impl Read,edge:u16) -> io::Result<Option<Preview>> {
     let mut header=[0;4];
     input.read_exact(&mut header)?;
     let width=u16::from_le_bytes([header[0],header[1]]);
     let height=u16::from_le_bytes([header[2],header[3]]);
     if width==0 && height==0 {return Ok(None);}
-    if width==0 || height==0 || width>EDGE || height>EDGE {
+    if width==0 || height==0 || width>edge || height>edge {
         return Err(io::Error::new(io::ErrorKind::InvalidData,"invalid ThumbMoves preview size"));
     }
     let mut rgba=vec![0;usize::from(width)*usize::from(height)*4];
@@ -81,28 +82,28 @@ fn read_preview(mut input:impl Read) -> io::Result<Option<Preview>> {
 #[derive(Default)]
 struct Loader { attempted: bool, bridge: Option<Bridge> }
 impl Loader {
-    fn load(&mut self,root:&Path,path:&Path) -> Option<Preview> {
+    fn load(&mut self,root:&Path,path:&Path,edge:u16) -> Option<Preview> {
         let path=super::inside(root,path).ok()?;
         if !std::fs::metadata(&path).ok()?.is_file() {return None;}
-        if !self.attempted {self.attempted=true; self.bridge=Bridge::start().ok();}
+        if !self.attempted {self.attempted=true; self.bridge=Bridge::start(edge).ok();}
         if let Some(bridge)=self.bridge.as_mut() {
-            match bridge.lookup(&path) {
+            match bridge.lookup(&path,edge) {
                 Ok(Some(hit))=>return Some(hit),
                 Ok(None)=>{},
                 Err(_)=>{self.bridge=None;}, // missing package, malformed response or timeout
             }
         }
         // The only source decode is the existing bounded PNG fallback.
-        super::png_preview(root,&path)
+        super::png_preview(root,&path,edge)
     }
 }
 struct Job { generation:u64, root:PathBuf, path:PathBuf }
 struct ResultFrame { generation:u64, path:PathBuf, preview:Option<Preview> }
 struct Worker { jobs:SyncSender<Job>, results:Receiver<ResultFrame> }
 impl Worker {
-    fn start() -> io::Result<Self> {
+    fn start(edge:u16) -> io::Result<Self> {
         let mut loader=Loader::default();
-        Self::spawn(move |root,path|loader.load(root,path))
+        Self::spawn(move |root,path|loader.load(root,path,edge))
     }
     fn spawn(mut load:impl FnMut(&Path,&Path)->Option<Preview>+Send+'static) -> io::Result<Self> {
         let (jobs,receive)=mpsc::sync_channel::<Job>(MAX_QUEUE);
@@ -116,8 +117,8 @@ impl Worker {
         Ok(Self {jobs,results})
     }
 }
-#[derive(Default)]
 pub(super) struct PreviewCache {
+    edge:u16,
     worker:Option<Worker>,
     unavailable:bool,
     generation:u64,
@@ -126,14 +127,25 @@ pub(super) struct PreviewCache {
     order:VecDeque<PathBuf>,
     waiting:bool,
 }
+impl Default for PreviewCache {
+    fn default()->Self {Self::with_edge(EDGE)}
+}
 impl PreviewCache {
+    fn with_edge(edge:u16)->Self {
+        Self {edge,worker:None,unavailable:false,generation:0,pending:BTreeSet::new(),
+            values:BTreeMap::new(),order:VecDeque::new(),waiting:false}
+    }
+    pub(super) fn hover()->Self {Self::with_edge(HOVER_EDGE)}
+    pub(super) fn generation(&self)->u64 {self.generation}
+    fn entry_limit(&self)->usize {if self.edge==EDGE {MAX_CACHED} else {4}}
+    fn queue_limit(&self)->usize {if self.edge==EDGE {MAX_QUEUE} else {2}}
     pub(super) fn clear(&mut self) {
         self.generation=self.generation.wrapping_add(1);
         self.pending.clear();self.values.clear();self.order.clear();self.waiting=false;
     }
     fn insert(&mut self,path:PathBuf,preview:Option<Preview>) {
         if !self.values.contains_key(&path) {
-            if self.values.len()>=MAX_CACHED {
+            if self.values.len()>=self.entry_limit() {
                 if let Some(old)=self.order.pop_front() {self.values.remove(&old);}
             }
             self.order.push_back(path.clone());
@@ -159,9 +171,9 @@ impl PreviewCache {
         if let Some(value)=self.values.get(path) {return value.clone();}
         if self.unavailable {return None;}
         if self.worker.is_none() {
-            match Worker::start() {Ok(worker)=>self.worker=Some(worker),Err(_)=>{self.unavailable();return None;}}
+            match Worker::start(self.edge) {Ok(worker)=>self.worker=Some(worker),Err(_)=>{self.unavailable();return None;}}
         }
-        if !self.pending.contains(path) && self.pending.len()<MAX_QUEUE {
+        if !self.pending.contains(path) && self.pending.len()<self.queue_limit() {
             let job=Job {generation:self.generation,root:root.to_path_buf(),path:path.to_path_buf()};
             match self.worker.as_ref().expect("started worker").jobs.try_send(job) {
                 Ok(())=>{self.pending.insert(path.to_path_buf());}
@@ -180,12 +192,12 @@ mod tests {
     use super::*;
     #[test]
     fn bridge_packet_is_bounded_and_rejects_truncation() {
-        assert_eq!(read_preview(&[0;4][..]).unwrap(),None);
+        assert_eq!(read_preview(&[0;4][..],EDGE).unwrap(),None);
         let packet=[1,0,1,0,10,20,30,255];
-        assert_eq!(read_preview(&packet[..]).unwrap().unwrap().rgba,vec![10,20,30,255]);
-        for n in 0..packet.len() {assert!(read_preview(&packet[..n]).is_err());}
-        assert!(read_preview(&[1,1,1,0][..]).is_err());
-        assert!(read_preview(&[0,0,1,0][..]).is_err());
+        assert_eq!(read_preview(&packet[..],EDGE).unwrap().unwrap().rgba,vec![10,20,30,255]);
+        for n in 0..packet.len() {assert!(read_preview(&packet[..n],EDGE).is_err());}
+        assert!(read_preview(&[1,1,1,0][..],EDGE).is_err());
+        assert!(read_preview(&[0,0,1,0][..],EDGE).is_err());
     }
     #[test]
     fn stale_generation_and_duplicate_requests_do_not_publish_old_data() {
@@ -205,6 +217,17 @@ mod tests {
         cache.begin_frame();assert!(!cache.pending.contains(path));
         assert_eq!(cache.get(Path::new("root"),path),None);assert!(!cache.waiting());
         assert!(receive.try_recv().is_err());
+    }
+    #[test]
+    fn hover_cache_has_separate_bounds() {
+        let mut cache=PreviewCache::hover();
+        for i in 0..10 {cache.insert(PathBuf::from(i.to_string()),None);}
+        assert_eq!(cache.values.len(),4);
+        assert_eq!(cache.queue_limit(),2);
+        let mut packet=Vec::from([0,3,1,0]); // 768 x 1
+        packet.resize(4+768*4,255);
+        assert!(read_preview(packet.as_slice(),EDGE).is_err());
+        assert_eq!(read_preview(packet.as_slice(),HOVER_EDGE).unwrap().unwrap().width,768);
     }
     #[test]
     fn cached_entries_are_bounded() {

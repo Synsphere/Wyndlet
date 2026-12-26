@@ -315,7 +315,7 @@ fn modified_date(time: Option<SystemTime>) -> String {
     y+=i64::from(m<=2);
     format!("{y:04}-{m:02}-{d:02}")
 }
-fn png_preview(root: &Path, path: &Path) -> Option<Preview> {
+fn png_preview(root: &Path, path: &Path, edge:u16) -> Option<Preview> {
     if !is_png(path) { return None; }
     let path = inside(root, path).ok()?;
     let meta = fs::metadata(&path).ok()?;
@@ -329,7 +329,7 @@ fn png_preview(root: &Path, path: &Path) -> Option<Preview> {
     limits.max_image_height = Some(2048);
     limits.max_alloc = Some(32 * 1024 * 1024);
     reader.limits(limits);
-    let img = reader.decode().ok()?.thumbnail(256, 256).to_rgba8();
+    let img = reader.decode().ok()?.thumbnail(u32::from(edge),u32::from(edge)).to_rgba8();
     Some(Preview { width: img.width() as u16, height: img.height() as u16, rgba: img.into_raw() })
 }
 impl Browser {
@@ -1371,11 +1371,14 @@ impl MouseEvents {
 }
 
 fn serve_connection(browser: &mut Browser, mut input: impl io::Read, mut output: impl io::Write) -> io::Result<()> {
+    use wyndlet_surface::spatial_hover as hover;
     // Scene revisions are scoped to the connection; directory, selection and
     // presentation mode remain owned by the persistent application process.
     let mut current: Option<Scene> = None;
     let mut held=None;
     let mut mouse=MouseEvents::new();
+    let mut hover_cache=PreviewCache::hover();
+    let mut hover_generation=browser.preview_cache.generation();
     browser.stop_scroll(); // Do not carry a timed gesture across reattachments.
     browser.view.renderer_clip=false;
     browser.view.context_menu=false;
@@ -1384,6 +1387,18 @@ fn serve_connection(browser: &mut Browser, mut input: impl io::Read, mut output:
     while let Some((request, clipped)) = viewport_clip::read_request(&mut input)? {
         if clipped && !current.as_ref().is_some_and(viewport_clip::advertised) {
             return Err(invalid("unnegotiated viewport clipping"));
+        }
+        if let Some(node)=hover::request_node(request) {
+            let scene=current.as_ref().ok_or_else(||invalid("initial scene required"))?;
+            if !hover::advertised(scene) || !scene.actionable(Command {revision:request.revision(),node:u32::from(node)})
+                || held.is_some() || mouse.pressed.is_some() || browser.view.context_menu {
+                return Err(invalid("stale or unsupported hover query"));
+            }
+            let generation=browser.preview_cache.generation();
+            if generation!=hover_generation {hover_cache.clear();hover_generation=generation;}
+            let reply=hover_reply(browser,&mut hover_cache,scene.revision,node)?;
+            hover::write_reply(&mut output,&reply)?;
+            continue; // Separate reply; do not mutate scene, selection or mouse lifecycle.
         }
         if let Request::Input(frame)=request {
             if frame.event.observation() {
@@ -1457,15 +1472,57 @@ fn serve_connection(browser: &mut Browser, mut input: impl io::Read, mut output:
             .filter(|t| scene.actionable(Command { revision, node:t.0 }));
         if target.is_none() { held = None; }
         scene.groups.push(pointer::capture_marker(target)?);
+        if scene.groups.len()<graph::MAX_GROUPS {scene.groups.push(hover::marker());}
         wire::write_scene(&mut output, &scene)?;
         current = Some(scene);
     }
     Ok(())
 }
 
+fn hover_reply(browser:&Browser,cache:&mut PreviewCache,revision:u64,node:u16)
+    ->io::Result<wyndlet_surface::spatial_hover::HoverReply> {
+    use wyndlet_surface::spatial_hover::{HoverReply,MAX_TEXT};
+    cache.begin_frame();
+    let (name,details,path)=if (100..=111).contains(&node) {
+        let entry=browser.view.visible_gallery.get(usize::from(node-100))
+            .and_then(|&i|browser.entries.get(i)).ok_or_else(||invalid("missing hover item"))?;
+        let kind=if entry.directory {"DIRECTORY".into()} else {
+            format!("{} FILE",entry.path.extension().unwrap_or_default().to_string_lossy())
+        };
+        let details=if entry.directory {format!("{kind} | UTC {}",modified_date(entry.modified))}
+            else {format!("{kind} | {} B | UTC {}",entry.bytes,modified_date(entry.modified))};
+        (label(&entry.name.to_string_lossy(),MAX_TEXT),label(&details,MAX_TEXT),(!entry.directory).then_some(entry.path.as_path()))
+    } else if (200..=206).contains(&node) {
+        let path=browser.tree.visible.get(usize::from(node-200)).ok_or_else(||invalid("missing hover folder"))?;
+        (label(&path.file_name().unwrap_or_else(||std::ffi::OsStr::new("ROOT")).to_string_lossy(),MAX_TEXT),"DIRECTORY".into(),None)
+    } else {return Err(invalid("invalid hover node"));};
+    let preview=path.and_then(|p|cache.get(&browser.root,p));
+    Ok(HoverReply {revision,node,pending:cache.waiting(),name,details,preview})
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn hover_query_does_not_advance_scene_or_select_folder() {
+        use wyndlet_surface::spatial_hover as hover;
+        let fixture=Fixture::new();
+        fs::create_dir(fixture.0.join("album")).unwrap();
+        let mut browser=Browser::new(fixture.0.clone()).unwrap();
+        let mut input=Vec::new();
+        pointer::write_request(&mut input,Request::Activation(Command::INITIAL)).unwrap();
+        pointer::write_request(&mut input,hover::request(1,100)).unwrap();
+        pointer::write_request(&mut input,Request::Activation(Command {revision:1,node:100})).unwrap();
+        let mut output=Vec::new();serve_connection(&mut browser,input.as_slice(),&mut output).unwrap();
+        let mut stream=output.as_slice();
+        let hover::Packet::Scene(initial)=hover::read_packet(&mut stream).unwrap() else {panic!()};
+        assert_eq!(initial.revision,1);assert!(hover::advertised(&initial));
+        let hover::Packet::Hover(reply)=hover::read_packet(&mut stream).unwrap() else {panic!()};
+        assert!(reply.matches(1,100));assert_eq!(reply.name,"album");assert!(!reply.pending);assert!(reply.preview.is_none());
+        let hover::Packet::Scene(next)=hover::read_packet(&mut stream).unwrap() else {panic!()};
+        assert_eq!(next.revision,2);assert!(stream.is_empty());
+        assert_eq!(browser.directory,browser.root);
+    }
     #[test]
     fn mouse_observations_do_not_advance_revisions_and_double_click_opens() {
         let fixture=Fixture::new();

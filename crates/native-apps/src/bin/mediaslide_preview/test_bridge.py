@@ -30,6 +30,19 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(len(data), 4 + 256 * 64 * 4 + 8)
         self.assertEqual(data[-8:], b'\0' * 8)
 
+    def test_larger_cache_only_request(self):
+        seen = []
+        def lookup(path, size):
+            seen.append((path, size))
+            return Image.new('RGBA', (1024, 512))
+        sink = io.BytesIO()
+        serve(io.BytesIO(request('photo.png')), sink, lookup, 768)
+        self.assertEqual(seen, [('photo.png', (768, 768))])
+        self.assertEqual(struct.unpack('<HH', sink.getvalue()[:4]), (768, 384))
+        self.assertEqual(len(sink.getvalue()), 4 + 768 * 384 * 4)
+        with self.assertRaises(ValueError):
+            serve(io.BytesIO(), io.BytesIO(), lookup, 1024)
+
     def test_truncated_request_never_calls_lookup(self):
         packet = request('a.png')
         for n in range(len(packet)):

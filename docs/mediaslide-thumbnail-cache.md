@@ -29,6 +29,13 @@ The existing status-card refresh sentinel requests new snapshots while visible
 thumbnails are pending. Refresh/navigation invalidates previous results by
 generation; the worker and cache have fixed queue and entry limits.
 
-The WYS2 scene image edge remains 256 pixels. Hover enlargement therefore uses
-the existing gallery image; a separate high-resolution hover reply protocol
-is future work, not part of this change.
+The WYS2 scene image edge remains 256 pixels. A separately negotiated HPR1
+hover lookup uses the same ThumbMoves API at 768 pixels, with a separate
+four-entry cache and two pending jobs. Requests name only the current revision
+and live gallery/tree node; the cog resolves its path internally. Pending
+lookups return immediately and the compositor retries at a bounded cadence.
+The WYR1 reply carries an ASCII display name, type/size/date and optional RGBA
+preview without changing scene revisions or allocating nodes. Older viewers
+and cogs continue to use the original thumbnails. A cache hit may be smaller
+than requested; nothing is artificially upscaled by the loader. The existing
+bounded PNG fallback remains available for cache misses.
