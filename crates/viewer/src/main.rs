@@ -3,6 +3,7 @@
 mod acceptance;
 mod camera_view;
 mod geometry;
+mod group_markers;
 mod pointer;
 mod presentation;
 mod spatial_guides;
@@ -12,8 +13,8 @@ use bevy::{
     asset::RenderAssetUsages,
     image::{CompressedImageFormats, ImageSampler, ImageType},
     light::{
-        CascadeShadowConfigBuilder, DirectionalLightShadowMap, EnvironmentMapLight, NotShadowCaster,
-        NotShadowReceiver,
+        CascadeShadowConfigBuilder, DirectionalLightShadowMap, EnvironmentMapLight,
+        NotShadowCaster, NotShadowReceiver,
     },
     prelude::*,
     window::{PrimaryWindow, WindowEvent, WindowResolution},
@@ -22,6 +23,7 @@ use camera_view::View;
 use pointer::{PointerAction, PointerTimeline};
 use presentation::{Feedback, Presentation};
 use theme::{GeometrySettings, MaterialSettings, PreparedChrome, ThemeConfig};
+use wyndlet_core::groups::{Arrangement, MoveSet, WindowSet};
 use wyndlet_core::motion::ClickCapture;
 use wyndlet_core::nine_slice::NineSlice;
 use wyndlet_core::spatial::{self, DockSlot, Guides};
@@ -106,6 +108,7 @@ enum GrabKind {
     Move {
         anchor: Vec3,
         plane_z: f32,
+        members: MoveSet,
     },
     Rotate,
     Resize {
@@ -189,7 +192,7 @@ fn main() {
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {
                 title: format!(
-                    "Wyndlet | {} | Perspective | Drag title • Right-drag rotate • 1–4 restore • R reset • F7 camera • F8 shadows • Shift align • Ctrl+arrows dock",
+                    "Wyndlet | {} | Perspective | Drag title • Right-drag rotate • 1–4 restore • R reset • F7 camera • F8 shadows • Shift align • Ctrl+arrows dock • Ctrl+click select • Ctrl+G group • Ctrl+T tile",
                     settings.name
                 ),
                 resolution: WindowResolution::new(1440, 900),
@@ -230,6 +233,7 @@ fn main() {
                 sync_chrome,
                 style_scene,
                 spatial_guides::sync,
+                group_markers::sync,
             )
                 .chain(),
         )
@@ -391,6 +395,7 @@ fn setup(
     ));
     let cube = meshes.add(Cuboid::new(1., 1., 1.));
     let quad = meshes.add(Rectangle::new(1., 1.));
+    let marker_materials = group_markers::MarkerMaterials::new(&mut materials);
     let frame = colour(&mut materials, p.dock_frame, false, surface_material);
     let body = chrome.body.take().expect("prepared body texture");
     let title = chrome.title.take().expect("prepared title texture");
@@ -468,7 +473,9 @@ fn setup(
             Vec3::new(0.012, 12., 0.012),
             None,
         );
-        commands.entity(line).insert((NotShadowCaster, NotShadowReceiver));
+        commands
+            .entity(line)
+            .insert((NotShadowCaster, NotShadowReceiver));
     }
     for i in -6..=6 {
         let line = box_part(
@@ -481,7 +488,9 @@ fn setup(
             Vec3::new(18., 0.012, 0.012),
             None,
         );
-        commands.entity(line).insert((NotShadowCaster, NotShadowReceiver));
+        commands
+            .entity(line)
+            .insert((NotShadowCaster, NotShadowReceiver));
     }
 
     for id in AppId::ALL {
@@ -493,6 +502,7 @@ fn setup(
                 Visibility::Visible,
             ))
             .id();
+        group_markers::spawn(&mut commands, root, id, &cube, &marker_materials);
         let hit = |part| Some(Hit { app: id, part });
         let layout = model.0.layout(id);
         // Independent meshes receive their real local geometry from the
@@ -676,6 +686,7 @@ fn setup(
             geometry,
         );
     }
+    commands.insert_resource(marker_materials);
     // A separate physical launcher restores closed/minimised local demo windows.
     let dock = commands
         .spawn((
@@ -1037,6 +1048,7 @@ fn begin_grab(
     button: MouseButton,
     camera: (&Camera, &GlobalTransform),
     lock_aspect: bool,
+    allowed: WindowSet,
 ) -> Option<Grab> {
     if hit.part == Part::Dock {
         return None;
@@ -1046,6 +1058,11 @@ fn begin_grab(
     model.dispatch(hit.app, Action::Focus);
     if model.window(hit.app).mode != Mode::Normal {
         return None;
+    }
+    if button == MouseButton::Left && matches!(hit.part, Part::Title | Part::Body | Part::Surface) {
+        model.select_for_move(hit.app, allowed);
+    } else {
+        model.select_single(hit.app);
     }
     let initial = model.window(hit.app).pose;
     let kind = if button == MouseButton::Right {
@@ -1064,7 +1081,11 @@ fn begin_grab(
         })
     } else if hit.part == Part::Title {
         let plane_z = model.displayed_depth(hit.app);
-        plane_point(origin, dir, plane_z).map(|anchor| GrabKind::Move { anchor, plane_z })
+        plane_point(origin, dir, plane_z).map(|anchor| GrabKind::Move {
+            anchor,
+            plane_z,
+            members: model.capture_move(hit.app, allowed),
+        })
     } else {
         None
     }?;
@@ -1081,7 +1102,7 @@ fn drag_pose(grab: Grab, cursor: Vec2, origin: Vec3, dir: Vec3) -> Pose {
     let delta = cursor - grab.cursor;
     let mut pose = grab.initial;
     match grab.kind {
-        GrabKind::Move { anchor, plane_z } => {
+        GrabKind::Move { anchor, plane_z, .. } => {
             if let Some(point) = plane_point(origin, dir, plane_z) {
                 pose.x += point.x - anchor.x;
                 pose.y += point.y - anchor.y;
@@ -1117,6 +1138,14 @@ fn update_grab(
     if model.presented(grab.app) && model.window(grab.app).mode == Mode::Normal {
         if let Ok(ray) = camera.0.viewport_to_world(camera.1, cursor) {
             let raw = drag_pose(grab, cursor, ray.origin, *ray.direction);
+            if let GrabKind::Move { members, .. } = grab.kind {
+                if members.members().len() > 1 {
+                    // All members receive exactly one common bounded translation.
+                    // Single-window snap guides must not deform a rigid group.
+                    model.translate_group(members, raw.x - grab.initial.x, raw.y - grab.initial.y);
+                    return Guides::default();
+                }
+            }
             if align && matches!(grab.kind, GrabKind::Move { .. }) && cursor != grab.cursor {
                 let neighbours = AppId::ALL
                     .into_iter()
@@ -1170,6 +1199,7 @@ fn interact(
     }
     if keys.just_pressed(KeyCode::Tab) {
         model.0.cycle_focus();
+        model.0.clear_selection();
         interaction.cancel();
         interaction.pointer.reset(true, window.cursor_position());
         return;
@@ -1182,6 +1212,7 @@ fn interact(
     ]) {
         if keys.just_pressed(key) {
             model.0.dispatch(id, Action::Restore);
+            model.0.clear_selection();
             interaction.cancel();
             interaction.pointer.reset(true, window.cursor_position());
             return;
@@ -1203,6 +1234,34 @@ fn interact(
     }
     let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
     let align = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+    let allowed = WindowSet::from_filter(|id| presentation.window(id).interactive());
+    if interaction.grab.is_none() && interaction.press.held().is_none() {
+        let selection_command = if keys.just_pressed(KeyCode::Escape) {
+            model.0.clear_selection();
+            true
+        } else if ctrl && keys.just_pressed(KeyCode::KeyA) {
+            model.0.select_all(allowed);
+            true
+        } else if ctrl && keys.just_pressed(KeyCode::KeyG) {
+            if align {
+                model.0.ungroup_selection();
+            } else {
+                model.0.group_selection();
+            }
+            true
+        } else if ctrl && keys.just_pressed(KeyCode::KeyT) {
+            let kind = if align { Arrangement::Cascade } else { Arrangement::Tile };
+            model.0.arrange_selection(kind, allowed);
+            true
+        } else {
+            false
+        };
+        if selection_command {
+            interaction.cancel();
+            interaction.pointer.reset(true, window.cursor_position());
+            return;
+        }
+    }
     // Dock shortcuts only affect a settled normal window; never steal capture.
     if ctrl && interaction.grab.is_none() && interaction.press.held().is_none() {
         if let Some(id) = model
@@ -1233,7 +1292,9 @@ fn interact(
         }
     }
     if interaction.grab.is_some_and(|grab| {
-        !model.0.presented(grab.app) || model.0.window(grab.app).mode != Mode::Normal
+        !model.0.selectable(grab.app)
+            || matches!(grab.kind, GrabKind::Move { members, .. }
+                if members.members().iter().any(|id| !model.0.selectable(id)))
     }) {
         interaction.cancel();
     }
@@ -1263,12 +1324,23 @@ fn interact(
                 if let Some(hit) = hit_at(cursor, &model.0, &presentation, camera, &hits) {
                     if button == MouseButton::Left && hit.part.click_action().is_some() {
                         interaction.press.arm(hit);
+                    } else if button == MouseButton::Left
+                        && ctrl
+                        && matches!(hit.part, Part::Title | Part::Body | Part::Surface)
+                    {
+                        if model.0.selectable(hit.app) {
+                            model.0.dispatch(hit.app, Action::Focus);
+                            model.0.toggle_selection(hit.app);
+                        }
                     } else {
                         let lock_aspect =
                             keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
-                        interaction.grab =
-                            begin_grab(&mut model.0, hit, cursor, button, camera, lock_aspect);
+                        interaction.grab = begin_grab(
+                            &mut model.0, hit, cursor, button, camera, lock_aspect, allowed,
+                        );
                     }
+                } else if button == MouseButton::Left && !ctrl {
+                    model.0.clear_selection();
                 }
             }
             PointerAction::Release(button, cursor) => {
@@ -1281,9 +1353,8 @@ fn interact(
                     interaction.grab = None;
                     interaction.guides = Guides::default();
                 } else if button == MouseButton::Left && interaction.press.held().is_some() {
-                    let over = cursor.and_then(|cursor| {
-                        hit_at(cursor, &model.0, &presentation, camera, &hits)
-                    });
+                    let over = cursor
+                        .and_then(|cursor| hit_at(cursor, &model.0, &presentation, camera, &hits));
                     if let Some(hit) = interaction.press.release(over) {
                         activate_control(&mut model.0, hit);
                     }
@@ -1298,14 +1369,8 @@ fn interact(
     if let Some(grab) = interaction.grab {
         if buttons.pressed(grab.button) {
             if let Some(cursor) = interaction.pointer.cursor() {
-                interaction.guides = update_grab(
-                    &mut model.0,
-                    &presentation,
-                    grab,
-                    cursor,
-                    camera,
-                    align,
-                );
+                interaction.guides =
+                    update_grab(&mut model.0, &presentation, grab, cursor, camera, align);
             } else {
                 interaction.guides = Guides::default();
             }
@@ -1318,9 +1383,10 @@ fn interact(
     if !buttons.pressed(MouseButton::Left) {
         interaction.press.cancel();
     }
-    interaction.hovered = interaction.pointer.cursor().and_then(|cursor| {
-        hit_at(cursor, &model.0, &presentation, camera, &hits)
-    });
+    interaction.hovered = interaction
+        .pointer
+        .cursor()
+        .and_then(|cursor| hit_at(cursor, &model.0, &presentation, camera, &hits));
 }
 
 /// Toggle only the shadow map. Camera, materials, local window state and the
@@ -1354,6 +1420,7 @@ mod drag_tests {
             kind: GrabKind::Move {
                 anchor: Vec3::ZERO,
                 plane_z: 0.0,
+                members: MoveSet::single(AppId::Terminal, Pose::default()),
             },
             initial: Pose::default(),
             cursor: Vec2::new(100.0, 100.0),

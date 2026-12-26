@@ -127,8 +127,15 @@ pub(crate) fn trace_scene(
     let guide_x = guide_value(interaction.guides.x);
     let guide_y = guide_value(interaction.guides.y);
     let orbit = view.orbit();
+    let ids = |set: wyndlet_core::groups::WindowSet| {
+        set.iter().map(|id| id.index().to_string()).collect::<Vec<_>>().join(",")
+    };
+    let selection = ids(model.0.selection());
+    let groups = AppId::ALL.into_iter().map(|id| {
+        format!("[{}]", ids(model.0.group_members(id)))
+    }).collect::<Vec<_>>().join(",");
     let line = format!(
-        "{{\"focused\":{focused},\"grabbed\":{grabbed},\"snapGuides\":[{guide_x},{guide_y}],\"pressed\":{pressed},\"hovered\":{hovered},\"depression\":{depression:.5},\"settled\":{settled},\"keyShadows\":{shadows},\"cameraMode\":\"{mode}\",\"cameraTarget\":\"{:?}\",\"cameraTransition\":{},\"cameraFlatten\":{:.5},\"cameraOrbit\":[{:.5},{:.5}],\"cameraZoom\":{:.5},\"windowFocused\":{},\"windows\":[{}],\"points\":{{{}}}}}",
+        "{{\"focused\":{focused},\"grabbed\":{grabbed},\"selection\":[{selection}],\"groups\":[{groups}],\"snapGuides\":[{guide_x},{guide_y}],\"pressed\":{pressed},\"hovered\":{hovered},\"depression\":{depression:.5},\"settled\":{settled},\"keyShadows\":{shadows},\"cameraMode\":\"{mode}\",\"cameraTarget\":\"{:?}\",\"cameraTransition\":{},\"cameraFlatten\":{:.5},\"cameraOrbit\":[{:.5},{:.5}],\"cameraZoom\":{:.5},\"windowFocused\":{},\"windows\":[{}],\"points\":{{{}}}}}",
         view.target(),
         view.transitioning(),
         view.flatten(),

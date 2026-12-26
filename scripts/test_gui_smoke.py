@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from PIL import Image, ImageDraw
 
-from gui_smoke import DesktopSmoke, binary_sha256, changed_pixels, check_camera_switch, check_dock_slot, projected_shell_bounds, check_unlit_content, content_present, content_region
+from gui_smoke import DesktopSmoke, binary_sha256, changed_pixels, check_camera_switch, check_dock_slot, check_group_translation, check_tiling, projected_shell_bounds, check_unlit_content, content_present, content_region
 
 
 class SmokeEvidenceTests(unittest.TestCase):
@@ -71,6 +71,29 @@ class SmokeEvidenceTests(unittest.TestCase):
             check_dock_slot({'windows': [dict(window, dockSlot='Right')]}, 0, 'Right')
         with self.assertRaises(RuntimeError):
             check_dock_slot({'windows': [dict(window, pose=[-2.65, .8, .1, 0., 1., 1.])]}, 0, 'Left')
+
+    def test_group_evidence_requires_rigid_and_scoped_translation(self):
+        before = {'windows': [{'mode': 'Normal', 'pose': [float(i), 0., .1, 0., 1., 1.]}
+                              for i in range(4)]}
+        after = json.loads(json.dumps(before))
+        for i in (0, 1):
+            after['windows'][i]['pose'][0] += .25
+        check_group_translation(before, after, [0, 1])
+        after['windows'][1]['pose'][1] += .1
+        with self.assertRaisesRegex(RuntimeError, 'not rigid'):
+            check_group_translation(before, after, [0, 1])
+        after['windows'][1]['pose'][1] -= .1
+        after['windows'][2]['pose'][0] += .1
+        with self.assertRaisesRegex(RuntimeError, 'unrelated'):
+            check_group_translation(before, after, [0, 1])
+
+    def test_tiling_evidence_rejects_overlap(self):
+        trace = {'windows': [{'mode': 'Normal', 'pose': [x, 0., 0., 0., 1., 1.]}
+                             for x in (-2.4, 2.4)]}
+        check_tiling(trace, [0, 1])
+        trace['windows'][1]['pose'][0] = -2.4
+        with self.assertRaisesRegex(RuntimeError, 'overlap'):
+            check_tiling(trace, [0, 1])
 
     def test_binary_evidence_digest(self):
         with tempfile.TemporaryDirectory() as folder:

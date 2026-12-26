@@ -1,9 +1,11 @@
 //! Pure desktop policy and hit-testing. No renderer or platform dependencies.
 
+pub mod groups;
 pub mod motion;
 pub mod nine_slice;
 pub mod spatial;
 
+use groups::WindowSet;
 use spatial::DockSlot;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -218,6 +220,8 @@ pub struct Desktop {
     focused: Option<AppId>,
     // A docked window retains its original floating pose across slot changes.
     docking: [Option<(DockSlot, Pose)>; 4],
+    selection: WindowSet,
+    groups: [WindowSet; 4],
 }
 impl Default for Desktop {
     fn default() -> Self {
@@ -237,6 +241,8 @@ impl Default for Desktop {
             order: AppId::ALL,
             focused: Some(AppId::Notes),
             docking: [None; 4],
+            selection: WindowSet::default(),
+            groups: [WindowSet::default(); 4],
         }
     }
 }
@@ -307,8 +313,7 @@ impl Desktop {
             self.undock(id);
             return;
         }
-        let original = self.docking[id.index()]
-            .map_or(self.window(id).pose, |(_, pose)| pose);
+        let original = self.docking[id.index()].map_or(self.window(id).pose, |(_, pose)| pose);
         self.docking[id.index()] = Some((slot, original));
         self.windows[id.index()].pose = slot.pose();
         self.focus(id);
@@ -340,6 +345,7 @@ impl Desktop {
             self.order[i..].rotate_left(1);
         }
         self.focused = Some(id);
+        self.prune_selection();
     }
     fn choose_focus(&mut self) {
         self.focused = self
@@ -379,6 +385,7 @@ impl Desktop {
                 }
             }
         }
+        self.prune_selection();
     }
     pub fn cycle_focus(&mut self) {
         let start = self.focused.map_or(3, AppId::index);

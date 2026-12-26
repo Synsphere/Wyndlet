@@ -60,6 +60,39 @@ def check_dock_slot(trace, app, slot):
         raise RuntimeError(f'Docked shell is not inside the {slot} half')
 
 
+def check_group_translation(before, after, members):
+    """Assert rigid movement, unchanged shape/rotation, and no unrelated moves."""
+    members = set(members)
+    offsets = []
+    for app in range(4):
+        a, b = state_of(before, app), state_of(after, app)
+        if app not in members:
+            if a != b:
+                raise RuntimeError('Group movement changed an unrelated window')
+            continue
+        if a['pose'][2:] != b['pose'][2:] or b['mode'] != 'Normal':
+            raise RuntimeError('Group movement changed shape, rotation or mode')
+        offsets.append([b['pose'][j] - a['pose'][j] for j in range(2)])
+    if not offsets or max(map(abs, offsets[0])) < .05:
+        raise RuntimeError('Group did not move')
+    if any(abs(d[j] - offsets[0][j]) > .0001 for d in offsets for j in range(2)):
+        raise RuntimeError('Group movement was not rigid')
+
+
+def check_tiling(trace, members):
+    bounds = []
+    for app in members:
+        pose = state_of(trace, app)['pose']
+        left, right, bottom, top = projected_shell_bounds(pose)
+        if pose[2:4] != [0., 0.] or not (-4.901 <= left < right <= 4.901 and
+                                           -3.001 <= bottom < top <= 3.201):
+            raise RuntimeError('Tiled window is rotated or outside the desk')
+        for a, b, c, d in bounds:
+            if min(right, b) - max(left, a) > .001 and min(top, d) - max(bottom, c) > .001:
+                raise RuntimeError('Tiled windows overlap')
+        bounds.append((left, right, bottom, top))
+
+
 def content_region(trace, app):
     """Interior sample of the application, avoiding the title and frame."""
     x, y = trace['points'][f'{app}:Surface']
@@ -605,6 +638,77 @@ class DesktopSmoke:
                   state_of(t, app)['pose'] == saved)
         self.screenshot('08-floating-restored')
 
+    def group_preview(self):
+        self.initial_desktop()
+        self.switch_camera('Orthographic')
+        baseline = self.screenshot('01-group-baseline')
+
+        def shortcut(key, shift=False):
+            self.command('keydown', 'Control_L')
+            if shift:
+                self.command('keydown', 'Shift_L')
+            try:
+                self.key(key)
+            finally:
+                if shift:
+                    self.command('keyup', 'Shift_L')
+                self.command('keyup', 'Control_L')
+
+        # Native Ctrl-click selection; no direct model injection.
+        for app, expected in [(0, [0]), (1, [0, 1])]:
+            self.move(self.position(app, 'Title'))
+            self.command('keydown', 'Control_L')
+            try:
+                self.command('mousedown', 1)
+                try:
+                    self.wait('selection changed on press', lambda t: t['selection'] == expected and
+                              t['grabbed'] == -1 and t['pressed'] is None)
+                finally:
+                    self.command('mouseup', 1)
+            finally:
+                self.command('keyup', 'Control_L')
+        selected = self.screenshot('02-multi-selection', baseline, min_change=.0001)
+        shortcut('g')
+        self.wait('linked group', lambda t: t['groups'] == [[0, 1], [0, 1], [], []])
+        linked = self.screenshot('03-group-badges', selected, min_change=.00003)
+        self.key('Escape')
+        self.wait('selection cleared, group retained', lambda t: t['selection'] == [] and
+                  t['groups'][0] == [0, 1])
+        before = self.state()
+        self.burst_drag(0, 'Title', 1, 32, 15)
+        moved = self.wait('group recall and move complete', lambda t: t['selection'] == [0, 1] and
+                          t['grabbed'] == -1 and abs(state_of(t, 1)['pose'][0] - state_of(before, 1)['pose'][0]) > .05)
+        check_group_translation(before, moved, [0, 1])
+        moved_screen = self.screenshot('04-rigid-group-drag', linked)
+        shortcut('g', shift=True)
+        self.wait('group dissolved', lambda t: t['groups'] == [[], [], [], []])
+        self.screenshot('05-ungrouped', moved_screen, min_change=.00003)
+        before = self.state()
+        shortcut('t')
+        tiled_pair = self.wait('tile selected pair', lambda t: t['selection'] == [0, 1] and
+                               state_of(t, 0)['pose'][2:4] == [0., 0.] and
+                               state_of(t, 1)['pose'][2:4] == [0., 0.])
+        check_tiling(tiled_pair, [0, 1])
+        if any(state_of(before, i) != state_of(tiled_pair, i) for i in [2, 3]):
+            raise RuntimeError('Tiling changed unselected windows')
+        self.screenshot('06-tiled-pair')
+        shortcut('a')
+        self.wait('all normal windows selected', lambda t: t['selection'] == [0, 1, 2, 3])
+        shortcut('t')
+        tiled = self.wait('tile four', lambda t: all(w['pose'][2:4] == [0., 0.] for w in t['windows']) and
+                          all(w['pose'][4] < 1.1 for w in t['windows']))
+        check_tiling(tiled, range(4))
+        tile_screen = self.screenshot('07-tiled-all')
+        shortcut('t', shift=True)
+        cascade = self.wait('cascade four', lambda t: all(w['pose'][4:6] == [1., 1.] for w in t['windows']))
+        if len({tuple(w['pose'][:2]) for w in cascade['windows']}) != 4:
+            raise RuntimeError('Cascade did not offset every window')
+        self.screenshot('08-cascaded-all', tile_screen)
+        self.reset()
+        self.wait('reset cleared group and selection', lambda t: t['groups'] == [[], [], [], []] and
+                  t['selection'] == [])
+        self.screenshot('09-group-reset')
+
     def lighting_preview(self):
         initial, regions = self.initial_desktop()
         if not initial['keyShadows']:
@@ -659,13 +763,14 @@ def main():
     previews.add_argument('--lighting-preview', action='store_true', help='Compare a shadow-enabled theme with its own shadow map disabled')
     previews.add_argument('--camera-preview', action='store_true', help='Exercise both native camera projections on an isolated desktop')
     previews.add_argument('--spatial-preview', action='store_true', help='Exercise alignment guides and docking on an isolated desktop')
+    previews.add_argument('--group-preview', action='store_true', help='Exercise native multi-selection, grouping and arrangements')
     args = parser.parse_args()
     if args.lighting_preview:
         if not args.theme or args.preview_baseline:
             parser.error('--lighting-preview requires --theme and forbids --preview-baseline')
-    elif args.camera_preview or args.spatial_preview:
+    elif args.camera_preview or args.spatial_preview or args.group_preview:
         if args.preview_baseline:
-            parser.error('Camera/spatial previews forbid --preview-baseline')
+            parser.error('Camera/spatial/group previews forbid --preview-baseline')
     elif bool(args.theme) != bool(args.preview_baseline):
         parser.error('--theme and --preview-baseline must be used together')
     if os.name != 'posix' or not os.environ.get('DISPLAY'):
@@ -684,6 +789,8 @@ def main():
             run.camera_preview()
         elif args.spatial_preview:
             run.spatial_preview()
+        elif args.group_preview:
+            run.group_preview()
         elif theme is not None:
             run.theme_preview(theme, baseline)
         else:
@@ -699,6 +806,7 @@ def main():
             'lightingPreview': args.lighting_preview,
             'cameraPreview': args.camera_preview,
             'spatialPreview': args.spatial_preview,
+            'groupPreview': args.group_preview,
             'cameraTransitionsObserved': sorted(run.camera_motion_seen),
             'ciSourceCommit': os.environ.get('GITHUB_SHA'),
             'binarySha256': digest, 'requestedBackend': 'vulkan',

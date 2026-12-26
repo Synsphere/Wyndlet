@@ -16,7 +16,7 @@ Status: draft source implementation; source checks and real rendered evidence mu
 
 Two persistent, unlit cuboid guide meshes indicate the chosen world coordinates, extending along the aligned bounds. They have no `Hit` component and do not participate in shadows. Update transform and visibility only when needed. Perspective/depth can create apparent offsets or hide part of a guide behind a rotated solid; these are not screen-space alignment rulers. Front-on orthographic mode gives the most direct view of the desk-plane geometry.
 
-A dock slot centres the shell inside its half with a 0.24-unit gap between opposite slots and respects the current independent window-size limits. This is a physical desk layout, not OS monitor tiling. The maximum width/height constraints may leave unused area in a slot. Docking stores the original normal pose separately; no backend pixel size changes. Automatic reflow, multi-selection/group manipulation, live persistence and per-theme snapping configuration are deferred.
+A dock slot centres the shell inside its half with a 0.24-unit gap between opposite slots and respects the current independent window-size limits. This is a physical desk layout, not OS monitor tiling. The maximum width/height constraints may leave unused area in a slot. Docking stores the original normal pose separately; no backend pixel size changes. Automatic reflow, live persistence and per-theme snapping configuration are deferred. Multi-selection and runtime group manipulation are implemented in the subsequent [M2.8 candidate](m2-groups.md); groups translate without single-window snapping.
 
 ## Tests and actual evidence
 

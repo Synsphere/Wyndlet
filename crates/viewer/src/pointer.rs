@@ -45,7 +45,11 @@ impl PointerTimeline {
     /// Coalesce motion only between button/focus boundaries. Button transitions
     /// retain the cursor position that preceded them, including in a single
     /// frame containing press, movement and release.
-    pub(crate) fn observe(&mut self, primary: Entity, event: &WindowEvent) -> Option<PointerAction> {
+    pub(crate) fn observe(
+        &mut self,
+        primary: Entity,
+        event: &WindowEvent,
+    ) -> Option<PointerAction> {
         match event {
             WindowEvent::WindowFocused(event) if event.window == primary => {
                 self.focused = event.focused;
@@ -64,7 +68,9 @@ impl PointerTimeline {
             WindowEvent::MouseButtonInput(event) if event.window == primary && self.focused => {
                 return match event.state {
                     ButtonState::Pressed => Some(PointerAction::Press(event.button, self.cursor)),
-                    ButtonState::Released => Some(PointerAction::Release(event.button, self.cursor)),
+                    ButtonState::Released => {
+                        Some(PointerAction::Release(event.button, self.cursor))
+                    }
                 };
             }
             _ => {}

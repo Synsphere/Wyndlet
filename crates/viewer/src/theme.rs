@@ -304,7 +304,9 @@ fn light_position(label: &str, position: [f32; 3]) -> Result<(), String> {
     }
     let [x, _, z] = position;
     if x * x + z * z < 0.04 {
-        return Err(format!("{label} must not be zero or parallel to the up axis"));
+        return Err(format!(
+            "{label} must not be zero or parallel to the up axis"
+        ));
     }
     Ok(())
 }

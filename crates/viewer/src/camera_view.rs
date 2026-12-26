@@ -167,8 +167,7 @@ impl View {
             let t = smoothstep(transition.progress.fraction());
             self.current = Sample {
                 orbit: transition.start.orbit.lerp(target.orbit, t),
-                flatten: transition.start.flatten
-                    + (target.flatten - transition.start.flatten) * t,
+                flatten: transition.start.flatten + (target.flatten - transition.start.flatten) * t,
             };
             self.transition = Some(transition);
         }
@@ -178,8 +177,8 @@ impl View {
         if self.transitioning() {
             return;
         }
-        self.current.orbit = (self.current.orbit + delta)
-            .clamp(Vec2::new(-0.48, -0.30), Vec2::new(0.48, 0.30));
+        self.current.orbit =
+            (self.current.orbit + delta).clamp(Vec2::new(-0.48, -0.30), Vec2::new(0.48, 0.30));
         self.orbits[self.target.index()] = self.current.orbit;
     }
 
@@ -289,8 +288,7 @@ pub(crate) fn controls(
         );
     }
     view.zoom(
-        -scroll.delta.y.clamp(-5.0, 5.0) * 0.28
-            - axis(KeyCode::Equal, KeyCode::Minus) * dt * 5.0,
+        -scroll.delta.y.clamp(-5.0, 5.0) * 0.28 - axis(KeyCode::Equal, KeyCode::Minus) * dt * 5.0,
     );
     if let Ok((mut transform, mut projection)) = camera.single_mut() {
         let target = view.transform();
@@ -306,7 +304,7 @@ pub(crate) fn controls(
         *title_state = Some(title);
         let suffix = if title.1 { " (switching)" } else { "" };
         window.title = format!(
-            "Wyndlet | {} | {:?}{} | Drag title • Right-drag rotate • 1–4 restore • R reset • F7 camera • F8 shadows • Shift align • Ctrl+arrows dock",
+            "Wyndlet | {} | {:?}{} | Drag title • Right-drag rotate • 1–4 restore • R reset • F7 camera • F8 shadows • Shift align • Ctrl+arrows dock • Ctrl+click select • Ctrl+G group • Ctrl+T tile",
             settings.name, title.0, suffix
         );
     }

@@ -135,10 +135,26 @@ pub fn align(raw: Pose, neighbours: impl IntoIterator<Item = (AppId, Pose)>) -> 
     // Desk edges and centre are always available; nearest candidate wins.
     let mut target = |bounds: Bounds, is_desk: bool| {
         if is_desk || gap(moving.bottom, moving.top, bounds.bottom, bounds.top) <= NEIGHBOUR_GAP {
-            consider(&mut x, moving.x_points(), bounds.x_points(), bounds, pose.x, -5.0, 5.0);
+            consider(
+                &mut x,
+                moving.x_points(),
+                bounds.x_points(),
+                bounds,
+                pose.x,
+                -5.0,
+                5.0,
+            );
         }
         if is_desk || gap(moving.left, moving.right, bounds.left, bounds.right) <= NEIGHBOUR_GAP {
-            consider(&mut y, moving.y_points(), bounds.y_points(), bounds, pose.y, -3.0, 3.2);
+            consider(
+                &mut y,
+                moving.y_points(),
+                bounds.y_points(),
+                bounds,
+                pose.y,
+                -3.0,
+                3.2,
+            );
         }
     };
     target(Bounds::DESK, true);
@@ -186,10 +202,22 @@ impl DockSlot {
         let middle_x = (desk.left + desk.right) / 2.0;
         let middle_y = (desk.bottom + desk.top) / 2.0;
         let bounds = match self {
-            Self::Left => Bounds { right: middle_x - DOCK_GAP / 2.0, ..desk },
-            Self::Right => Bounds { left: middle_x + DOCK_GAP / 2.0, ..desk },
-            Self::Top => Bounds { bottom: middle_y + DOCK_GAP / 2.0, ..desk },
-            Self::Bottom => Bounds { top: middle_y - DOCK_GAP / 2.0, ..desk },
+            Self::Left => Bounds {
+                right: middle_x - DOCK_GAP / 2.0,
+                ..desk
+            },
+            Self::Right => Bounds {
+                left: middle_x + DOCK_GAP / 2.0,
+                ..desk
+            },
+            Self::Top => Bounds {
+                bottom: middle_y + DOCK_GAP / 2.0,
+                ..desk
+            },
+            Self::Bottom => Bounds {
+                top: middle_y - DOCK_GAP / 2.0,
+                ..desk
+            },
         };
         let width = (bounds.right - bounds.left).min(WINDOW_WIDTH * MAX_SCALE);
         let height = (bounds.top - bounds.bottom).min(WINDOW_HEIGHT * MAX_SCALE);
@@ -216,37 +244,78 @@ mod tests {
 
     #[test]
     fn resized_bounds_keep_top_left_and_account_for_rotation() {
-        let pose = Pose { x: 1.0, y: 0.4, width_scale: 1.4, height_scale: 0.8, ..Pose::default() };
+        let pose = Pose {
+            x: 1.0,
+            y: 0.4,
+            width_scale: 1.4,
+            height_scale: 0.8,
+            ..Pose::default()
+        };
         let b = Bounds::for_pose(pose);
         near(b.left, pose.x - WINDOW_WIDTH / 2.0);
         near(b.top, pose.y + WINDOW_HEIGHT / 2.0);
         near(b.right - b.left, WINDOW_WIDTH * 1.4);
-        let rotated = Bounds::for_pose(Pose { yaw: 0.6, pitch: 0.3, ..pose });
-        near(rotated.right - rotated.left, WINDOW_WIDTH * 1.4 * 0.6_f32.cos() + WINDOW_HEIGHT * 0.8 * 0.6_f32.sin() * 0.3_f32.sin());
-        near(rotated.top - rotated.bottom, WINDOW_HEIGHT * 0.8 * 0.3_f32.cos());
+        let rotated = Bounds::for_pose(Pose {
+            yaw: 0.6,
+            pitch: 0.3,
+            ..pose
+        });
+        near(
+            rotated.right - rotated.left,
+            WINDOW_WIDTH * 1.4 * 0.6_f32.cos()
+                + WINDOW_HEIGHT * 0.8 * 0.6_f32.sin() * 0.3_f32.sin(),
+        );
+        near(
+            rotated.top - rotated.bottom,
+            WINDOW_HEIGHT * 0.8 * 0.3_f32.cos(),
+        );
     }
 
     #[test]
     fn aligns_nearby_edge_and_reports_real_guide() {
-        let other = Pose { x: 2.5, y: 0.0, ..Pose::default() };
-        let raw = Pose { x: 2.5 - WINDOW_WIDTH - 0.08, y: 0.0, ..Pose::default() };
+        let other = Pose {
+            x: 2.5,
+            y: 0.0,
+            ..Pose::default()
+        };
+        let raw = Pose {
+            x: 2.5 - WINDOW_WIDTH - 0.08,
+            y: 0.0,
+            ..Pose::default()
+        };
         let (snapped, guides) = align(raw, [(AppId::Files, other)]);
-        near(Bounds::for_pose(snapped).right, Bounds::for_pose(other).left);
+        near(
+            Bounds::for_pose(snapped).right,
+            Bounds::for_pose(other).left,
+        );
         near(guides.x.unwrap().coordinate, Bounds::for_pose(other).left);
         assert_eq!(snapped.width_scale, raw.width_scale);
     }
 
     #[test]
     fn no_snap_outside_threshold_or_to_distant_neighbour() {
-        let raw = Pose { x: -1.2, y: -2.0, ..Pose::default() };
-        let other = Pose { x: -1.25, y: 3.1, ..Pose::default() };
+        let raw = Pose {
+            x: -1.2,
+            y: -2.0,
+            ..Pose::default()
+        };
+        let other = Pose {
+            x: -1.25,
+            y: 3.1,
+            ..Pose::default()
+        };
         let (_, guides) = align(raw, [(AppId::Files, other)]);
         assert!(guides.x.is_none());
     }
 
     #[test]
     fn bounded_slots_fit_desktop_halves() {
-        for slot in [DockSlot::Left, DockSlot::Right, DockSlot::Top, DockSlot::Bottom] {
+        for slot in [
+            DockSlot::Left,
+            DockSlot::Right,
+            DockSlot::Top,
+            DockSlot::Bottom,
+        ] {
             let pose = slot.pose();
             assert_eq!(pose, pose.constrained());
             let b = Bounds::for_pose(pose);
