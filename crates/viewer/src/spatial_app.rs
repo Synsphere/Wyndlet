@@ -440,9 +440,10 @@ impl SpatialApp {
             id if id == pointer::DRAG_CONTROL_BASE + 3 => ScrollRegion::Gallery,
             _ => return false,
         }} else {match node {
-            40..=41 => ScrollRegion::Tree,
-            21 | 30..=35 | 1000..=100_000_019 => ScrollRegion::Gallery,
+            40..=45 => ScrollRegion::Tree,
+            21 | 30..=35 | 1000..=100_000_059 => ScrollRegion::Gallery,
             id if id==pointer::DRAG_CONTROL_BASE+16 => ScrollRegion::Gallery,
+            id if (pointer::DRAG_CONTROL_BASE+17..=pointer::DRAG_CONTROL_BASE+19).contains(&id) => ScrollRegion::Tree,
             _=>return false,
         }};
         app.queue_input(RootInput::Wheel { region, mode, delta, client, modifiers });
