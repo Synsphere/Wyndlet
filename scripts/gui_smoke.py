@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -50,11 +51,14 @@ def changed_pixels(a: Image.Image, b: Image.Image) -> float:
 
 
 class DesktopSmoke:
-    def __init__(self, binary: Path, out: Path):
+    def __init__(self, binary: Path, out: Path, theme: Path | None = None, record=False):
         self.out = out
         self.log = out / 'viewer.log'
         self.log_file = self.log.open('xb')
-        self.proc = subprocess.Popen([str(binary), '--acceptance-trace'],
+        command = [str(binary), '--acceptance-trace']
+        if theme is not None:
+            command += ['--theme', str(theme)]
+        self.proc = subprocess.Popen(command,
                                      stdout=self.log_file, stderr=subprocess.STDOUT,
                                      env=dict(os.environ, WGPU_BACKEND='vulkan',
                                               LIBGL_ALWAYS_SOFTWARE='1',
@@ -64,8 +68,55 @@ class DesktopSmoke:
         self.offset = 0
         self.results = []
         self.motion_seen = set()
+        self.record = record
+        self.recorder = None
+        self.record_log = None
+        self.recording = {"requested": record, "available": False}
+
+    def start_recording(self):
+        if not self.record:
+            return
+        output = self.out / 'demonstration.mp4'
+        ffmpeg = shutil.which('ffmpeg')
+        if not ffmpeg:
+            self.recording['reason'] = 'ffmpeg unavailable'
+            return
+        # This process is only started from the isolated-display smoke harness.
+        # Capture the actual Wyndlet window, never the host user's desktop.
+        self.record_log = (self.out / 'recording.log').open('xb')
+        try:
+            self.recorder = subprocess.Popen([
+                ffmpeg, '-hide_banner', '-loglevel', 'warning', '-n',
+                '-f', 'x11grab', '-framerate', '12', '-window_id', self.window,
+                '-i', os.environ['DISPLAY'], '-an', '-vf', 'scale=960:-2',
+                '-c:v', 'libx264', '-threads', '2', '-preset', 'ultrafast',
+                '-crf', '24', '-pix_fmt', 'yuv420p', '-t', '180', str(output),
+            ], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=self.record_log)
+        except OSError as error:
+            self.recording['reason'] = str(error)
+
+    def finish_recording(self):
+        try:
+            if self.recorder is None:
+                return
+            if self.recorder.poll() is None:
+                try:
+                    self.recorder.communicate(input=b'q\n', timeout=12)
+                except subprocess.TimeoutExpired:
+                    self.recorder.kill()
+                    self.recorder.communicate(timeout=5)
+            output = self.out / 'demonstration.mp4'
+            if self.recorder.returncode == 0 and output.is_file() and output.stat().st_size > 1024:
+                self.recording.update(available=True, file=output.name)
+            else:
+                self.recording['reason'] = 'Recording incomplete; see recording.log'
+                output.unlink(missing_ok=True)
+        finally:
+            if self.record_log is not None:
+                self.record_log.close()
 
     def close(self):
+        self.finish_recording()
         if self.proc.poll() is None:
             self.proc.terminate()
             try:
@@ -209,13 +260,17 @@ class DesktopSmoke:
         return self.wait('reset', lambda t: t['settled'] and t['focused'] == 3 and t['grabbed'] == -1 and
                          all(w['mode'] == 'Normal' and w['presented'] for w in t['windows']))
 
-    def run(self):
+    def initial_desktop(self):
         self.find_window()
         initial = self.wait('all four windows and dock', lambda t: t['windowFocused'] and
                             all(w['presented'] for w in t['windows']) and
                             all(f'{i}:{p}' in t['points'] for i in range(4) for p in
                                 ('Title', 'Surface', 'Minimise', 'Maximise', 'Close', 'Resize', 'Dock')))
-        regions = [content_region(initial, i) for i in range(4)]
+        self.start_recording()
+        return initial, [content_region(initial, i) for i in range(4)]
+
+    def run(self):
+        initial, regions = self.initial_desktop()
         initial_screen = self.screenshot('01-initial', regions=regions)
         self.cancel_close()
         pose = state_of(initial, 0)['pose']
@@ -288,26 +343,52 @@ class DesktopSmoke:
         self.screenshot('08-reset', regions=regions)
 
 
+    def theme_preview(self, manifest: Path, baseline: Path):
+        initial, regions = self.initial_desktop()
+        name = json.loads(manifest.read_text(encoding='utf-8')).get('name', 'Wyndlet Default')
+        if f'Wyndlet | {name} |' not in self.command('getwindowname', self.window):
+            raise RuntimeError('Selected theme is not reported by the real desktop window')
+        with Image.open(baseline) as image:
+            before = image.convert('RGB')
+        initial_screen = self.screenshot('01-themed', before, regions=regions, min_change=.02)
+        width = state_of(initial, 0)['pose'][4]
+        self.drag(0, 'Resize', 1, 32, 0,
+                  lambda t: state_of(t, 0)['pose'][4] > width + .035)
+        self.screenshot('02-themed-resized', initial_screen)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary', type=Path, required=True)
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--disposable-display', action='store_true', required=True,
                         help='Confirm this is an isolated disposable X11 display, not the user desktop')
+    parser.add_argument('--record', action='store_true', help='Retain an optional bounded FFmpeg recording of the isolated viewer')
+    parser.add_argument('--theme', type=Path, help='Theme for a separate rendered preview')
+    parser.add_argument('--preview-baseline', type=Path, help='Default desktop screenshot to compare')
     args = parser.parse_args()
+    if bool(args.theme) != bool(args.preview_baseline):
+        parser.error('--theme and --preview-baseline must be used together')
     if os.name != 'posix' or not os.environ.get('DISPLAY'):
         parser.error('An isolated Linux X11 display is required')
     args.out.mkdir(parents=True, exist_ok=False)
-    run = DesktopSmoke(args.binary.resolve(strict=True), args.out)
+    theme = args.theme.resolve(strict=True) if args.theme else None
+    baseline = args.preview_baseline.resolve(strict=True) if args.preview_baseline else None
+    run = DesktopSmoke(args.binary.resolve(strict=True), args.out, theme, args.record)
     passed = False
     try:
-        run.run()
+        if theme is not None:
+            run.theme_preview(theme, baseline)
+        else:
+            run.run()
         passed = True
     finally:
         run.close()
         (args.out / 'result.json').write_text(json.dumps({
             'profile': 'wyndlet.x11-software-smoke/2', 'passed': passed,
-            'captures': run.results, 'physicalGpuQualified': False, 'xpraQualified': False,
+            'captures': run.results, 'themePreview': theme.name if theme else None,
+            'recording': run.recording,
+            'physicalGpuQualified': False, 'xpraQualified': False,
         }, indent=2) + '\n', encoding='utf-8')
     print('Software-rendered graphical/input smoke passed; physical GPU acceptance is separate.')
 

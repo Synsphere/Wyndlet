@@ -68,7 +68,7 @@ jobs:
       - if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential pkg-config libudev-dev libx11-dev libxi-dev libxkbcommon-dev libwayland-dev libvulkan1 mesa-vulkan-drivers xvfb xauth xdotool imagemagick python3-pil
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config libudev-dev libx11-dev libxi-dev libxkbcommon-dev libwayland-dev libvulkan1 mesa-vulkan-drivers xvfb xauth xdotool imagemagick python3-pil ffmpeg
       - name: Install pinned Rust toolchain
         run: rustup toolchain install 1.97.1 --profile minimal --component rustfmt --component clippy
       - name: Record toolchain
@@ -94,6 +94,10 @@ jobs:
         run: python -B scripts/check.py --scope workspace
       - name: Optimised desktop build (no dependency updates)
         run: cargo build --workspace --release --locked
+      - name: Validate external theme manifests with the built application (no display)
+        run: |
+          cargo run --release --locked -- --check-theme themes/aurora.json
+          cargo run --release --locked -- --check-theme themes/quiet.json
       - name: Graphical evidence helper tests
         if: runner.os == 'Linux'
         run: /usr/bin/python3 -B -m unittest discover -s scripts -p test_gui_smoke.py
@@ -111,7 +115,8 @@ jobs:
           export LIBGL_ALWAYS_SOFTWARE=1
           unset WAYLAND_DISPLAY
           mkdir -p artifacts
-          xvfb-run -a -s '-screen 0 1600x1000x24 -nolisten tcp' /usr/bin/python3 -B scripts/gui_smoke.py --disposable-display --binary target/release/wyndlet --out artifacts/gui-smoke
+          xvfb-run -a -s '-screen 0 1600x1000x24 -nolisten tcp' /usr/bin/python3 -B scripts/gui_smoke.py --disposable-display --binary target/release/wyndlet --out artifacts/gui-smoke --record
+          xvfb-run -a -s '-screen 0 1600x1000x24 -nolisten tcp' /usr/bin/python3 -B scripts/gui_smoke.py --disposable-display --binary target/release/wyndlet --out artifacts/gui-smoke/theme-aurora --theme themes/aurora.json --preview-baseline artifacts/gui-smoke/01-initial.png --record
       - name: Retain rendered evidence and logs (including failed smoke)
         if: always() && runner.os == 'Linux'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a

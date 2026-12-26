@@ -3,6 +3,7 @@
 mod acceptance;
 mod geometry;
 mod presentation;
+mod theme;
 
 use bevy::{
     asset::RenderAssetUsages,
@@ -13,7 +14,8 @@ use bevy::{
 };
 use presentation::{Feedback, Presentation};
 use wyndlet_core::motion::ClickCapture;
-use wyndlet_core::nine_slice::{Borders, NineSlice, SliceMode};
+use theme::{GeometrySettings, MaterialSettings, PreparedChrome, ThemeConfig};
+use wyndlet_core::nine_slice::NineSlice;
 use wyndlet_core::{Action, AppId, Desktop, Mode, Pose, WindowLayout, ray_box};
 
 #[derive(Resource, Default)]
@@ -43,18 +45,6 @@ struct SlicedChrome {
     spec: NineSlice,
     size: Vec3,
 }
-const BODY_SLICE: NineSlice = NineSlice {
-    texture: [64, 64],
-    borders: Borders::uniform(8),
-    units_per_pixel: 0.012,
-    mode: SliceMode::Tiled,
-};
-const TITLE_SLICE: NineSlice = NineSlice {
-    texture: [64, 64],
-    borders: Borders::uniform(8),
-    units_per_pixel: 0.010,
-    mode: SliceMode::Sliced,
-};
 #[derive(Component)]
 struct DesktopCamera;
 #[derive(Component)]
@@ -167,20 +157,54 @@ struct Theme {
 }
 
 fn main() {
+    let launch = match theme::arguments(std::env::args_os().skip(1)) {
+        Ok(launch) => launch,
+        Err(error) => {
+            eprintln!("Wyndlet: {error}");
+            std::process::exit(2);
+        }
+    };
+    let (path, check_only) = match launch {
+        theme::Launch::Help => {
+            println!(
+                "Wyndlet [--theme <manifest.json>] [--acceptance-trace]\nWyndlet --check-theme <manifest.json>"
+            );
+            return;
+        }
+        theme::Launch::Run(path) => (path, false),
+        theme::Launch::Check(path) => (Some(path), true),
+    };
+    let loaded = match theme::LoadedTheme::load(path.as_deref()) {
+        Ok(loaded) => loaded,
+        Err(error) => {
+            eprintln!("Wyndlet theme: {error}");
+            std::process::exit(2);
+        }
+    };
+    if check_only {
+        println!("Valid Wyndlet theme: {}", loaded.config.name);
+        return;
+    }
+    let settings = loaded.config;
     App::new()
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {
-                title: "Wyndlet | Drag title • Right-drag rotate • 1–4 restore • R reset".into(),
+                title: format!(
+                    "Wyndlet | {} | Drag title • Right-drag rotate • 1–4 restore • R reset",
+                    settings.name
+                ),
                 resolution: WindowResolution::new(1440, 900),
                 ..default()
             }),
             ..default()
         }))
-        .insert_resource(ClearColor(Color::srgb(0.027, 0.048, 0.08)))
+        .insert_resource(ClearColor(theme_colour(settings.palette.background)))
         .insert_resource(GlobalAmbientLight {
-            brightness: 300.,
+            brightness: settings.lighting.ambient,
             ..default()
         })
+        .insert_resource(settings)
+        .insert_resource(loaded.chrome)
         .init_resource::<Model>()
         .init_resource::<Interaction>()
         .init_resource::<View>()
@@ -207,15 +231,21 @@ fn main() {
         .run();
 }
 
+fn theme_colour(rgb: [f32; 3]) -> Color {
+    Color::srgb(rgb[0], rgb[1], rgb[2])
+}
+
 fn colour(
     materials: &mut Assets<StandardMaterial>,
     rgb: [f32; 3],
     unlit: bool,
+    settings: MaterialSettings,
 ) -> Handle<StandardMaterial> {
     materials.add(StandardMaterial {
-        base_color: Color::srgb(rgb[0], rgb[1], rgb[2]),
+        base_color: theme_colour(rgb),
         unlit,
-        perceptual_roughness: 0.45,
+        perceptual_roughness: settings.roughness,
+        metallic: settings.metallic,
         ..default()
     })
 }
@@ -292,7 +322,12 @@ fn setup(
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
     model: Res<Model>,
+    settings: Res<ThemeConfig>,
+    mut chrome: ResMut<PreparedChrome>,
 ) {
+    let p = &settings.palette;
+    let geometry = &settings.geometry;
+    let surface_material = settings.material;
     commands.spawn((
         Camera3d::default(),
         DesktopCamera,
@@ -300,51 +335,55 @@ fn setup(
     ));
     commands.spawn((
         DirectionalLight {
-            illuminance: 5200.,
+            illuminance: settings.lighting.key_lux,
             ..default()
         },
         Transform::from_xyz(-4., 7., 8.).looking_at(Vec3::ZERO, Vec3::Y),
     ));
     commands.spawn((
         DirectionalLight {
-            illuminance: 1100.,
-            color: Color::srgb(0.5, 0.7, 1.),
+            illuminance: settings.lighting.fill_lux,
+            color: theme_colour(settings.lighting.fill_colour),
             ..default()
         },
         Transform::from_xyz(5., -2., 2.).looking_at(Vec3::ZERO, Vec3::Y),
     ));
     let cube = meshes.add(Cuboid::new(1., 1., 1.));
     let quad = meshes.add(Rectangle::new(1., 1.));
-    let frame = colour(&mut materials, [0.16, 0.21, 0.30], false);
-    let chrome_texture = images.add(embedded_png(include_bytes!("../assets/chrome.png")));
-    let chrome_material = |materials: &mut Assets<StandardMaterial>, tint: [f32; 3]| {
+    let frame = colour(&mut materials, p.dock_frame, false, surface_material);
+    let body = chrome.body.take().expect("prepared body texture");
+    let title = chrome.title.take().expect("prepared title texture");
+    let body_slice = body.slice;
+    let title_slice = title.slice;
+    let body_image = images.add(body.image);
+    let title_image = images.add(title.image);
+    let chrome_material = |materials: &mut Assets<StandardMaterial>,
+                           tint: [f32; 3],
+                           texture: &Handle<Image>| {
         materials.add(StandardMaterial {
-            base_color: Color::srgb(tint[0], tint[1], tint[2]),
-            base_color_texture: Some(chrome_texture.clone()),
-            perceptual_roughness: 0.45,
+            base_color: theme_colour(tint),
+            base_color_texture: Some(texture.clone()),
+            perceptual_roughness: surface_material.roughness,
+            metallic: surface_material.metallic,
             ..default()
         })
     };
-    let window_frame = chrome_material(&mut materials, [0.32, 0.39, 0.50]);
-    let bezel = colour(&mut materials, [0.043, 0.065, 0.095], false);
-    let white = colour(&mut materials, [0.91, 0.96, 1.0], true);
-    let button = colour(&mut materials, [0.23, 0.31, 0.42], false);
-    let close = colour(&mut materials, [0.65, 0.19, 0.26], false);
-    let accents = [
-        [0.16, 0.61, 0.58],
-        [0.23, 0.43, 0.74],
-        [0.74, 0.47, 0.19],
-        [0.51, 0.34, 0.75],
-    ];
-    let title_active = accents.map(|c| chrome_material(&mut materials, c));
-    let title_idle = accents.map(|c| chrome_material(&mut materials, c.map(|v| v * 0.64)));
-    let dock_active = colour(&mut materials, [0.18, 0.60, 0.58], false);
-    let dock_idle = colour(&mut materials, [0.17, 0.27, 0.38], false);
-    let dock_hidden = colour(&mut materials, [0.51, 0.37, 0.18], false);
-    let dock_closed = colour(&mut materials, [0.25, 0.23, 0.30], false);
+    let window_frame = chrome_material(&mut materials, p.body, &body_image);
+    let bezel = colour(&mut materials, p.bezel, false, surface_material);
+    let white = colour(&mut materials, p.lettering, true, surface_material);
+    let button = colour(&mut materials, p.button, false, surface_material);
+    let close = colour(&mut materials, p.close, false, surface_material);
+    let title_active = p.accents.map(|c| chrome_material(&mut materials, c, &title_image));
+    let title_idle = p.accents.map(|c| {
+        chrome_material(&mut materials, c.map(|v| v * p.idle_title_factor), &title_image)
+    });
+    let dock_active = colour(&mut materials, p.dock_active, false, surface_material);
+    let dock_idle = colour(&mut materials, p.dock_idle, false, surface_material);
+    let dock_hidden = colour(&mut materials, p.dock_hidden, false, surface_material);
+    let dock_closed = colour(&mut materials, p.dock_closed, false, surface_material);
 
     // The backdrop is genuine geometry, not a desktop screenshot.
-    let grid = colour(&mut materials, [0.055, 0.095, 0.14], true);
+    let grid = colour(&mut materials, p.grid, true, surface_material);
     let backdrop = commands
         .spawn((
             Name::new("Backdrop"),
@@ -400,14 +439,15 @@ fn setup(
             Vec3::ONE,
             hit(Part::Body),
         );
-        register_piece(&mut commands, body, id, layout, PieceKind::Body);
+        register_piece(&mut commands, body, id, layout, PieceKind::Body, geometry);
         register_chrome(
             &mut commands,
             &mut meshes,
             body,
             layout,
             PieceKind::Body,
-            BODY_SLICE,
+            body_slice,
+            geometry,
         );
         let bezel_entity = box_part(
             &mut commands,
@@ -419,7 +459,7 @@ fn setup(
             Vec3::ONE,
             hit(Part::Surface),
         );
-        register_piece(&mut commands, bezel_entity, id, layout, PieceKind::Bezel);
+        register_piece(&mut commands, bezel_entity, id, layout, PieceKind::Bezel, geometry);
         let surface_mat = materials.add(StandardMaterial {
             base_color_texture: Some(images.add(image_for(id))),
             unlit: true,
@@ -434,7 +474,7 @@ fn setup(
                 ChildOf(root),
             ))
             .id();
-        register_piece(&mut commands, surface, id, layout, PieceKind::Content);
+        register_piece(&mut commands, surface, id, layout, PieceKind::Content, geometry);
         let title = box_part(
             &mut commands,
             root,
@@ -445,14 +485,15 @@ fn setup(
             Vec3::ONE,
             hit(Part::Title),
         );
-        register_piece(&mut commands, title, id, layout, PieceKind::Title);
+        register_piece(&mut commands, title, id, layout, PieceKind::Title, geometry);
         register_chrome(
             &mut commands,
             &mut meshes,
             title,
             layout,
             PieceKind::Title,
-            TITLE_SLICE,
+            title_slice,
+            geometry,
         );
         let title_text = label(
             &mut commands,
@@ -464,7 +505,7 @@ fn setup(
             Vec3::ZERO,
             0.027,
         );
-        register_piece(&mut commands, title_text, id, layout, PieceKind::TitleText);
+        register_piece(&mut commands, title_text, id, layout, PieceKind::TitleText, geometry);
         for (i, part, symbol, name, mat) in [
             (0, Part::Minimise, "-", "Minimise button", &button),
             (1, Part::Maximise, "#", "Maximise button", &button),
@@ -480,7 +521,7 @@ fn setup(
                 Vec3::ONE,
                 hit(part),
             );
-            register_piece(&mut commands, cap, id, layout, PieceKind::Button(i));
+            register_piece(&mut commands, cap, id, layout, PieceKind::Button(i), geometry);
             let symbol = label(
                 &mut commands,
                 &mut meshes,
@@ -491,7 +532,7 @@ fn setup(
                 Vec3::ZERO,
                 0.025,
             );
-            register_piece(&mut commands, symbol, id, layout, PieceKind::ButtonText(i));
+            register_piece(&mut commands, symbol, id, layout, PieceKind::ButtonText(i), geometry);
         }
         let resize = box_part(
             &mut commands,
@@ -503,7 +544,7 @@ fn setup(
             Vec3::ONE,
             hit(Part::Resize),
         );
-        register_piece(&mut commands, resize, id, layout, PieceKind::Resize);
+        register_piece(&mut commands, resize, id, layout, PieceKind::Resize, geometry);
         let mark = label(
             &mut commands,
             &mut meshes,
@@ -514,7 +555,7 @@ fn setup(
             Vec3::ZERO,
             0.018,
         );
-        register_piece(&mut commands, mark, id, layout, PieceKind::ResizeMark);
+        register_piece(&mut commands, mark, id, layout, PieceKind::ResizeMark, geometry);
     }
     // A separate physical launcher restores closed/minimised local demo windows.
     let dock = commands
@@ -577,10 +618,10 @@ fn setup(
         dock_closed,
         button,
         close,
-        button_hover: colour(&mut materials, [0.40, 0.57, 0.72], false),
-        button_pressed: colour(&mut materials, [0.12, 0.22, 0.30], false),
-        close_hover: colour(&mut materials, [0.91, 0.32, 0.38], false),
-        close_pressed: colour(&mut materials, [0.48, 0.10, 0.15], false),
+        button_hover: colour(&mut materials, p.button_hover, false, surface_material),
+        button_pressed: colour(&mut materials, p.button_pressed, false, surface_material),
+        close_hover: colour(&mut materials, p.close_hover, false, surface_material),
+        close_pressed: colour(&mut materials, p.close_pressed, false, surface_material),
     });
 }
 
@@ -620,18 +661,24 @@ fn register_piece(
     app: AppId,
     layout: WindowLayout,
     kind: PieceKind,
+    geometry: &GeometrySettings,
 ) {
-    commands
-        .entity(entity)
-        .insert((WindowPiece { app, kind }, piece_transform(layout, kind)));
+    commands.entity(entity).insert((
+        WindowPiece { app, kind },
+        piece_transform(layout, kind, geometry),
+    ));
 }
 
-fn piece_transform(layout: WindowLayout, kind: PieceKind) -> Transform {
+fn piece_transform(layout: WindowLayout, kind: PieceKind, geometry: &GeometrySettings) -> Transform {
     let button_x = |i: u8| layout.right() - 1.14 + f32::from(i) * 0.365;
     let (position, size) = match kind {
         PieceKind::Body => (
-            Vec3::new(layout.center_x, layout.center_y, 0.),
-            Vec3::new(layout.width, layout.height, 0.26),
+            Vec3::new(
+                layout.center_x,
+                layout.center_y,
+                0.13 - geometry.body_depth / 2.0,
+            ),
+            Vec3::new(layout.width, layout.height, geometry.body_depth),
         ),
         PieceKind::Bezel => (
             Vec3::new(layout.center_x, layout.screen_y(), 0.137),
@@ -655,7 +702,7 @@ fn piece_transform(layout: WindowLayout, kind: PieceKind) -> Transform {
         ),
         PieceKind::Button(i) => (
             Vec3::new(button_x(i), layout.title_y(), 0.222),
-            Vec3::new(0.30, 0.28, 0.10),
+            Vec3::new(geometry.button_width, geometry.button_height, 0.10),
         ),
         PieceKind::ButtonText(i) => (Vec3::new(button_x(i), layout.title_y(), 0.29), Vec3::ONE),
         PieceKind::Resize => (
@@ -673,10 +720,15 @@ fn piece_transform(layout: WindowLayout, kind: PieceKind) -> Transform {
 fn sync_pieces(
     presentation: Res<Presentation>,
     feedback: Res<Feedback>,
+    settings: Res<ThemeConfig>,
     mut pieces: Query<(&WindowPiece, &mut Transform)>,
 ) {
     for (piece, mut transform) in &mut pieces {
-        let mut target = piece_transform(presentation.window(piece.app).current.layout, piece.kind);
+        let mut target = piece_transform(
+            presentation.window(piece.app).current.layout,
+            piece.kind,
+            &settings.geometry,
+        );
         let part = match piece.kind {
             PieceKind::Button(0) | PieceKind::ButtonText(0) => Some(Part::Minimise),
             PieceKind::Button(1) | PieceKind::ButtonText(1) => Some(Part::Maximise),
@@ -690,7 +742,7 @@ fn sync_pieces(
                     app: piece.app,
                     part,
                 })
-                .offset();
+                .offset(&settings.motion);
         }
         if *transform != target {
             *transform = target;
@@ -698,7 +750,11 @@ fn sync_pieces(
     }
 }
 
-fn sync_dock(feedback: Res<Feedback>, mut pieces: Query<(&DockPiece, &mut Transform)>) {
+fn sync_dock(
+    feedback: Res<Feedback>,
+    settings: Res<ThemeConfig>,
+    mut pieces: Query<(&DockPiece, &mut Transform)>,
+) {
     for (piece, mut transform) in &mut pieces {
         let mut target = piece.rest;
         target.translation.z += feedback
@@ -706,7 +762,7 @@ fn sync_dock(feedback: Res<Feedback>, mut pieces: Query<(&DockPiece, &mut Transf
                 app: piece.app,
                 part: Part::Dock,
             })
-            .offset();
+            .offset(&settings.motion);
         if *transform != target {
             *transform = target;
         }
@@ -719,10 +775,12 @@ fn register_chrome(
     entity: Entity,
     layout: WindowLayout,
     kind: PieceKind,
-    spec: NineSlice,
+    spec: Option<NineSlice>,
+    settings: &GeometrySettings,
 ) {
-    let size = piece_transform(layout, kind).scale;
-    let mesh = geometry::sliced_cuboid(size, spec).expect("valid built-in chrome slice layout");
+    let Some(spec) = spec else { return };
+    let size = piece_transform(layout, kind, settings).scale;
+    let mesh = geometry::sliced_cuboid(size, spec).expect("validated chrome slice layout");
     commands
         .entity(entity)
         .insert((Mesh3d(meshes.add(mesh)), SlicedChrome { spec, size }));

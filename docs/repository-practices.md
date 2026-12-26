@@ -25,6 +25,10 @@ No workflow automatically mutates a branch or upgrades dependencies. No automati
 
 Potbot's uv/Python stack, PostgreSQL, WSL startup, firewall repair, sandbox and credential controls, Xpra host service, signing and root-service installation are not applicable to a standalone Rust static demo. Future adapters must use existing authority contracts rather than recreating them.
 
+## Visual evidence for UI changes
+
+The [contribution instructions](../CONTRIBUTING.md#required-visual-evidence-for-ui-changes) require at least one actual running screenshot for every new UI feature or user-visible change; a short screen recording is strongly preferred. Keep the evidence with the PR or link the relevant CI artifacts and identify the tested commit and graphics backend. A change without the required screenshot remains a draft; synthetic or illustrative images cannot qualify it. Physical GPU acceptance is a separate requirement where applicable.
+
 ## Before first release
 
 Commit the reviewed Cargo.lock; normalise formatting; pass both source lanes and strict release checks; perform real-device [acceptance](acceptance.md); select the project license and distribution metadata with the owner; define platform packages, checksums and third-party notices. Publishing remains explicit.

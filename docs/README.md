@@ -10,6 +10,7 @@ Start with the active development plan. Design documents are not evidence of imp
 | [M2.1 sizing](m2-sizing.md) | Independent physical resizing and qualification gates |
 | [Nine-slicing](nine-slicing.md) | M2.2 sliced/tiled physical chrome |
 | [M2.3 motion](m2-motion.md) | Physical control feedback and animated presentation |
+| [M2.4 themes](m2-themes.md) | Local manifest, geometry/material/motion configuration; draft until actual visual evidence |
 | [Milestone 1 acceptance](acceptance.md) | Source and real-device tests, evidence requirements |
 | [Repository practices](repository-practices.md) | Potbot-derived portable engineering fixes |
 | [v1 — native compositor](plans/01-native-compositor.md) | Superseded original research and roadmap |

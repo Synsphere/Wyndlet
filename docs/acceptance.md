@@ -52,3 +52,11 @@ Initial source CI passed Linux compilation/tests and Windows compilation. These 
 - [ ] Hold the left button over a title control and watch the cap and glyph depress together. Release outside its bounds and verify the original window mode remains unchanged. Repress and release inside to activate once. Alt-tab while held, then release; the control must not activate.
 - [ ] Minimise/close and restore via dock, maximise and restore. Check eased intermediate geometry, normal pose retention, and no input click-through on moving shells. Verify a keyboard reversal mid-transition and an immediate reset.
 - [ ] Confirm the software-rendered smoke reports real button depression and observed transitions before settled screenshots. Run on real hardware separately. See [M2 motion](m2-motion.md).
+
+## M2.4 theme evidence (draft)
+
+- [ ] `--check-theme` validates both checked-in manifests without a display on Linux and Windows.
+- [ ] Render the default and Aurora themes on the same locked build; verify actual screenshot pixel differences and readable application regions.
+- [ ] Resize an Aurora window, verify nine-slice corners and title geometry remain intact, and review the before/after screenshots.
+- [ ] Run Quiet, verify immediate transitions and no physical hover/press movement. Colour feedback and click ownership remain active.
+- [ ] Capture at least one actual screenshot; review the optional FFmpeg recording in the isolated smoke artifact or record a real host demonstration. Record OS, backend and tested commit. Physical GPU qualification remains separate.

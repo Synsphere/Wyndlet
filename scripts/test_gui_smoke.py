@@ -4,6 +4,7 @@ from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from PIL import Image, ImageDraw
 
@@ -30,6 +31,32 @@ class SmokeEvidenceTests(unittest.TestCase):
         self.assertAlmostEqual(changed_pixels(a, b), .5)
         with self.assertRaisesRegex(RuntimeError, 'size'):
             changed_pixels(a, Image.new('RGB', (90, 90)))
+
+    def test_optional_recording_missing_encoder(self):
+        run = DesktopSmoke.__new__(DesktopSmoke)
+        with tempfile.TemporaryDirectory() as folder:
+            run.out = Path(folder)
+            run.record = True
+            run.recording = {'requested': True, 'available': False}
+            run.recorder = run.record_log = None
+            with patch('gui_smoke.shutil.which', return_value=None):
+                run.start_recording()
+            run.finish_recording()
+            self.assertEqual(run.recording['reason'], 'ffmpeg unavailable')
+            self.assertFalse(run.recording['available'])
+
+    def test_incomplete_video_is_not_retained_as_evidence(self):
+        run = DesktopSmoke.__new__(DesktopSmoke)
+        with tempfile.TemporaryDirectory() as folder:
+            run.out = Path(folder)
+            video = run.out / 'demonstration.mp4'
+            video.write_bytes(b'incomplete')
+            run.recorder = SimpleNamespace(poll=lambda: 1, returncode=1)
+            run.record_log = None
+            run.recording = {'requested': True, 'available': False}
+            run.finish_recording()
+            self.assertFalse(run.recording['available'])
+            self.assertFalse(video.exists())
 
     def test_trace_waits_for_complete_lines_and_detects_exit(self):
         with tempfile.TemporaryDirectory() as folder:

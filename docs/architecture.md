@@ -39,3 +39,7 @@ Engine selection: Bevy 0.20.1, because it provides the native Rust ECS, PBR, sce
 ## Textured chrome
 
 The window body and title bar can use [nine-slice meshes](nine-slicing.md) on all six faces. Layout uses the source texture's four pixel borders and a physical world-unit pixel scale; the core generates UV rectangles for sliced or tiled mode. The renderer updates its existing mesh asset only when the physical dimensions change. Content textures, solid controls and title lettering remain separate.
+
+## Local themes (M2.4 source candidate)
+
+The [theme contract](m2-themes.md) validates a versioned JSON manifest and local PNGs before creating the Bevy scene. Body/title texture and material selection, geometry, lighting and motion settings are resources. The same geometry parameters feed the visible meshes and analytic picking transforms. A cuboid alternative uses the existing unit mesh. The nine-slice alternative updates its owned mesh in place. Application content and core state do not depend on theme selection. Imported arbitrary meshes and live theme switching are deferred.

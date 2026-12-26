@@ -1,5 +1,6 @@
 //! Visual presentation is transient. Desktop remains the authoritative model.
 use super::{Hit, Interaction, Model, Part, pose_transform};
+use crate::theme::{MotionSettings, ThemeConfig};
 use bevy::prelude::*;
 use wyndlet_core::{
     AppId, Desktop, Mode, WindowLayout,
@@ -101,7 +102,7 @@ impl VisualWindow {
         self.presented && !self.animating()
     }
 
-    fn update(&mut self, model: &Desktop, app: AppId, delta: f32) {
+    fn update(&mut self, model: &Desktop, app: AppId, delta: f32, motion: &MotionSettings) {
         let target = Sample::target(model, app);
         let mode = model.window(app).mode;
         let presented = model.presented(app);
@@ -112,7 +113,7 @@ impl VisualWindow {
             self.transition = if (self.drawn() || presented) && self.current != target {
                 Some(Transition {
                     start: self.current,
-                    progress: Progress::new(0.28),
+                    progress: Progress::new(motion.transition_seconds),
                 })
             } else {
                 None
@@ -149,22 +150,29 @@ impl Default for Presentation {
 
 impl Presentation {
     pub fn new(model: &Desktop) -> Self {
-        Self(std::array::from_fn(|i| VisualWindow::new(model, AppId::ALL[i])))
+        Self(std::array::from_fn(|i| {
+            VisualWindow::new(model, AppId::ALL[i])
+        }))
     }
 
     pub fn window(&self, app: AppId) -> &VisualWindow {
         &self.0[app.index()]
     }
 
-    fn advance(&mut self, model: &Desktop, delta: f32) {
+    fn advance(&mut self, model: &Desktop, delta: f32, motion: &MotionSettings) {
         for app in AppId::ALL {
-            self.0[app.index()].update(model, app, delta);
+            self.0[app.index()].update(model, app, delta, motion);
         }
     }
 }
 
-pub(crate) fn animate_windows(model: Res<Model>, time: Res<Time>, mut view: ResMut<Presentation>) {
-    view.advance(&model.0, time.delta_secs());
+pub(crate) fn animate_windows(
+    model: Res<Model>,
+    time: Res<Time>,
+    settings: Res<ThemeConfig>,
+    mut view: ResMut<Presentation>,
+) {
+    view.advance(&model.0, time.delta_secs(), &settings.motion);
 }
 
 #[derive(Clone, Copy, Default)]
@@ -174,9 +182,9 @@ pub(crate) struct ButtonFeedback {
 }
 
 impl ButtonFeedback {
-    pub fn offset(self) -> f32 {
+    pub fn offset(self, motion: &MotionSettings) -> f32 {
         // Small physical displacement along the local front-face normal.
-        self.hover * 0.016 - self.press * 0.045
+        self.hover * motion.hover_distance - self.press * motion.press_distance
     }
 }
 
@@ -187,13 +195,16 @@ impl Feedback {
     pub fn get(&self, hit: Hit) -> ButtonFeedback {
         hit.part
             .control_slot()
-            .map_or(ButtonFeedback::default(), |slot| self.0[hit.app.index()][slot])
+            .map_or(ButtonFeedback::default(), |slot| {
+                self.0[hit.app.index()][slot]
+            })
     }
 }
 
 pub(crate) fn animate_controls(
     interaction: Res<Interaction>,
     time: Res<Time>,
+    settings: Res<ThemeConfig>,
     mut feedback: ResMut<Feedback>,
 ) {
     let delta = time.delta_secs();
@@ -209,8 +220,18 @@ pub(crate) fn animate_controls(
             let over = interaction.hovered == Some(hit);
             let pressed = interaction.press.held() == Some(hit) && over;
             let state = &mut feedback.0[app.index()][part.control_slot().expect("control")];
-            state.hover = approach(state.hover, if over { 1.0 } else { 0.0 }, delta, 0.10);
-            state.press = approach(state.press, if pressed { 1.0 } else { 0.0 }, delta, 0.07);
+            state.hover = approach(
+                state.hover,
+                if over { 1.0 } else { 0.0 },
+                delta,
+                settings.motion.hover_seconds,
+            );
+            state.press = approach(
+                state.press,
+                if pressed { 1.0 } else { 0.0 },
+                delta,
+                settings.motion.press_seconds,
+            );
         }
     }
 }
@@ -222,7 +243,7 @@ mod tests {
 
     fn finish(visual: &mut Presentation, model: &Desktop) {
         for _ in 0..30 {
-            visual.advance(model, 1.0 / 60.0);
+            visual.advance(model, 1.0 / 60.0, &MotionSettings::default());
         }
     }
 
@@ -233,7 +254,7 @@ mod tests {
         let mut view = Presentation::new(&model);
         let original = model.window(app).pose;
         model.dispatch(app, Action::Minimise);
-        view.advance(&model, 0.02);
+        view.advance(&model, 0.02, &MotionSettings::default());
         assert!(view.window(app).drawn());
         assert!(view.window(app).animating());
         assert!(!view.window(app).interactive());
@@ -241,7 +262,7 @@ mod tests {
         finish(&mut view, &model);
         assert!(!view.window(app).drawn());
         model.dispatch(app, Action::Restore);
-        view.advance(&model, 0.02);
+        view.advance(&model, 0.02, &MotionSettings::default());
         assert!(view.window(app).drawn());
         assert!(!view.window(app).interactive());
         finish(&mut view, &model);
@@ -256,10 +277,10 @@ mod tests {
         let app = AppId::Terminal;
         let mut view = Presentation::new(&model);
         model.dispatch(app, Action::Minimise);
-        view.advance(&model, 0.05);
+        view.advance(&model, 0.05, &MotionSettings::default());
         let intermediate = view.window(app).current;
         model.dispatch(app, Action::Restore);
-        view.advance(&model, 0.0);
+        view.advance(&model, 0.0, &MotionSettings::default());
         assert!(view.window(app).current == intermediate);
         finish(&mut view, &model);
         assert!(view.window(app).interactive());
@@ -267,6 +288,24 @@ mod tests {
             view.window(app).current.transform,
             pose_transform(&model, app)
         );
+    }
+
+    #[test]
+    fn zero_duration_transitions_settle_in_one_update() {
+        let mut model = Desktop::default();
+        let mut view = Presentation::new(&model);
+        let app = AppId::Terminal;
+        let motion = MotionSettings {
+            transition_seconds: 0.0,
+            ..Default::default()
+        };
+        model.dispatch(app, Action::Minimise);
+        view.advance(&model, 0.0, &motion);
+        assert!(!view.window(app).drawn());
+        assert!(!view.window(app).animating());
+        model.dispatch(app, Action::Restore);
+        view.advance(&model, 0.0, &motion);
+        assert!(view.window(app).interactive());
     }
 
     #[test]
@@ -282,7 +321,7 @@ mod tests {
                 ..Pose::default()
             },
         );
-        view.advance(&model, 0.0);
+        view.advance(&model, 0.0, &MotionSettings::default());
         assert!(view.window(app).interactive());
         assert_eq!(view.window(app).current.layout, model.layout(app));
         assert_eq!(
@@ -298,7 +337,7 @@ mod tests {
         let mut view = Presentation::new(&model);
         let initial_width = model.layout(app).width;
         model.dispatch(app, Action::ToggleMaximise);
-        view.advance(&model, 0.05);
+        view.advance(&model, 0.05, &MotionSettings::default());
         let layout = view.window(app).current.layout;
         assert!(initial_width < layout.width && layout.width < model.layout(app).width);
         assert!((layout.content_width / layout.content_height - 960.0 / 560.0).abs() < 1e-5);

@@ -1,0 +1,33 @@
+{
+  "profile": "wyndlet.theme/1",
+  "name": "Aurora",
+  "palette": {
+    "background": [0.065, 0.018, 0.105],
+    "grid": [0.15, 0.075, 0.23],
+    "body": [0.44, 0.30, 0.65],
+    "dock_frame": [0.32, 0.15, 0.42],
+    "bezel": [0.045, 0.025, 0.07],
+    "accents": [[0.12, 0.72, 0.63], [0.34, 0.45, 0.95], [0.96, 0.42, 0.56], [0.75, 0.34, 0.95]],
+    "button": [0.48, 0.32, 0.65],
+    "button_hover": [0.72, 0.55, 0.92],
+    "dock_active": [0.65, 0.35, 0.92]
+  },
+  "material": {"roughness": 0.55, "metallic": 0.12},
+  "lighting": {"ambient": 360, "key_lux": 6200, "fill_lux": 1500, "fill_colour": [0.75, 0.54, 1.0]},
+  "geometry": {"body_depth": 0.42, "button_width": 0.29, "button_height": 0.26},
+  "motion": {"transition_seconds": 0.36, "hover_seconds": 0.12, "press_seconds": 0.09},
+  "body_texture": {
+    "source": "textures/aurora-body.png",
+    "geometry": "nine-slice",
+    "mode": "tiled",
+    "borders": [8, 8, 8, 8],
+    "units_per_pixel": 0.012
+  },
+  "title_texture": {
+    "source": "textures/aurora-title.png",
+    "geometry": "nine-slice",
+    "mode": "sliced",
+    "borders": [12, 6, 12, 6],
+    "units_per_pixel": 0.010
+  }
+}

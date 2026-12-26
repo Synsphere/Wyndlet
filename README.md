@@ -17,6 +17,7 @@ The long-term goal is an extensible spatial desktop for local and remote Potbot 
 - Focus, movement, rotation, independent width/height resizing, minimise, maximise, close and restore.
 - Physical 3D dock, perspective camera, orbit and zoom controls.
 - Sliced/tiled nine-slice chrome, physical hover/press feedback and eased minimise/close/maximise/restore transitions.
+- Local versioned theme manifests: separate nine-slice body/title textures, palette, geometry, materials, lights and motion (M2.4 candidate).
 - Unlit application textures, separate from material lighting.
 - A GPU-independent Rust core for state, transforms and hit-testing.
 
@@ -96,6 +97,18 @@ Run the bootstrap first if necessary. If the current Windows terminal has not in
 
 Use the wgpu backend selection (e.g. `WGPU_BACKEND=vulkan` or `WGPU_BACKEND=dx12`) to diagnose adapter/driver issues. Prefer a host-native Windows build before testing WSL graphics.
 
+### Themes (M2.4 source candidate)
+
+Choose a theme without recompiling:
+
+```sh
+cargo run --release --locked -- --theme themes/aurora.json
+cargo run --release --locked -- --theme themes/quiet.json
+cargo run --release --locked -- --check-theme themes/aurora.json
+```
+
+The existing launch wrappers also forward `--theme` and `--check-theme`. Aurora has separate custom textures and deeper shells; Quiet uses reduced motion and simpler body geometry. Omitting the option selects the original default. The headless theme check validates the manifest, bounded PNG assets and maximum nine-slice mesh budgets before creating the scene. See [theme format and examples](docs/m2-themes.md). This feature is awaiting a real rendered screenshot and remains a draft until visual evidence is available.
+
 ### Controls
 
 | Input | Action |
@@ -124,6 +137,7 @@ rust-toolchain.toml        Exact toolchain and components
 crates/core/               Window model, focus/depth policy, transforms, ray maths
 crates/viewer/             Bevy scene, chrome geometry, controls and input
 crates/viewer/assets/      Embedded static demo textures
+themes/                    Example local theme manifests and PNG assets
 docs/                      Architecture, active/historical plans and acceptance
 scripts/                   Launchers, checks and sample asset generator
 .github/workflows/         Linux/Windows source qualification
