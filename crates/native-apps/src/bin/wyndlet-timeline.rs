@@ -114,9 +114,11 @@ impl Kind {
     }
 }
 #[derive(Clone, Debug)]
-struct Event { start: f64, end: f64, title: String, detail: String, kind: Kind }
+struct Event { start: f64, end: f64, title: String, detail: String, kind: Kind, transferable: bool }
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum TrackRole { Fixed, Midi, Audio, Video }
 #[derive(Debug)]
-struct Lane { title: String, events: Vec<Event> }
+struct Lane { title: String, events: Vec<Event>, role: TrackRole }
 #[derive(Debug)]
 struct Timeline { title: String, clock: String, duration: f64, lanes: Vec<Lane>, edit_step: f64 }
 impl Timeline {
@@ -130,10 +132,15 @@ impl Timeline {
             if !e.start.is_finite() || !e.end.is_finite() || e.start < 0. || e.end < e.start || e.end > self.duration + 1e-7 { return Err(bad("Event outside its declared clock")); }
         }
         events.sort_by(|a,b| a.start.total_cmp(&b.start));
-        self.lanes.push(Lane { title:title.into(), events }); Ok(())
+        self.lanes.push(Lane { title:title.into(), events, role:TrackRole::Fixed }); Ok(())
+    }
+    fn typed_lane(&mut self,title:impl Into<String>,events:Vec<Event>,role:TrackRole)->io::Result<()> {
+        self.lane(title,events)?;
+        self.lanes.last_mut().expect("added lane").role=role;
+        Ok(())
     }
 }
-fn event(start:f64,end:f64,title:impl Into<String>,detail:impl Into<String>,kind:Kind) -> Event { Event{start,end,title:title.into(),detail:detail.into(),kind} }
+fn event(start:f64,end:f64,title:impl Into<String>,detail:impl Into<String>,kind:Kind) -> Event { Event{start,end,title:title.into(),detail:detail.into(),kind,transferable:true} }
 fn timed(j:&J, title:&str, kind:Kind) -> io::Result<Event> {
     let start=num(&j["start"],"start")?;
     let end=if j.get("end").is_some() { num(&j["end"],"end")? } else { start };
@@ -231,7 +238,8 @@ fn frame_manifest(j:&J) -> io::Result<Timeline> {
                     let gap=row["type"]=="gap";
                     let title=if gap {"GAP (no media)".into()} else {name(&row["name"],"Clip")};
                     // Display the edit range; never open a clip URI or execute effects.
-                    events.push(event(seconds(at),seconds(end),title,format!("output frames {at}..{end}"),Kind::Block)); at=end;
+                    let mut e=event(seconds(at),seconds(end),title,format!("output frames {at}..{end}"),Kind::Block);
+                    e.transferable=!gap;events.push(e);at=end;
                 }
                 "transition" => {
                     if i==0 || i+1>=items.len() || items[i-1]["type"]!="clip" || items[i+1]["type"]!="clip" { return Err(bad("Transition must be between clips")); }
@@ -243,13 +251,14 @@ fn frame_manifest(j:&J) -> io::Result<Timeline> {
                 _=>return Err(bad("Unsupported interchange item")),
             }
         }
-        total=total.max(at); lanes.push((format!("{id} {kind}"),events));
-        if !transitions.is_empty() { lanes.push((format!("{id} transitions"),transitions)); }
+        let role=if kind=="audio" {TrackRole::Audio}else{TrackRole::Video};
+        total=total.max(at); lanes.push((format!("{id} {kind}"),events,role));
+        if !transitions.is_empty() { lanes.push((format!("{id} transitions"),transitions,TrackRole::Fixed)); }
     }
     if seconds(total)>43_200. { return Err(bad("Interchange duration exceeds 12 hours")); }
     let mut t=Timeline::new(name(&j["name"],"FrameRudiments timeline"),format!("Output {n}/{d} fps"),seconds(total))?;
     t.edit_step=d as f64/n as f64;
-    for (title,events) in lanes { t.lane(title,events)?; }
+    for (title,events,role) in lanes { t.typed_lane(title,events,role)?; }
     let mut markers=vec![];
     if let Some(rows)=j.get("markers") { for row in arr(rows,"markers")? {
         let f=integer(&row["frame"],"marker frame",total)?;
@@ -290,8 +299,8 @@ fn tune(j:&J)->io::Result<Timeline> {
             if let (Some(a),Some(b))=(row.get("start_tick"),row.get("end_tick")) { let a=integer(a,"start tick",9_007_199_254_740_991)?; let b=integer(b,"end tick",9_007_199_254_740_991)?; if b<a { return Err(bad("Reversed ticks")); } e.detail=format!("MIDI {pitch} / ticks {a}..{b}"); }
             notes.push(e);
         }
-        if !notes.is_empty() || lane.get("audio_clips").is_none() { t.lane(title.clone(),notes)?; }
-        if let Some(rows)=lane.get("audio_clips") { let mut clips=vec![]; for row in arr(rows,"audio clips")? { clips.push(timed(row,"Audio clip",Kind::Block)?); } t.lane(format!("{title} audio"),clips)?; }
+        if !notes.is_empty() || lane.get("audio_clips").is_none() { t.typed_lane(title.clone(),notes,TrackRole::Midi)?; }
+        if let Some(rows)=lane.get("audio_clips") { let mut clips=vec![]; for row in arr(rows,"audio clips")? { clips.push(timed(row,"Audio clip",Kind::Block)?); } t.typed_lane(format!("{title} audio"),clips,TrackRole::Audio)?; }
     }
     let mut grid=vec![]; for row in arr(&j["grid"],"grid")? { let s=num(&row["time"],"grid time")?; grid.push(event(s,s,name(&row["label"],"Quarter"),format!("{s:.6} s"),Kind::Point)); } t.lane("Quarter-note grid",grid)?;
     if let Some(rows)=j.get("sections") { let mut sections=vec![]; for row in arr(rows,"sections")? { sections.push(timed(row,&name(&row["name"],"Section"),Kind::Block)?); } t.lane("Sections",sections)?; }
@@ -326,16 +335,18 @@ struct LayoutDrag { target:u32, anchor:LayoutAnchor, before:(f64,u16,u16) }
 type ItemKey = (usize,usize);
 type TimeRange = (f64,f64);
 // Source timestamps, parameter values and provenance remain immutable.
-// Store timing and value overrides in one atomic history record.
+// Store timing, value and destination overrides in atomic history records.
 #[derive(Clone,Debug)]
-enum Undo { CueLane(usize,Vec<Event>), Item(ItemKey,Option<TimeRange>,Option<Kind>), Group(Vec<Undo>) }
+enum Undo { CueLane(usize,Vec<Event>), Item(ItemKey,Option<TimeRange>,Option<Kind>), Track(ItemKey,Option<usize>), Group(Vec<Undo>) }
 const GROUP_TOGGLE:u32=17;
 const MAX_GROUP_ITEMS:usize=256;
 #[derive(Clone,Copy,Debug)]
 struct ItemDrag { target:u32, key:ItemKey, before:TimeRange, preview:TimeRange, press:f32, resume:bool,
-    before_kind:Kind, preview_kind:Kind, press_y:f32 }
+    before_kind:Kind, preview_kind:Kind, press_y:f32,
+    before_lane:usize, preview_lane:usize, cross_track:bool, valid_destination:bool }
 struct Browser { timeline: Timeline, first: f64, span: f64, cursor:f64, page:usize, selected:Option<Select>, actions:BTreeMap<u32,Select>, transport:Transport, cues:Option<usize>, undo:Vec<Undo>, scrub:Option<Scrub>, track_offset:f64, header_width:u16, track_height:u16, layout_drag:Option<LayoutDrag>,
     local_times:BTreeMap<ItemKey,TimeRange>, local_values:BTreeMap<ItemKey,Kind>, item_drag:Option<ItemDrag>, redo:Vec<Undo>,
+    local_lanes:BTreeMap<ItemKey,usize>,
     group:BTreeSet<ItemKey>, group_before:BTreeMap<ItemKey,TimeRange>, group_delta:f64, group_overflow:bool,
     range:Option<(f64,f64)>, loop_enabled:bool, snap_enabled:bool, snap_points:Vec<f64>,
 }
@@ -373,7 +384,7 @@ impl Browser {
         }
         snap_points.sort_by(f64::total_cmp);snap_points.dedup();
         Self {timeline,first:0.,span,cursor:0.,page:0,selected:None,actions:BTreeMap::new(),transport:Transport::new(span),cues:None,undo:vec![],scrub:None,track_offset:0.,header_width:200,track_height:132,layout_drag:None,
-            range:None,loop_enabled:false,snap_enabled:true,snap_points,local_times:BTreeMap::new(),local_values:BTreeMap::new(),item_drag:None,redo:vec![],
+            range:None,loop_enabled:false,snap_enabled:true,snap_points,local_times:BTreeMap::new(),local_values:BTreeMap::new(),item_drag:None,redo:vec![],local_lanes:BTreeMap::new(),
             group:BTreeSet::new(),group_before:BTreeMap::new(),group_delta:0.,group_overflow:false}
     }
     fn clamp(&mut self) { self.span=self.span.clamp(self.timeline.duration.min(0.05),self.timeline.duration); self.first=self.first.clamp(0.,(self.timeline.duration-self.span).max(0.)); }
@@ -487,6 +498,10 @@ impl Browser {
                 };
                 Undo::Item(key,previous,previous_kind)
             }
+            Undo::Track(key,old)=>{
+                let previous=match old {Some(lane)=>self.local_lanes.insert(key,lane),None=>self.local_lanes.remove(&key)};
+                Undo::Track(key,previous)
+            }
             Undo::Group(changes)=>Undo::Group(changes.into_iter().rev().map(|change|self.swap_history(change)).collect()),
         }
     }
@@ -529,7 +544,7 @@ impl Browser {
         if let Some(&key)=group.iter().next() {
             let primary=self.selected_item().filter(|k|group.contains(k)).unwrap_or(key);
             self.selected=Some(Select::Event(primary.0,primary.1));
-            self.reveal_track(primary.0);
+            self.reveal_track(self.event_lane(primary));
         }
         self.group=group;
     }
@@ -544,6 +559,38 @@ impl Browser {
     }
     fn shifted(&self,times:TimeRange)->TimeRange {
         ((times.0+self.group_delta).clamp(0.,self.timeline.duration),(times.1+self.group_delta).clamp(0.,self.timeline.duration))
+    }
+    fn event_lane(&self,key:ItemKey)->usize {
+        if let Some(d)=self.item_drag.filter(|d|d.key==key && d.cross_track) {return d.preview_lane;}
+        self.local_lanes.get(&key).copied().unwrap_or(key.0)
+    }
+    fn compatible_lane(&self,key:ItemKey,destination:usize)->bool {
+        let Some(lane)=self.timeline.lanes.get(destination) else {return false;};
+        let source=&self.timeline.lanes[key.0];
+        let e=&source.events[key.1];
+        e.transferable && source.role!=TrackRole::Fixed && source.role==lane.role &&
+            matches!((source.role,e.kind),(TrackRole::Midi,Kind::Note(_))|(TrackRole::Audio|TrackRole::Video,Kind::Block))
+    }
+    fn lane_at_delta(&self,key:ItemKey,from:usize,delta:f32)->Option<usize> {
+        if !delta.is_finite() {return None;}
+        let shift=(f64::from(delta)/f64::from(self.track_pitch())).round();
+        let destination=from as f64+shift;
+        if destination<0. || destination>=self.timeline.lanes.len() as f64 {return None;}
+        let lane=destination as usize;
+        self.compatible_lane(key,lane).then_some(lane)
+    }
+    // Only overrides need an incoming index. Unmoved items stay in the
+    // immutable source lane; neither sorting nor reparenting changes keys.
+    fn incoming_items(&self)->BTreeMap<usize,Vec<ItemKey>> {
+        let mut incoming:BTreeMap<usize,Vec<ItemKey>>=BTreeMap::new();
+        for &key in self.local_lanes.keys() {
+            let lane=self.event_lane(key);
+            if lane!=key.0 {incoming.entry(lane).or_default().push(key);}
+        }
+        if let Some(d)=self.item_drag.filter(|d|d.cross_track && !self.local_lanes.contains_key(&d.key)) {
+            if d.preview_lane!=d.key.0 {incoming.entry(d.preview_lane).or_default().push(d.key);}
+        }
+        incoming
     }
     fn event_times(&self,key:ItemKey)->TimeRange {
         if let Some(&times)=self.group_before.get(&key) {return self.shifted(times);}
@@ -631,7 +678,7 @@ impl Browser {
                 self.push_undo(Undo::Group(changes));
             }
             self.group_delta=0.;
-        } else if !cancel && (d.preview!=d.before || d.preview_kind!=d.before_kind) {
+        } else if !cancel && d.valid_destination && (d.preview!=d.before || d.preview_kind!=d.before_kind || d.preview_lane!=d.before_lane) {
             if self.cues==Some(d.key.0) {
                 self.remember(d.key.0);
                 let e=&mut self.timeline.lanes[d.key.0].events[d.key.1];
@@ -639,7 +686,11 @@ impl Browser {
             } else {
                 let previous=self.local_times.get(&d.key).copied();
                 let previous_kind=self.local_values.get(&d.key).copied();
-                self.push_undo(Undo::Item(d.key,previous,previous_kind));
+                let item=Undo::Item(d.key,previous,previous_kind);
+                if d.preview_lane!=d.before_lane {
+                    let old=if d.preview_lane==d.key.0 {self.local_lanes.remove(&d.key)}else{self.local_lanes.insert(d.key,d.preview_lane)};
+                    self.push_undo(Undo::Group(vec![item,Undo::Track(d.key,old)]));
+                } else {self.push_undo(item);}
                 let e=&self.timeline.lanes[d.key.0].events[d.key.1];
                 if d.preview==(e.start,e.end) {self.local_times.remove(&d.key);}
                 else {self.local_times.insert(d.key,d.preview);}
@@ -666,8 +717,10 @@ impl Browser {
                     self.group_delta=0.;
                 }
                 let resume=self.transport.playing();self.transport.pause();
+                let before_lane=self.event_lane(key);
+                let cross_track=target==MOVE_ITEM && sample.modifiers&1!=0 && !self.group_active();
                 self.item_drag=Some(ItemDrag {target,key,before,preview:before,press:g.offset[0],resume,
-                    before_kind,preview_kind:before_kind,press_y:g.offset[1]});
+                    before_kind,preview_kind:before_kind,press_y:g.offset[1],before_lane,preview_lane:before_lane,cross_track,valid_destination:true});
             }
             PointerKind::Move if self.item_drag.is_some() && sample.buttons==1=>{},
             PointerKind::Up if self.item_drag.is_some() && sample.button==0 && sample.buttons==0=>{},
@@ -679,10 +732,18 @@ impl Browser {
             let (preview,kind)=if !self.group_before.is_empty() {
                 self.group_delta=self.group_shift(d.before,delta);
                 (self.shifted(d.before),d.before_kind)
+            } else if d.cross_track {
+                (self.item_preview(d.before,delta),d.before_kind)
             } else if d.target==MOVE_ITEM {
                 (self.item_preview(d.before,delta),d.before_kind.vertical(g.offset[1]-d.press_y,self.track_height))
             } else {(self.trim_preview(d.target,d.before,delta),d.before_kind)};
-            if let Some(active)=&mut self.item_drag {active.preview=preview;active.preview_kind=kind;}
+            let destination=if d.cross_track {self.lane_at_delta(d.key,d.before_lane,g.offset[1]-d.press_y)}else{Some(d.before_lane)};
+            if let Some(active)=&mut self.item_drag {
+                active.valid_destination=destination.is_some();
+                active.preview_lane=destination.unwrap_or(d.before_lane);
+                active.preview=if destination.is_some(){preview}else{d.before};
+                active.preview_kind=kind;
+            }
         }
         if e.kind==PointerKind::Up {self.finish_item_drag(false,true);}
     }
@@ -848,7 +909,7 @@ impl Browser {
             GROUP_TOGGLE=>self.toggle_group(),
             9=>{
                 self.clear_group();
-                if self.cues.is_none() && self.timeline.lanes.len()<MAX_LANES {self.cues=Some(self.timeline.lanes.len());self.timeline.lanes.push(Lane{title:"Scratch cues".into(),events:vec![]});}
+                if self.cues.is_none() && self.timeline.lanes.len()<MAX_LANES {self.cues=Some(self.timeline.lanes.len());self.timeline.lanes.push(Lane{title:"Scratch cues".into(),events:vec![],role:TrackRole::Fixed});}
                 if let Some(l)=self.cues { if self.timeline.lanes[l].events.len()<256 && self.timeline.lanes.iter().map(|lane|lane.events.len()).sum::<usize>()<MAX_EVENTS {self.remember(l);let at=self.quantize(self.cursor);let i=self.timeline.lanes[l].events.len();self.timeline.lanes[l].events.push(event(at,at,"Cue",format!("Local cue {at:.6}s"),Kind::Point));self.selected=Some(Select::Event(l,i));self.reveal_track(l);} }
             }
             10|11 if !self.group_active()=>if let (Some(l),Some(Select::Event(sl,i)))=(self.cues,self.selected.clone()) { if l==sl && i<self.timeline.lanes[l].events.len(){self.remember(l);let delta=if id==10{-self.timeline.edit_step}else{self.timeline.edit_step};let at=self.quantize(self.timeline.lanes[l].events[i].start+delta);let e=&mut self.timeline.lanes[l].events[i];e.start=at;e.end=at;e.detail=format!("Local cue {at:.6}s");self.transport.seek(at);self.cursor=at;} },
@@ -904,12 +965,16 @@ impl Browser {
         let slots=rows.len();
         let available=wire::MAX_NODES.saturating_sub(nodes.len()+8+can_move as usize+2*can_trim as usize+slots);
         let bins=(available/slots.max(1)).min(BINS);
+        let incoming=self.incoming_items();
         for (slot,(li,y)) in rows.into_iter().enumerate() {
             let lane=&self.timeline.lanes[li];
             let h=self.track_height;
             let color=COLORS[li%COLORS.len()];
-            let vis:Vec<_>=lane.events.iter().enumerate().map(|(i,e)|(i,e,self.event_times((li,i))))
+            let keys=lane.events.iter().enumerate().map(|(i,_)|(li,i)).filter(|&key|self.event_lane(key)==li)
+                .chain(incoming.get(&li).into_iter().flatten().copied());
+            let mut vis:Vec<_>=keys.map(|key|(key,&self.timeline.lanes[key.0].events[key.1],self.event_times(key)))
                 .filter(|(_,_,(a,b))|*a<=last && *b>=self.first).collect();
+            vis.sort_by(|a,b|a.2.0.total_cmp(&b.2.0).then_with(||a.0.cmp(&b.0)));
             let dense=vis.len()>bins || vis.iter().any(|(_,e,_)| matches!(e.kind,Kind::Wave(_)));
             let heading=Self::clip_track(10,y,x-20,h).expect("visible track");
             nodes.push(solid(40+slot as u32,heading,&format!("{} {}",lane.title,if dense {"BINS"}else{""}),color,false,14,0));
@@ -926,21 +991,20 @@ impl Browser {
                     let title=if let Some(v)=amp{format!("{v:.2}")}else{format!("{count} items")};
                     if let Some(rect)=Self::clip_track(left,y+i32::from(h-height),right-left-4,height) {
                         self.actions.insert(id,Select::Bin(li,a,b,count));
-                        let grouped=selected.iter().any(|(i,_,_)|self.group.contains(&(li,*i)));
+                        let grouped=selected.iter().any(|(i,_,_)|self.group.contains(i));
                         nodes.push(solid(id,rect,&title,if grouped{[109,166,213]}else{color},true,20+(count.min(12) as u16)*2,0));
                     }
                 }
             } else {
-                for (i,e,(start,end)) in vis {
-                    let chosen=matches!(&self.selected,Some(Select::Event(l,k)) if *l==li&&*k==i);
-                    // The selected body itself owns the stable capture ID.
-                    // Other bodies retain their ordinary activation IDs.
-                    let direct=selected_item==Some((li,i));
-                    let id=if direct {MOVE_ITEM}else{1000+li as u32*MAX_EVENTS as u32+i as u32};
+                for (key,e,(start,end)) in vis {
+                    let chosen=selected_item==Some(key);
+                    // Keep the activation ID anchored to source identity,
+                    // even when the item is rendered in a different lane.
+                    let direct=chosen;
+                    let id=if direct {MOVE_ITEM}else{1000+key.0 as u32*MAX_EVENTS as u32+key.1 as u32};
                     let x1=((start-self.first)/self.span*f64::from(w)).clamp(0.,f64::from(w-10)) as u16;
                     let x2=((end-self.first)/self.span*f64::from(w)).clamp(0.,f64::from(w)) as u16;
                     let width=x2.saturating_sub(x1).max(10).min(w-x1);
-                    let key=(li,i);
                     let kind=self.event_kind(key);
                     let (offset,height,depth)=match kind {
                         Kind::Note(p)=>(110-(u16::from(p)*100/127),18,26+u16::from(p)/5),
@@ -950,9 +1014,9 @@ impl Browser {
                     let height=((u32::from(height)*u32::from(h)/132) as u16).clamp(10,h);
                     let offset=((u32::from(offset)*u32::from(h)/132) as u16).min(h-height);
                     if let Some(rect)=Self::clip_track(x+x1,y+i32::from(offset),width,height) {
-                        self.actions.insert(id,Select::Event(li,i));
+                        self.actions.insert(id,Select::Event(key.0,key.1));
                         body_emitted|=direct;
-                        let moved=self.local_times.contains_key(&key) || kind!=e.kind || self.item_drag.is_some_and(|d|d.key==key&&d.before!=d.preview);
+                        let moved=li!=key.0 || self.local_times.contains_key(&key) || kind!=e.kind || self.item_drag.is_some_and(|d|d.key==key&&d.before!=d.preview);
                         let title=if kind!=e.kind {kind.value_label().unwrap_or_else(||e.title.clone())}else{e.title.clone()};
                         nodes.push(solid(id,rect,&title,if chosen{GOLD}else if self.group.contains(&key){[109,166,213]}else if moved{[48,147,133]}else{color},true,depth,if chosen{18}else{0}));
                     }
@@ -965,10 +1029,15 @@ impl Browser {
             Some(Select::Event(l,i))=>{
                 let e=&self.timeline.lanes[*l].events[*i];let key=(*l,*i);
                 let kind=self.event_kind(key);
-                if self.local_times.contains_key(&key) || kind!=e.kind || self.item_drag.is_some_and(|d|d.key==key) {
+                let lane=self.event_lane(key);
+                if self.item_drag.is_some_and(|d|d.key==key && !d.valid_destination) {
+                    "INCOMPATIBLE TRACK - MOVE CANCELLED ON RELEASE".into()
+                } else if self.local_times.contains_key(&key) || kind!=e.kind || lane!=key.0 || self.item_drag.is_some_and(|d|d.key==key) {
                     let (a,b)=self.event_times(key);
                     let value=kind.value_label().unwrap_or_else(||e.title.clone());
-                    format!("LOCAL {a:.6}-{b:.6}s | {value}")
+                    if lane!=key.0 || self.item_drag.is_some_and(|d|d.key==key && d.cross_track) {
+                        format!("LOCAL TRACK {} | {a:.3}-{b:.3}s | {value}",lane+1)
+                    } else {format!("LOCAL {a:.6}-{b:.6}s | {value}")}
                 } else {format!("{} | {}",e.detail,e.title)}
             },
             Some(Select::Bin(l,a,b,n))=>format!("{}: {n} items / {a:.3}-{b:.3}s - ZOOM IN",self.timeline.lanes[*l].title),
@@ -1063,6 +1132,41 @@ fn main()->io::Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn cross_track_drag_preserves_source_key_and_rejects_wrong_role() {
+        let mut t=Timeline::new("Transfer".into(),"Seconds".into(),10.).unwrap();
+        t.edit_step=0.01;
+        t.typed_lane("MIDI A",vec![event(2.,4.,"Note","Source",Kind::Note(60))],TrackRole::Midi).unwrap();
+        t.typed_lane("MIDI B",vec![],TrackRole::Midi).unwrap();
+        t.typed_lane("Audio",vec![],TrackRole::Audio).unwrap();
+        let mut b=Browser::new(t);b.snap_enabled=false;b.scene(1);b.activate(1000);
+        let frame=|kind,button,buttons,offset,modifiers|PointerFrame {revision:2,event:wyndlet_surface::spatial_pointer::Event {
+            kind,target:Target(MOVE_ITEM),related_target:None,sample:wyndlet_surface::spatial_pointer::Sample {pointer_id:1,pointer_type:PointerType::Mouse,is_primary:true,
+            client:[0.;2],canvas:[0.;2],button,buttons,pressure:if buttons==0 {0.}else{0.5},width:1.,height:1.,tilt_x:0,tilt_y:0,twist:0,modifiers,timestamp_ms:0.}},
+            geometry:Some(pointer::HitGeometry {offset,position:[0.;3],normal:[0.,0.,1.]})};
+        let pitch=f32::from(b.track_pitch());
+        let down=frame(PointerKind::Down,0,1,[5.,5.],1);
+        let scene=b.scene(2);scene.validate().unwrap();assert!(down.admitted(&scene));
+        b.pointer(down);b.pointer(frame(PointerKind::Move,-1,1,[83.,5.+pitch],0));
+        assert_eq!(b.event_lane((0,0)),1);assert_eq!(b.event_times((0,0)),(3.,5.));
+        assert_eq!(b.event_kind((0,0)),Kind::Note(60));assert!(b.local_lanes.is_empty());
+        let preview=b.scene(3);preview.validate().unwrap();assert_eq!(pointer::capture_intent(&preview).unwrap(),pointer::CaptureIntent::Requested(Target(MOVE_ITEM)));
+        b.pointer(frame(PointerKind::Cancel,-1,0,[83.,5.+pitch],0));assert_eq!(b.event_lane((0,0)),0);assert!(b.undo.is_empty());
+        b.pointer(down);b.pointer(frame(PointerKind::Up,0,0,[83.,5.+2.*pitch],0));
+        assert_eq!(b.event_lane((0,0)),0);assert_eq!(b.event_times((0,0)),(2.,4.));assert!(b.undo.is_empty());
+        b.pointer(down);b.pointer(frame(PointerKind::Up,0,0,[83.,5.+pitch],0));
+        assert_eq!(b.event_lane((0,0)),1);assert_eq!(b.event_times((0,0)),(3.,5.));assert_eq!(b.undo.len(),1);
+        assert_eq!(b.timeline.lanes[0].events[0].start,2.);assert!(b.timeline.lanes[1].events.is_empty());
+        b.activate(12);assert_eq!(b.event_lane((0,0)),0);assert_eq!(b.event_times((0,0)),(2.,4.));
+        b.activate(REDO);assert_eq!(b.event_lane((0,0)),1);assert_eq!(b.event_times((0,0)),(3.,5.));
+        let scene=b.scene(4);scene.validate().unwrap();
+        assert_eq!(scene.nodes.iter().filter(|n|n.id==1000).count(),1);
+        b.activate(1000);assert_eq!(b.selected_item(),Some((0,0)));
+        b.pointer(down);b.pointer(frame(PointerKind::Up,0,0,[5.,5.-pitch],0));
+        assert_eq!(b.event_lane((0,0)),0);assert!(b.local_lanes.is_empty());
+        assert_eq!(b.event_times((0,0)),(3.,5.));b.scene(5).validate().unwrap();
+    }
 
     #[test]
     fn range_group_drag_is_atomic_and_keeps_spacing() {
