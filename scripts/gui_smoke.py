@@ -1,0 +1,255 @@
+#!/usr/bin/env python3
+"""Exercise actual Wyndlet rendering/input in an explicitly disposable X11 display.
+
+Run only with xvfb-run (or an explicitly isolated X11 test display). This is
+software-rendered graphical acceptance, not physical-GPU or Xpra evidence.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import time
+from pathlib import Path
+
+from PIL import Image, ImageChops
+
+PREFIX = 'WYNDLET_TRACE '
+
+
+def state_of(trace, app):
+    return trace['windows'][app]
+
+
+def content_region(trace, app):
+    """Interior sample of the application, avoiding the title and frame."""
+    x, y = trace['points'][f'{app}:Surface']
+    close_x, _ = trace['points'][f'{app}:Close']
+    _, title_y = trace['points'][f'{app}:Title']
+    half_w = max(12, round(abs(close_x - x) * .85))
+    half_h = max(12, round(abs(title_y - y) * .70))
+    return x - half_w, y - half_h, x + half_w, y + half_h
+
+
+def content_present(image, region):
+    left, top, right, bottom = region
+    if not (0 <= left < right <= image.width and 0 <= top < bottom <= image.height):
+        return False
+    colours = image.crop(region).resize((40, 30)).getcolors(1200)
+    return len(colours or []) >= 12
+
+
+def changed_pixels(a: Image.Image, b: Image.Image) -> float:
+    if a.size != b.size:
+        raise RuntimeError('Screenshot size unexpectedly changed')
+    delta = ImageChops.difference(a.convert('RGB'), b.convert('RGB'))
+    # A real visible change must affect more than a few pixels of noise.
+    mask = delta.convert('L').point(lambda p: 255 if p > 12 else 0)
+    return mask.histogram()[255] / (a.width * a.height)
+
+
+class DesktopSmoke:
+    def __init__(self, binary: Path, out: Path):
+        self.out = out
+        self.log = out / 'viewer.log'
+        self.log_file = self.log.open('xb')
+        self.proc = subprocess.Popen([str(binary), '--acceptance-trace'],
+                                     stdout=self.log_file, stderr=subprocess.STDOUT,
+                                     env=dict(os.environ, WGPU_BACKEND='vulkan',
+                                              LIBGL_ALWAYS_SOFTWARE='1',
+                                              WINIT_X11_SCALE_FACTOR='1'))
+        self.window = None
+        self.last = None
+        self.offset = 0
+        self.results = []
+
+    def close(self):
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait(timeout=10)
+        self.log_file.close()
+
+    def state(self):
+        if self.proc.poll() is not None:
+            raise RuntimeError(f'Viewer exited early: {self.proc.returncode}; see viewer.log')
+        with self.log.open('rb') as stream:
+            stream.seek(self.offset)
+            while line := stream.readline():
+                if not line.endswith(b'\n'):
+                    break
+                self.offset = stream.tell()
+                if line.startswith(PREFIX.encode()):
+                    self.last = json.loads(line[len(PREFIX):])
+        return self.last
+
+    def wait(self, label, predicate, timeout=45):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            trace = self.state()
+            if trace and predicate(trace):
+                return trace
+            time.sleep(.1)
+        raise RuntimeError(f'Timed out: {label}; last trace={self.last}')
+
+    def command(self, *args):
+        return subprocess.check_output(['xdotool', *map(str, args)], text=True, timeout=15).strip()
+
+    def find_window(self):
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            self.state()
+            found = subprocess.run(['xdotool', 'search', '--all', '--onlyvisible', '--pid', str(self.proc.pid),
+                                    '--name', '^Wyndlet'], capture_output=True, text=True, timeout=5)
+            ids = found.stdout.split()
+            if found.returncode == 0 and len(ids) == 1:
+                self.window = ids[0]
+                self.command('windowfocus', '--sync', self.window)
+                return
+            time.sleep(.2)
+        raise RuntimeError('No unique Wyndlet X11 window appeared')
+
+    def position(self, app, part):
+        trace = self.wait(f'{app}:{part} projection', lambda t: f'{app}:{part}' in t['points'])
+        return trace['points'][f'{app}:{part}']
+
+    def move(self, point):
+        self.command('mousemove', '--window', self.window, *point)
+        time.sleep(.2)
+
+    def click(self, app, part):
+        self.move(self.position(app, part))
+        self.command('mousedown', '1')
+        time.sleep(.2)
+        self.command('mouseup', '1')
+
+    def key(self, key):
+        self.command('keydown', key)
+        time.sleep(.2)
+        self.command('keyup', key)
+
+    def drag(self, app, part, button, dx, dy, predicate):
+        x, y = self.position(app, part)
+        self.move((x, y))
+        self.command('mousedown', button)
+        try:
+            self.wait(f'{part} grab', lambda t: t['grabbed'] == app)
+            self.move((x + dx, y + dy))
+            trace = self.wait(f'{part} changed pose', predicate)
+        finally:
+            self.command('mouseup', button)
+        self.wait('release grab', lambda t: t['grabbed'] == -1)
+        return trace
+
+    def screenshot(self, name, previous=None, *, regions=(), compare_region=None, min_change=.005):
+        output = self.out / f'{name}.png'
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            self.state()
+            time.sleep(.25)
+            subprocess.run(['import', '-window', self.window, str(output)], check=True, timeout=15)
+            with Image.open(output) as captured:
+                im = captured.convert('RGB')
+            if im.width < 800 or im.height < 500:
+                continue
+            # Do not accept a blank or virtually uniform startup surface.
+            colours = im.resize((120, 75)).getcolors(9000)
+            if len(colours or []) < 64:
+                continue
+            if not all(content_present(im, region) for region in regions):
+                continue
+            change = None
+            if previous is not None:
+                before, after = (previous, im) if compare_region is None else (previous.crop(compare_region), im.crop(compare_region))
+                change = changed_pixels(before, after)
+            if change is None or change > min_change:
+                self.results.append({'capture': output.name, 'width': im.width, 'height': im.height,
+                                     'changedFraction': change, 'comparisonRegion': compare_region})
+                return im
+        raise RuntimeError(f'No convincing rendered screenshot for {name}')
+
+    def reset(self):
+        self.key('r')
+        return self.wait('reset', lambda t: t['focused'] == 3 and t['grabbed'] == -1 and
+                         all(w['mode'] == 'Normal' and w['presented'] for w in t['windows']))
+
+    def run(self):
+        self.find_window()
+        initial = self.wait('all four windows and dock', lambda t: t['windowFocused'] and
+                            all(w['presented'] for w in t['windows']) and
+                            all(f'{i}:{p}' in t['points'] for i in range(4) for p in
+                                ('Title', 'Surface', 'Minimise', 'Maximise', 'Close', 'Resize', 'Dock')))
+        regions = [content_region(initial, i) for i in range(4)]
+        initial_screen = self.screenshot('01-initial', regions=regions)
+        pose = state_of(initial, 0)['pose']
+        moved = self.drag(0, 'Title', 1, 48, -22,
+                          lambda t: abs(state_of(t, 0)['pose'][0] - pose[0]) > .1)
+        moved_screen = self.screenshot('02-moved', initial_screen)
+        before = state_of(moved, 0)['pose']
+        self.drag(0, 'Surface', 3, 60, 25,
+                  lambda t: abs(state_of(t, 0)['pose'][2] - before[2]) > .1)
+        self.screenshot('03-rotated', moved_screen)
+        base = self.reset()
+        self.drag(0, 'Resize', 1, 24, 24,
+                  lambda t: state_of(t, 0)['pose'][4] > state_of(base, 0)['pose'][4] + .06)
+        self.screenshot('04-resized', initial_screen)
+        base = self.reset()
+        pose = state_of(base, 0)['pose']
+        self.click(0, 'Minimise')
+        self.wait('minimise', lambda t: state_of(t, 0)['mode'] == 'Minimised' and not state_of(t, 0)['presented'])
+        self.screenshot('05-minimised', initial_screen, compare_region=regions[0], min_change=.12)
+        self.click(0, 'Dock')
+        self.wait('restore', lambda t: state_of(t, 0)['mode'] == 'Normal' and state_of(t, 0)['pose'] == pose)
+        self.click(0, 'Maximise')
+        self.wait('maximise', lambda t: state_of(t, 0)['mode'] == 'Maximised' and
+                  all(not state_of(t, i)['presented'] for i in (1, 2, 3)))
+        self.screenshot('06-maximised', initial_screen)
+        self.click(0, 'Maximise')
+        self.wait('restore normal pose', lambda t: state_of(t, 0)['mode'] == 'Normal' and state_of(t, 0)['pose'] == pose)
+        self.click(0, 'Close')
+        self.wait('close', lambda t: state_of(t, 0)['mode'] == 'Closed' and not state_of(t, 0)['presented'])
+        self.click(0, 'Dock')
+        self.wait('reopen', lambda t: state_of(t, 0)['mode'] == 'Normal' and state_of(t, 0)['pose'] == pose)
+        for i in range(4):
+            self.key(str(i + 1))
+            self.wait(f'focus {i}', lambda t: t['focused'] == i)
+            self.key('Delete')
+            self.wait(f'close {i}', lambda t: state_of(t, i)['mode'] == 'Closed')
+        self.wait('dock-only scene', lambda t: t['focused'] == -1 and not any(w['presented'] for w in t['windows']))
+        self.screenshot('07-dock-only', initial_screen, min_change=.10)
+        self.click(2, 'Dock')
+        self.wait('dock restores a closed app', lambda t: t['focused'] == 2 and state_of(t, 2)['presented'])
+        self.reset()
+        self.screenshot('08-reset', regions=regions)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--binary', type=Path, required=True)
+    parser.add_argument('--out', type=Path, required=True)
+    parser.add_argument('--disposable-display', action='store_true', required=True,
+                        help='Confirm this is an isolated disposable X11 display, not the user desktop')
+    args = parser.parse_args()
+    if os.name != 'posix' or not os.environ.get('DISPLAY'):
+        parser.error('An isolated Linux X11 display is required')
+    args.out.mkdir(parents=True, exist_ok=False)
+    run = DesktopSmoke(args.binary.resolve(strict=True), args.out)
+    passed = False
+    try:
+        run.run()
+        passed = True
+    finally:
+        run.close()
+        (args.out / 'result.json').write_text(json.dumps({
+            'profile': 'wyndlet.x11-software-smoke/1', 'passed': passed,
+            'captures': run.results, 'physicalGpuQualified': False, 'xpraQualified': False,
+        }, indent=2) + '\n', encoding='utf-8')
+    print('Software-rendered graphical/input smoke passed; physical GPU acceptance is separate.')
+
+
+if __name__ == '__main__':
+    main()

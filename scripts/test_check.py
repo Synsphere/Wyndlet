@@ -21,17 +21,16 @@ class HarnessTests(unittest.TestCase):
     def test_missing_lock_not_created(self):
         with tempfile.TemporaryDirectory() as path:
             with self.assertRaisesRegex(RuntimeError, 'missing'):
-                check.require_lock(Path(path), False)
+                check.require_lock(Path(path))
             self.assertFalse((Path(path) / 'Cargo.lock').exists())
 
-    def test_untracked_lock_requires_explicit_bootstrap(self):
+    def test_untracked_lock_is_rejected(self):
         with tempfile.TemporaryDirectory() as path:
             root = Path(path)
             (root / 'Cargo.lock').write_text('# fixture', encoding='utf-8')
             with patch.object(check.subprocess, 'run', return_value=subprocess.CompletedProcess([], 1)):
                 with self.assertRaisesRegex(RuntimeError, 'not tracked'):
-                    check.require_lock(root, False)
-                check.require_lock(root, True)
+                    check.require_lock(root)
 
     def test_line_endings_and_binary_attributes(self):
         good = (b'i/lf w/lf attr/text eol=lf\tsrc.rs\0'
@@ -59,7 +58,7 @@ class HarnessTests(unittest.TestCase):
         with patch.object(check, 'verify_checkout'), patch.object(check, 'require_lock'), patch.object(
             check, 'temp_parent', return_value=None
         ), patch.object(check.subprocess, 'run', side_effect=fail):
-            self.assertEqual(check.run_checks('core', False, False), 7)
+            self.assertEqual(check.run_checks('core', False), 7)
         self.assertEqual(len(seen), 1)
         self.assertFalse(seen[0].exists())
         self.assertEqual(dict(os.environ), before)

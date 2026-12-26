@@ -17,7 +17,7 @@ The check runner does not delete abandoned scratch trees, global TEMP, Cargo tar
 
 ## Bootstrap debt
 
-The initial published source lacks Cargo.lock and is not rustfmt-normalised. CI may generate a candidate lockfile while absent and upload the Ubuntu result for review. Windows and Linux can resolve different versions in bootstrap mode; neither is release evidence. The repository-policy job intentionally fails until a nonempty lockfile is committed. Once tracked, use --locked on both platforms. Normal run scripts never generate a lockfile automatically. Initial formatting is advisory in CI until the baseline is normalised; strict release checks already require formatting and Clippy. Remove the bootstrap exception and make formatting mandatory after baseline qualification.
+The initial bootstrap resolution was captured by the Ubuntu CI artifact documented in [M1 qualification](m1-qualification.md). The committed lockfile is now required by the check runner and CI; no bootstrap exception remains. Formatting is a separate mandatory gate: if the pinned formatter detects drift, CI retains an exact correction patch for review, while the platform build jobs continue independently. Strict release checks still require Clippy, tests and an optimised build. No lockfile regeneration, automatic formatting commit or release publication occurs in CI.
 
 No workflow automatically mutates a branch or upgrades dependencies. No automatic release is configured. Review dependency changes and retain exact-head evidence.
 

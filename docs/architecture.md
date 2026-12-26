@@ -14,6 +14,10 @@ Input raycasts through the active camera. Each solid collider is transformed int
 
 Limitations: picking is analytic bounding-box picking for the intentionally box-shaped chrome, not general arbitrary triangle-mesh picking. Physical hover and button travel, animated layout transitions, independent arbitrary resize, multi-monitor, persistence, accessibility and occlusion policy beyond nearest hit remain future work. Focus moves a window forward in a small bounded Z ordering; real perspective and rotation can still affect occlusion. The camera is constrained, not a free-flight camera.
 
+## Opt-in acceptance observation
+
+The viewer supports `--acceptance-trace` for disposable graphical test fixtures. In the `Last` schedule it reports changes to the fixed demo window modes, normal poses, focus/grab state, and physical-pixel projections of actual mesh centres. Ordinary launches emit no trace. The test harness uses these projections to click the real controls through OS input events; there is no command channel that can mutate the model or grant privileges. The Linux CI fixture uses a software Vulkan adapter and Xvfb only to exercise Wyndlet's own host window; this is not an application-hosting backend.
+
 ## Future backend boundary (design only)
 
 The static app screen and the future live content surface share a renderer-facing concept: a stable window identity, original pixel dimensions, an owned texture, and local presentation state. The next milestone will generalise the fixed demo registry to dynamic window identities and introduce a backend event/command contract. No Xpra implementation exists in this milestone.

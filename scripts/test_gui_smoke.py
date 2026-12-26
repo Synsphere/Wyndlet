@@ -1,0 +1,55 @@
+"""Tests for evidence handling without launching any GUI or sending input."""
+import json
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
+import unittest
+
+from PIL import Image, ImageDraw
+
+from gui_smoke import DesktopSmoke, changed_pixels, content_present, content_region
+
+
+class SmokeEvidenceTests(unittest.TestCase):
+    def test_blank_region_is_not_application_content(self):
+        image = Image.new('RGB', (200, 150), (22, 33, 40))
+        trace = {'points': {'0:Surface': [100, 80], '0:Title': [100, 30], '0:Close': [145, 30]}}
+        region = content_region(trace, 0)
+        self.assertFalse(content_present(image, region))
+        draw = ImageDraw.Draw(image)
+        for i in range(15):
+            draw.rectangle((70 + i * 4, 55, 73 + i * 4, 105), fill=(i * 17, 140, 230))
+        self.assertTrue(content_present(image, region))
+        self.assertFalse(content_present(image, (-1, 0, 100, 100)))
+
+    def test_changed_pixels_requires_real_change(self):
+        a = Image.new('RGB', (100, 100), 'black')
+        b = a.copy()
+        self.assertEqual(changed_pixels(a, b), 0)
+        ImageDraw.Draw(b).rectangle((0, 0, 49, 99), fill='white')
+        self.assertAlmostEqual(changed_pixels(a, b), .5)
+        with self.assertRaisesRegex(RuntimeError, 'size'):
+            changed_pixels(a, Image.new('RGB', (90, 90)))
+
+    def test_trace_waits_for_complete_lines_and_detects_exit(self):
+        with tempfile.TemporaryDirectory() as folder:
+            run = DesktopSmoke.__new__(DesktopSmoke)
+            run.log = Path(folder) / 'viewer.log'
+            run.log.write_bytes(b'normal log\nWYNDLET_TRACE {"focused":')
+            run.proc = SimpleNamespace(poll=lambda: None)
+            run.offset = 0
+            run.last = None
+            self.assertIsNone(run.state())
+            with run.log.open('ab') as stream:
+                stream.write(b'3}\n')
+            self.assertEqual(run.state(), {'focused': 3})
+            with run.log.open('ab') as stream:
+                stream.write(b'WYNDLET_TRACE ' + json.dumps({'focused': 1}).encode() + b'\n')
+            self.assertEqual(run.state(), {'focused': 1})
+            run.proc = SimpleNamespace(poll=lambda: 2, returncode=2)
+            with self.assertRaisesRegex(RuntimeError, 'exited early'):
+                run.state()
+
+
+if __name__ == '__main__':
+    unittest.main()

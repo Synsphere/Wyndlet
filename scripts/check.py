@@ -58,7 +58,7 @@ def verify_checkout(root: Path) -> None:
             raise RuntimeError(f'Missing binary attribute: {path}')
 
 
-def require_lock(root: Path, allow_bootstrap: bool) -> None:
+def require_lock(root: Path) -> None:
     lock = root / 'Cargo.lock'
     if not lock.is_file() or lock.stat().st_size == 0:
         raise RuntimeError('Cargo.lock missing or empty: explicitly generate and review it first.')
@@ -66,10 +66,8 @@ def require_lock(root: Path, allow_bootstrap: bool) -> None:
         ['git', 'ls-files', '--error-unmatch', 'Cargo.lock'], cwd=root,
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
     ).returncode == 0
-    if not tracked and not allow_bootstrap:
-        raise RuntimeError('Cargo.lock is not tracked: review and commit it before strict checks.')
     if not tracked:
-        print('BOOTSTRAP ONLY: using an untracked lockfile; not release evidence.', flush=True)
+        raise RuntimeError('Cargo.lock is not tracked: review and commit it before checks.')
 
 
 def temp_parent() -> Path | None:
@@ -96,9 +94,9 @@ def probe(root: Path) -> None:
     renamed.unlink()
 
 
-def run_checks(scope: str, allow_bootstrap: bool, strict_format: bool) -> int:
+def run_checks(scope: str, strict_format: bool) -> int:
     verify_checkout(ROOT)
-    require_lock(ROOT, allow_bootstrap)
+    require_lock(ROOT)
     # Only this run's own scratch is removed; never delete target or global TEMP.
     with tempfile.TemporaryDirectory(prefix='wyndlet-', dir=temp_parent()) as path:
         scratch = Path(path).resolve()
@@ -117,13 +115,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--scope', choices=('core', 'workspace', 'release'), required=True)
     parser.add_argument('--strict-format', action='store_true')
-    parser.add_argument('--allow-bootstrap-lock', action='store_true',
-                        help='Initial source qualification only; never for release.')
     args = parser.parse_args()
-    if args.scope == 'release' and args.allow_bootstrap_lock:
-        parser.error('Release checks require a tracked lockfile.')
     try:
-        return run_checks(args.scope, args.allow_bootstrap_lock, args.strict_format)
+        return run_checks(args.scope, args.strict_format)
     except (OSError, RuntimeError, subprocess.SubprocessError) as error:
         print(f'Check failed: {error}', file=sys.stderr)
         return 1

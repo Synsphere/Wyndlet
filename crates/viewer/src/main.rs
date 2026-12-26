@@ -1,5 +1,6 @@
 //! Wyndlet standalone desktop prototype. All application pixels are embedded
 //! synthetic assets. There are no external processes, sockets or Potbot calls.
+mod acceptance;
 mod geometry;
 
 use bevy::{
@@ -28,7 +29,7 @@ struct DesktopCamera;
 struct TitleBar(AppId);
 #[derive(Component)]
 struct DockButton(AppId);
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Part { Body, Title, Surface, Minimise, Maximise, Close, Resize, Dock }
 #[derive(Component, Clone, Copy)]
 struct Hit { app: AppId, part: Part }
@@ -68,8 +69,10 @@ fn main() {
         .init_resource::<Model>()
         .init_resource::<Interaction>()
         .init_resource::<View>()
+        .insert_resource(acceptance::Trace::from_args())
         .add_systems(Startup, setup)
         .add_systems(Update, (interact, camera_controls, sync_scene, style_scene).chain())
+        .add_systems(Last, acceptance::trace_scene)
         .run();
 }
 
@@ -222,13 +225,25 @@ fn interact(mut model: ResMut<Model>, mut interaction: ResMut<Interaction>, butt
     if keys.just_pressed(KeyCode::KeyR) {
         model.0=Desktop::default(); interaction.grab=None; return;
     }
-    if keys.just_pressed(KeyCode::Tab) { model.0.cycle_focus(); }
+    if keys.just_pressed(KeyCode::Tab) {
+        model.0.cycle_focus();
+        interaction.grab = None;
+        return;
+    }
     for (id,key) in AppId::ALL.into_iter().zip([KeyCode::Digit1,KeyCode::Digit2,KeyCode::Digit3,KeyCode::Digit4]) {
-        if keys.just_pressed(key) { model.0.dispatch(id,Action::Restore); interaction.grab=None; }
+        if keys.just_pressed(key) {
+            model.0.dispatch(id,Action::Restore);
+            interaction.grab=None;
+            return;
+        }
     }
     if let Some(id)=model.0.focused() {
         for (key,action) in [(KeyCode::KeyF,Action::ToggleMaximise),(KeyCode::KeyM,Action::Minimise),(KeyCode::Delete,Action::Close)] {
-            if keys.just_pressed(key) { model.0.dispatch(id,action); interaction.grab=None; }
+            if keys.just_pressed(key) {
+                model.0.dispatch(id,action);
+                interaction.grab=None;
+                return;
+            }
         }
     }
     if let Some(grab)=interaction.grab {
@@ -296,7 +311,9 @@ fn interact(mut model: ResMut<Model>, mut interaction: ResMut<Interaction>, butt
 }
 
 fn camera_controls(keys: Res<ButtonInput<KeyCode>>, scroll: Res<AccumulatedMouseScroll>, time: Res<Time>,
-                   interaction: Res<Interaction>, mut view: ResMut<View>, mut camera: Query<&mut Transform,With<DesktopCamera>>) {
+                   interaction: Res<Interaction>, mut view: ResMut<View>, mut camera: Query<&mut Transform,With<DesktopCamera>>,
+                   windows: Query<&Window, With<PrimaryWindow>>) {
+    if !windows.single().is_ok_and(|window| window.focused) { return; }
     if keys.just_pressed(KeyCode::KeyR) { *view=View::default(); }
     if interaction.grab.is_some() { return; }
     let dt=time.delta_secs().min(0.05);

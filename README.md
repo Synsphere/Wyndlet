@@ -8,7 +8,7 @@ Wyndlet is a standalone native Rust windowing environment for the [Synsphere](ht
 
 The long-term goal is an extensible spatial desktop for local and remote Potbot applications via Xpra. The current priority is **getting the independent desktop working with built-in static applications**, before any external backend is introduced.
 
-> **Status:** milestone 1 source candidate, not a production release. Exact-version compilation, on-device graphical acceptance, lockfile normalisation and GPU performance qualification remain outstanding until proven by actual evidence. No Potbot, Xpra or Syn service is needed to run the static prototype. Building requires a Rust toolchain and dependencies.
+> **Status:** milestone 1 source candidate, not a production release. The initial commit compiled on Linux and Windows in provisional CI. The reviewed CI-generated Cargo.lock is retained; exact-head locked builds, software-rendered smoke, physical-GPU graphical acceptance and performance measurements remain separate qualification gates. No Potbot, Xpra or Syn service is needed to run the static prototype. Building requires a Rust toolchain and dependencies.
 
 ## Features in the initial source
 
@@ -81,7 +81,7 @@ cd Wyndlet
 rustup show
 ```
 
-The pinned toolchain is selected by `rust-toolchain.toml`. If the initial repository still lacks `Cargo.lock`, explicitly run `cargo generate-lockfile`, review the result (or use the reviewed Ubuntu CI bootstrap artifact), and commit it before release. Ordinary runs do not regenerate dependencies.
+The pinned toolchain is selected by `rust-toolchain.toml`. `Cargo.lock` is committed from the initial Ubuntu CI resolution (see [M1 evidence](docs/m1-qualification.md)); every normal check and build uses `--locked`. Dependency changes require an explicit reviewed update; a missing lockfile is a failure.
 
 ```sh
 cargo test -p wyndlet-core --locked
@@ -146,7 +146,7 @@ cargo fmt --all -- --check
 
 PowerShell: `.\scripts\check.ps1 -Scope workspace`. The check runner verifies LF/binary and lockfile policy, allocates unique scratch, probes read/write/rename/delete, passes child-only temp variables, uses locked Cargo gates and cleans only its own scratch. Strict release checks also require formatting, warning-free Clippy and an optimised build: `python -B scripts/check.py --scope release`.
 
-CI has pinned actions, minimal permissions and separate platform results. Initial bootstrap checks may generate a candidate lockfile for review, but the repository-policy job requires it to be tracked. Formatting remains advisory until the initial source is rustfmt-normalised; release checks require it. See [repository practices](docs/repository-practices.md) and [contributing](CONTRIBUTING.md).
+CI has pinned actions, minimal permissions, required tracked-lockfile and formatting gates, separate Windows/Linux source and release-build checks, and a Linux software-rendered graphical smoke. If formatting is not normalised, the formatting job fails and retains an exact `rustfmt.patch` for review. See [M1 qualification](docs/m1-qualification.md), [repository practices](docs/repository-practices.md) and [contributing](CONTRIBUTING.md).
 
 Source checks are not visual acceptance. Run the [real-device checklist](docs/acceptance.md) on the target hardware. Record exact commit, OS, driver, adapter/backend, frame timings and VRAM rather than assuming performance.
 

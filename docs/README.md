@@ -6,6 +6,7 @@ Start with the active development plan. Design documents are not evidence of imp
 | --- | --- |
 | [Development plan v3](development-plan.md) | **Current** — independent repository, static-first, backend later |
 | [Architecture](architecture.md) | Initial source structure and future interface boundaries |
+| [M1 qualification record](m1-qualification.md) | Lockfile provenance, automated smoke and current evidence |
 | [Milestone 1 acceptance](acceptance.md) | Source and real-device tests, evidence requirements |
 | [Repository practices](repository-practices.md) | Potbot-derived portable engineering fixes |
 | [v1 — native compositor](plans/01-native-compositor.md) | Superseded original research and roadmap |

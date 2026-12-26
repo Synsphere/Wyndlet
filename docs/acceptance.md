@@ -6,10 +6,10 @@ Run source checks on Linux and Windows. Run the visual checklist on at least one
 
 - [ ] Repository helper tests and strict tracked-lockfile gate pass. See [repository practices](repository-practices.md).
 
-- [ ] Resolve and commit Cargo.lock, then run `cargo test -p wyndlet-core --locked`.
+- [ ] Review the retained CI-generated Cargo.lock and run `cargo test -p wyndlet-core --locked`. No automatic lockfile generation remains.
 - [ ] `cargo check --workspace --locked` succeeds on Windows and Linux.
 - [ ] `cargo test --workspace --locked` succeeds.
-- [ ] Review `cargo fmt --all -- --check`; apply formatting before tagging the initial release.
+- [ ] Mandatory `cargo fmt --all -- --check` passes; review any retained CI correction patch.
 - [ ] `cargo build --release --locked` succeeds. No Potbot installation needed.
 
 ## Real rendering checks
@@ -30,6 +30,12 @@ Run source checks on Linux and Windows. Run the visual checklist on at least one
 
 Capture actual renderer FPS/frame time, resident memory and GPU VRAM on the target workstation at idle, during rotation, and while moving/resizing a window. M1 deliberately has no claim of event-driven rendering, zero-copy imports, or measured performance. Record the exact commit, toolchain, OS, GPU, driver and backend. Later use the same fixture to compare live Xpra updates.
 
+## Automated software-rendered graphical smoke
+
+Linux CI runs the optimised binary in a disposable Xvfb display with Mesa's CPU Vulkan driver. The harness sends ordinary X11 input events through the real viewer, observes the opt-in acceptance trace, and retains PNG screenshots, a result JSON and viewer log. It checks window movement, rotation, resizing, minimise/restore, maximise/restore, close/reopen, keyboard focus, the empty desktop/dock, and reset. This is actual rendering, not a synthetic screenshot generator; it is **not** physical GPU acceptance or a new application-window backend. Never run the automation against an active user desktop.
+
+See [M1 qualification](m1-qualification.md) for commands, evidence and limitations. Keep the physical GPU/DPI/latency checklist above open until measured on an appropriate host.
+
 ## Current evidence
 
-The generated PNGs and repository package can be checked without compiling. The original authoring environment did not contain Rust/Cargo and could not reach the Rust distribution server or crates.io. No local compile, CI run, GPU screenshot, or live acceptance was performed. The checklist remains open. Do not represent the application as running until a real build and launch succeeds.
+Initial source CI passed Linux compilation/tests and Windows compilation. These bootstrap builds preceded the committed dependency lock and do not establish exact-head graphical acceptance. The new locked builds and software-rendered smoke remain pending until run on the updated source. No physical-GPU capture or performance qualification has been obtained. See [M1 qualification](m1-qualification.md).
