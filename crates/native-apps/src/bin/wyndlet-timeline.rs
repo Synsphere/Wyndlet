@@ -339,7 +339,8 @@ type TimeRange = (f64,f64);
 // Source timestamps, parameter values and provenance remain immutable.
 // Store timing, value and destination overrides in atomic history records.
 #[derive(Clone,Debug,serde::Serialize,serde::Deserialize)]
-enum Undo { CueLane(usize,Vec<Event>), Item(ItemKey,Option<TimeRange>,Option<Kind>), Track(ItemKey,Option<usize>), Group(Vec<Undo>) }
+// CueLane remains readable for v1 sessions; new edits use compact per-event deltas.
+enum Undo { CueLane(usize,Vec<Event>), CueEvent(usize,usize,Option<Event>), Item(ItemKey,Option<TimeRange>,Option<Kind>), Track(ItemKey,Option<usize>), Group(Vec<Undo>) }
 const GROUP_TOGGLE:u32=17;
 const OVERLAP_TOGGLE:u32=18;
 const SPLIT_RANGE:u32=19;
@@ -498,15 +499,24 @@ impl Browser {
         self.redo.clear();
         Self::push_history(&mut self.undo,change);
     }
-    fn remember(&mut self, lane:usize) {
-        let old=self.timeline.lanes[lane].events.clone();
-        self.push_undo(Undo::CueLane(lane,old));
+    fn remember_cue(&mut self, lane:usize, index:usize) {
+        let previous=self.timeline.lanes[lane].events.get(index).cloned();
+        self.push_undo(Undo::CueEvent(lane,index,previous));
     }
     // Swapping a state with the current state produces its exact inverse.
     // Redo must not clear the rest of its stack like a fresh edit does.
     fn swap_history(&mut self,change:Undo)->Undo {
         match change {
             Undo::CueLane(lane,old)=>Undo::CueLane(lane,std::mem::replace(&mut self.timeline.lanes[lane].events,old)),
+            Undo::CueEvent(lane,index,old)=>{
+                let events=&mut self.timeline.lanes[lane].events;
+                let current=match old {
+                    Some(event) if index==events.len()=>{events.push(event);None}
+                    Some(event)=>Some(std::mem::replace(&mut events[index],event)),
+                    None=>Some(events.pop().expect("validated scratch-cue removal")),
+                };
+                Undo::CueEvent(lane,index,current)
+            }
             Undo::Item(key,old,old_kind)=>{
                 let previous=match old {
                     Some(times)=>self.local_times.insert(key,times),
@@ -964,16 +974,12 @@ impl Browser {
             let before=std::mem::take(&mut self.group_before);
             let lane_changed=destinations.iter().any(|(&key,&lane)|lane!=self.committed_lane(key));
             if !cancel && d.valid_destination && (self.group_delta!=0. || lane_changed) {
-                if self.group_delta!=0. {
-                    if let Some(l)=self.cues.filter(|l|before.keys().any(|k|k.0==*l)) {
-                        changes.push(Undo::CueLane(l,self.timeline.lanes[l].events.clone()));
-                    }
-                }
                 for (key,times) in before {
                     let shifted=self.shifted(times);
                     if self.cues==Some(key.0) {
                         if shifted!=times {
                             let e=&mut self.timeline.lanes[key.0].events[key.1];
+                            changes.push(Undo::CueEvent(key.0,key.1,Some(e.clone())));
                             e.start=shifted.0;e.end=shifted.1;e.detail=format!("Local cue {:.6}s",e.start);
                         }
                     } else {
@@ -992,8 +998,8 @@ impl Browser {
             self.group_delta=0.;
         } else if !cancel && d.valid_destination && (d.preview!=d.before || d.preview_kind!=d.before_kind || d.preview_lane!=d.before_lane) {
             if self.cues==Some(d.key.0) {
-                changes.push(Undo::CueLane(d.key.0,self.timeline.lanes[d.key.0].events.clone()));
                 let e=&mut self.timeline.lanes[d.key.0].events[d.key.1];
+                changes.push(Undo::CueEvent(d.key.0,d.key.1,Some(e.clone())));
                 e.start=d.preview.0;e.end=d.preview.1;e.detail=format!("Local cue {:.6}s",e.start);
             } else {
                 let previous=self.local_times.get(&d.key).copied();
@@ -1271,9 +1277,9 @@ impl Browser {
             9=>{
                 self.clear_group();
                 if self.cues.is_none() && self.timeline.lanes.len()<MAX_LANES {self.cues=Some(self.timeline.lanes.len());self.timeline.lanes.push(Lane{title:"Scratch cues".into(),events:vec![],role:TrackRole::Fixed});}
-                if let Some(l)=self.cues { if self.timeline.lanes[l].events.len()<256 && self.timeline.lanes.iter().map(|lane|lane.events.len()).sum::<usize>()<MAX_EVENTS {self.remember(l);let at=self.quantize(self.cursor);let i=self.timeline.lanes[l].events.len();self.timeline.lanes[l].events.push(event(at,at,"Cue",format!("Local cue {at:.6}s"),Kind::Point));self.selected=Some(Select::Event(l,i));self.reveal_track(l);} }
+                if let Some(l)=self.cues { if self.timeline.lanes[l].events.len()<256 && self.timeline.lanes.iter().map(|lane|lane.events.len()).sum::<usize>()<MAX_EVENTS {let at=self.quantize(self.cursor);let i=self.timeline.lanes[l].events.len();self.remember_cue(l,i);self.timeline.lanes[l].events.push(event(at,at,"Cue",format!("Local cue {at:.6}s"),Kind::Point));self.selected=Some(Select::Event(l,i));self.reveal_track(l);} }
             }
-            10|11 if !self.group_active()=>if let (Some(l),Some(Select::Event(sl,i)))=(self.cues,self.selected.clone()) { if l==sl && i<self.timeline.lanes[l].events.len(){self.remember(l);let delta=if id==10{-self.timeline.edit_step}else{self.timeline.edit_step};let at=self.quantize(self.timeline.lanes[l].events[i].start+delta);let e=&mut self.timeline.lanes[l].events[i];e.start=at;e.end=at;e.detail=format!("Local cue {at:.6}s");self.transport.seek(at);self.cursor=at;} },
+            10|11 if !self.group_active()=>if let (Some(l),Some(Select::Event(sl,i)))=(self.cues,self.selected.clone()) { if l==sl && i<self.timeline.lanes[l].events.len(){self.remember_cue(l,i);let delta=if id==10{-self.timeline.edit_step}else{self.timeline.edit_step};let at=self.quantize(self.timeline.lanes[l].events[i].start+delta);let e=&mut self.timeline.lanes[l].events[i];e.start=at;e.end=at;e.detail=format!("Local cue {at:.6}s");self.transport.seek(at);self.cursor=at;} },
             12=>self.undo_edit(),
             REDO=>self.redo_edit(),
             wire::POLL_NODE=>{},

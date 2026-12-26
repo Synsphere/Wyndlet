@@ -121,10 +121,14 @@ and Xpra boundaries stay unchanged.
 
 When launched with an explicit `--session` directory, the timeline Cog stores
 source-bound committed edits and bounded Undo/Redo history in alternating,
-checksummed sidecar snapshots. Transient pointer gestures, selection and
-transport state are not persisted. Recovery validates snapshots from newest
-to oldest and falls back to the previous checkpoint when a checksum-valid
-snapshot fails projection or history validation. Each attempt is isolated so
-a rejected snapshot cannot partially mutate the recovered timeline. Existing
-v1 snapshots without history fields remain compatible. Source evidence files
-are never rewritten by session recovery.
+checksummed sidecar snapshots. Scratch-cue edits use compact per-event reversible
+deltas rather than cloning the entire cue lane for each operation. History is
+validated by simulating Undo and Redo in their actual replay order, including
+reverse-order grouped edits. Transient pointer gestures, selection and transport
+state are not persisted. Recovery validates snapshots from newest to oldest and
+falls back to the previous checkpoint when a checksum-valid snapshot fails
+projection or history validation. Each attempt is isolated so a rejected
+snapshot cannot partially mutate the recovered timeline. Schema v2 snapshots
+remain backward-compatible with v1 snapshots, including legacy cue-lane history
+and snapshots without history fields; a recovered v1 session is upgraded on its
+next save. Source evidence files are never rewritten by session recovery.

@@ -4,11 +4,13 @@ use super::*;
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 
-const SCHEMA: &str = "wyndlet.timeline-session.v1";
+const SCHEMA_V1: &str = "wyndlet.timeline-session.v1";
+const SCHEMA_V2: &str = "wyndlet.timeline-session.v2";
+const SCHEMA: &str = SCHEMA_V2;
 const SLOTS: [&str; 2] = ["snapshot-a.json", "snapshot-b.json"];
 pub(super) const MAX_HISTORY: usize = 32;
 // Bound 32 worst-case grouped overwrites: item/track pairs, trims, fragments,
-// an optional cue-lane snapshot and each enclosing Group record.
+// per-cue deltas and each enclosing Group record.
 const MAX_HISTORY_RECORDS: usize = MAX_HISTORY * (3 * MAX_GROUP_ITEMS + MAX_FRAGMENTS + 2);
 const MAX_HISTORY_DEPTH: usize = 16;
 
@@ -74,20 +76,50 @@ fn valid_history_kind(original: Kind, candidate: Kind) -> bool {
     }
 }
 
-// History is executable state: validate every key and inverse before making
-// it available to Undo/Redo. Bound recursion and total records independently
-// of the enclosing snapshot byte limit.
-fn validate_history(change: &Undo, browser: &Browser, depth: usize, records: &mut usize) -> io::Result<()> {
+fn valid_cue_event(candidate: &Event, duration: f64) -> bool {
+    candidate.kind==Kind::Point && candidate.start.is_finite() &&
+        candidate.start>=0. && candidate.start==candidate.end &&
+        candidate.end<=duration && candidate.title.len()<=4096 &&
+        candidate.detail.len()<=4096
+}
+
+// Build an isolated edit projection. A history record is executable state, so
+// validating each record against the same final snapshot is insufficient:
+// the stack must be replayable in its actual pop order.
+fn history_state(browser: &Browser) -> Browser {
+    let mut state=Browser::new(browser.timeline.clone());
+    state.cues=browser.cues;
+    state.local_times=browser.local_times.clone();
+    state.local_values=browser.local_values.clone();
+    state.local_lanes=browser.local_lanes.clone();
+    state.fragment_sources=browser.fragment_sources.clone();
+    state
+}
+
+// History is executable state: validate and simulate every inverse before
+// making it available to Undo/Redo. Group children are applied in reverse
+// order, exactly as Browser::swap_history replays them.
+fn validate_history(change: &Undo, browser: &mut Browser, depth: usize, records: &mut usize) -> io::Result<()> {
     if depth>MAX_HISTORY_DEPTH { return Err(bad("Session history nesting limit")); }
     *records=(*records).checked_add(1).ok_or_else(||bad("Session history count overflow"))?;
     if *records>MAX_HISTORY_RECORDS { return Err(bad("Session history record limit")); }
     match change {
         Undo::CueLane(lane,events) => {
-            if Some(*lane)!=browser.cues || events.len()>256 || events.iter().any(|e|
-                e.kind!=Kind::Point || !e.start.is_finite() || e.start<0. ||
-                e.start!=e.end || e.end>browser.timeline.duration ||
-                e.title.len()>4096 || e.detail.len()>4096) {
-                return Err(bad("Invalid scratch-cue undo state"));
+            if Some(*lane)!=browser.cues ||
+                browser.timeline.lanes.get(*lane).is_none() ||
+                events.len()>256 || events.iter().any(|e|!valid_cue_event(e,browser.timeline.duration)) {
+                return Err(bad("Invalid legacy scratch-cue undo state"));
+            }
+        }
+        Undo::CueEvent(lane,index,event) => {
+            let events=&browser.timeline.lanes.get(*lane)
+                .ok_or_else(||bad("Unknown scratch-cue history lane"))?.events;
+            let valid_index=match event {
+                Some(candidate)=>*index<=events.len() && valid_cue_event(candidate,browser.timeline.duration),
+                None=>(*index).checked_add(1)==Some(events.len()),
+            };
+            if Some(*lane)!=browser.cues || !valid_index {
+                return Err(bad("Invalid scratch-cue history delta order"));
             }
         }
         Undo::Item(key,times,kind) => {
@@ -120,9 +152,13 @@ fn validate_history(change: &Undo, browser: &Browser, depth: usize, records: &mu
             if changes.is_empty() || changes.len()>MAX_HISTORY_RECORDS {
                 return Err(bad("Invalid session history group"));
             }
-            for child in changes { validate_history(child,browser,depth+1,records)?; }
+            for child in changes.iter().rev() {
+                validate_history(child,browser,depth+1,records)?;
+            }
+            return Ok(());
         }
     }
+    let _inverse=browser.swap_history(change.clone());
     Ok(())
 }
 
@@ -144,6 +180,9 @@ impl Snapshot {
     // projection is the authority: the sidecar cannot supply arbitrary events,
     // media paths, lane roles, or executable project data.
     fn restore(self, browser: &mut Browser) -> io::Result<()> {
+        if self.schema!=SCHEMA_V1 && self.schema!=SCHEMA_V2 {
+            return Err(bad("Unsupported session schema"));
+        }
         let duration = browser.timeline.duration;
         let base: Vec<usize> = browser.timeline.lanes.iter().map(|l|l.events.len()).collect();
         let count: usize = base.iter().sum();
@@ -210,8 +249,13 @@ impl Snapshot {
             return Err(bad("Session undo/redo history limit"));
         }
         let mut records=0;
-        for change in self.undo.iter().chain(self.redo.iter()) {
-            validate_history(change,browser,0,&mut records)?;
+        let mut undo_state=history_state(browser);
+        for change in self.undo.iter().rev() {
+            validate_history(change,&mut undo_state,0,&mut records)?;
+        }
+        let mut redo_state=history_state(browser);
+        for change in self.redo.iter().rev() {
+            validate_history(change,&mut redo_state,0,&mut records)?;
         }
         browser.undo=self.undo;
         browser.redo=self.redo;
@@ -263,7 +307,8 @@ impl Session {
             }
             match decode(&path) {
                 Ok(snapshot)=>{
-                    if snapshot.schema!=SCHEMA || snapshot.source!=source || snapshot.sequence==0 {
+                    if (snapshot.schema!=SCHEMA_V1 && snapshot.schema!=SCHEMA_V2) ||
+                        snapshot.source!=source || snapshot.sequence==0 {
                         eprintln!("Ignoring incompatible session slot {slot}: schema or source projection changed");
                         continue;
                     }
@@ -278,6 +323,7 @@ impl Session {
         let mut restored=false;
         for snapshot in snapshots {
             let candidate_sequence=snapshot.sequence;
+            let candidate_schema=snapshot.schema.clone();
             // A checksum-valid snapshot can still contain an invalid projection
             // or executable Undo/Redo record. Restore into an isolated browser so
             // a rejected newest slot cannot poison fallback to the prior slot.
@@ -286,7 +332,9 @@ impl Session {
                 Ok(())=>{
                     *browser=candidate;
                     sequence=candidate_sequence;
-                    saved_generation=Some(browser.edit_generation);
+                    // Force a v1 checkpoint to be rewritten as v2 on the next
+                    // save, while retaining the previous slot until publication.
+                    saved_generation=if candidate_schema==SCHEMA_V1 {None}else{Some(browser.edit_generation)};
                     restored=true;
                     break;
                 },
@@ -814,9 +862,170 @@ mod tests {
     }
 
     #[test]
+    fn persists_compact_cue_insert_and_nudge_deltas_across_restart() {
+        let root=std::env::temp_dir().join(format!("wyndlet-cue-deltas-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let mut browser=fresh();
+        let mut writer=Session::open(&root,"test",&mut browser).unwrap();
+        writer.save(&browser).unwrap();
+
+        for i in 0..64 {
+            let at=i as f64*0.1;
+            browser.cursor=at;
+            browser.transport.seek(at);
+            browser.activate(9);
+        }
+        browser.cursor=7.;
+        browser.transport.seek(7.);
+        browser.activate(9);
+        let lane=browser.cues.unwrap();
+        assert!(matches!(browser.undo.last(),Some(Undo::CueEvent(l,64,None)) if *l==lane));
+        let inserted=browser.timeline.lanes[lane].events[64].start;
+        browser.activate(11);
+        let nudged=browser.timeline.lanes[lane].events[64].start;
+        assert!(nudged>inserted);
+        assert!(matches!(browser.undo.last(),Some(Undo::CueEvent(l,64,Some(_))) if *l==lane));
+
+        let compact=serde_json::to_vec(browser.undo.last().unwrap()).unwrap().len();
+        let legacy=serde_json::to_vec(&Undo::CueLane(lane,browser.timeline.lanes[lane].events.clone())).unwrap().len();
+        assert!(compact*8<legacy,"per-cue delta ({compact} bytes) should be much smaller than lane snapshot ({legacy} bytes)");
+
+        writer.save(&browser).unwrap();
+        drop(writer);
+        let mut reopened=fresh();
+        let mut recovered=Session::open(&root,"test",&mut reopened).unwrap();
+        let lane=reopened.cues.unwrap();
+        assert_eq!(reopened.timeline.lanes[lane].events.len(),65);
+        assert_eq!(reopened.timeline.lanes[lane].events[64].start,nudged);
+        reopened.undo_edit();
+        assert_eq!(reopened.timeline.lanes[lane].events[64].start,inserted);
+        reopened.undo_edit();
+        assert_eq!(reopened.timeline.lanes[lane].events.len(),64);
+        reopened.redo_edit();
+        assert_eq!(reopened.timeline.lanes[lane].events.len(),65);
+        assert_eq!(reopened.timeline.lanes[lane].events[64].start,inserted);
+        reopened.redo_edit();
+        assert_eq!(reopened.timeline.lanes[lane].events[64].start,nudged);
+        recovered.save(&reopened).unwrap();
+        drop(recovered);
+
+        let mut final_browser=fresh();
+        let final_session=Session::open(&root,"test",&mut final_browser).unwrap();
+        let lane=final_browser.cues.unwrap();
+        assert_eq!(final_browser.timeline.lanes[lane].events[64].start,nudged);
+        assert!(final_browser.redo.is_empty());
+        drop(final_session);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn persists_grouped_scratch_cue_deltas_across_restart() {
+        let root=std::env::temp_dir().join(format!("wyndlet-grouped-cue-deltas-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let mut browser=fresh();
+        let mut writer=Session::open(&root,"test",&mut browser).unwrap();
+        writer.save(&browser).unwrap();
+        for at in [1.,2.,3.] {
+            browser.cursor=at;
+            browser.transport.seek(at);
+            browser.activate(9);
+        }
+        let lane=browser.cues.unwrap();
+        let before=(0..3).map(|i|((lane,i),browser.event_times((lane,i)))).collect();
+        browser.group_before=before;
+        browser.group_delta=1.;
+        browser.item_drag=Some(ItemDrag {
+            target:MOVE_ITEM,key:(lane,0),before:(1.,1.),preview:(2.,2.),
+            press:0.,resume:false,before_kind:Kind::Point,preview_kind:Kind::Point,
+            press_y:0.,before_lane:lane,preview_lane:lane,cross_track:false,valid_destination:true,
+        });
+        browser.finish_item_drag(false,false);
+        assert!(matches!(browser.undo.last(),Some(Undo::Group(changes))
+            if changes.len()==3 && changes.iter().all(|change|matches!(change,Undo::CueEvent(_,_,Some(_))))));
+        writer.save(&browser).unwrap();
+        drop(writer);
+
+        let mut reopened=fresh();
+        let mut recovered=Session::open(&root,"test",&mut reopened).unwrap();
+        let lane=reopened.cues.unwrap();
+        assert_eq!((0..3).map(|i|reopened.timeline.lanes[lane].events[i].start).collect::<Vec<_>>(),vec![2.,3.,4.]);
+        reopened.undo_edit();
+        assert_eq!((0..3).map(|i|reopened.timeline.lanes[lane].events[i].start).collect::<Vec<_>>(),vec![1.,2.,3.]);
+        recovered.save(&reopened).unwrap();
+        drop(recovered);
+
+        let mut replayed=fresh();
+        let recovered=Session::open(&root,"test",&mut replayed).unwrap();
+        let lane=replayed.cues.unwrap();
+        assert_eq!(replayed.timeline.lanes[lane].events.iter().map(|e|e.start).collect::<Vec<_>>(),vec![1.,2.,3.]);
+        replayed.redo_edit();
+        assert_eq!(replayed.timeline.lanes[lane].events.iter().map(|e|e.start).collect::<Vec<_>>(),vec![2.,3.,4.]);
+        drop(recovered);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rejects_out_of_order_scratch_cue_history_deltas() {
+        let mut current=fresh();
+        for at in [1.,2.] {
+            current.cursor=at;
+            current.transport.seek(at);
+            current.activate(9);
+        }
+        let lane=current.cues.unwrap();
+        let mut snapshot=Snapshot::capture(&current,"test".into(),1);
+        snapshot.undo=vec![
+            Undo::CueEvent(lane,1,None),
+            Undo::CueEvent(lane,0,None),
+        ];
+        let mut candidate=fresh();
+        assert!(snapshot.restore(&mut candidate).is_err());
+    }
+
+    #[test]
+    fn recovers_v1_cue_lane_history_and_upgrades_to_v2_on_save() {
+        let root=std::env::temp_dir().join(format!("wyndlet-v1-cue-upgrade-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir_all(&root).unwrap();
+        let mut current=fresh();
+        current.cursor=2.;
+        current.transport.seek(2.);
+        current.activate(9);
+        let lane=current.cues.unwrap();
+        let mut legacy=Snapshot::capture(&current,"test".into(),1);
+        legacy.schema=SCHEMA_V1.into();
+        legacy.undo=vec![Undo::CueLane(lane,Vec::new())];
+        let payload=serde_json::to_string(&legacy).unwrap();
+        let envelope=Envelope {
+            checksum:blake3::hash(payload.as_bytes()).to_hex().to_string(),
+            payload,
+        };
+        fs::write(root.join(SLOTS[1]),serde_json::to_vec(&envelope).unwrap()).unwrap();
+
+        let mut reopened=fresh();
+        let mut recovered=Session::open(&root,"test",&mut reopened).unwrap();
+        let lane=reopened.cues.unwrap();
+        assert_eq!(reopened.timeline.lanes[lane].events.len(),1);
+        assert!(matches!(reopened.undo.first(),Some(Undo::CueLane(_,events)) if events.is_empty()));
+        reopened.undo_edit();
+        assert!(reopened.timeline.lanes[lane].events.is_empty());
+        recovered.save(&reopened).unwrap();
+        assert_eq!(recovered.sequence,2);
+        drop(recovered);
+
+        let upgraded=decode(&root.join(SLOTS[0])).unwrap();
+        assert_eq!(upgraded.schema,SCHEMA_V2);
+        let mut final_browser=fresh();
+        let final_session=Session::open(&root,"test",&mut final_browser).unwrap();
+        assert!(final_browser.timeline.lanes[final_browser.cues.unwrap()].events.is_empty());
+        assert_eq!(final_browser.redo.len(),1);
+        final_browser.redo_edit();
+        assert_eq!(final_browser.timeline.lanes[final_browser.cues.unwrap()].events.len(),1);
+        drop(final_session);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn accepts_legacy_v1_snapshots_without_history_fields() {
         let value=serde_json::json!({
-            "schema":SCHEMA,"source":"test","sequence":1,
+            "schema":SCHEMA_V1,"source":"test","sequence":1,
             "fragments":[],"times":[],"values":[],"lanes":[],"cues":null
         });
         let snapshot:Snapshot=serde_json::from_value(value).unwrap();
