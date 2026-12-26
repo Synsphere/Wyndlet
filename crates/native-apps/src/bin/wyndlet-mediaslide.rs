@@ -103,6 +103,8 @@ struct FolderBranch { children: Vec<PathBuf>, capped: bool }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Sort { #[default] NameAsc, NameDesc, SizeAsc, SizeDesc, TypeAsc, TypeDesc, ModifiedAsc, ModifiedDesc }
 impl Sort {
+    const ALL: [Self;8] = [Self::NameAsc,Self::NameDesc,Self::SizeAsc,Self::SizeDesc,
+        Self::TypeAsc,Self::TypeDesc,Self::ModifiedAsc,Self::ModifiedDesc];
     fn next(self) -> Self {
         match self { Self::NameAsc => Self::NameDesc, Self::NameDesc => Self::SizeAsc,
             Self::SizeAsc => Self::SizeDesc, Self::SizeDesc => Self::TypeAsc,
@@ -134,6 +136,7 @@ struct View {
     scroll_tick: Option<Instant>,
     renderer_clip: bool,
     context_menu: bool,
+    sort_menu: bool,
     context_anchor: [f32; 2],
     context_focus: MenuFocus3D,
 }
@@ -142,7 +145,7 @@ impl Default for View {
         Self { tree: true, options: false, info: false, nav_hidden: false,
             stage_hidden: false, stage_full: false, size: 1, spacing: 1, sort: Sort::default(),
             tree_edge: 252, info_width: 180, gallery_offset: None, gallery_smooth: None,
-            visible_gallery: Vec::new(), scroll_tick: None, renderer_clip: false, context_menu: false, context_anchor: [0.;2], context_focus: MenuFocus3D::default() }
+            visible_gallery: Vec::new(), scroll_tick: None, renderer_clip: false, context_menu: false, sort_menu: false, context_anchor: [0.;2], context_focus: MenuFocus3D::default() }
     }
 }
 #[derive(Default)]
@@ -572,11 +575,33 @@ impl Browser {
         if !was_active { self.advance_scroll(1./60.); }
         self.view.scroll_tick=self.scrolling().then_some(now);
     }
-    fn context_enabled(&self) -> [bool;3] { [self.selected.is_some(),true,true] }
+    fn context_actions(&self) -> Vec<(u32, String, bool)> {
+        if self.view.sort_menu {
+            let mut actions: Vec<_> = Sort::ALL.into_iter().enumerate().map(|(i,sort)| {
+                (330+i as u32,format!("{}{}",if sort==self.view.sort {"* "} else {""},sort.label()),true)
+            }).collect();
+            actions.push((323,"CLOSE MENU".into(),true));
+            actions
+        } else {
+            vec![(320,"OPEN SELECTED".into(),self.selected.is_some()),
+                (321,"SHOW INFO".into(),true),(323,"CLOSE MENU".into(),true)]
+        }
+    }
+    fn open_sort_menu(&mut self) {
+        self.stop_scroll();
+        self.slideshow=None;
+        self.view.context_menu=true;
+        self.view.sort_menu=true;
+        // The options toolbar has eight slots, with sort in slot one.
+        self.view.context_anchor=[(10+980/8) as f32,56.];
+        let index=Sort::ALL.iter().position(|s| *s==self.view.sort).unwrap_or(0);
+        self.view.context_focus.focus(index,&[true;9]);
+    }
     fn context_input(&mut self, event: RootInput) {
-        let enabled=self.context_enabled();
+        let actions=self.context_actions();
+        let enabled: Vec<_>=actions.iter().map(|a|a.2).collect();
         match event {
-            RootInput::Wheel {..} => { self.view.context_menu=false; }
+            RootInput::Wheel {..} => self.activate(323),
             RootInput::Key {key,down:true,repeat,modifiers} if modifiers&14==0 => match key {
                 NavigationKey::ArrowUp | NavigationKey::ArrowLeft => self.view.context_focus.step(&enabled,false),
                 NavigationKey::ArrowDown | NavigationKey::ArrowRight => self.view.context_focus.step(&enabled,true),
@@ -584,7 +609,7 @@ impl Browser {
                 NavigationKey::End | NavigationKey::PageDown => self.view.context_focus.last(&enabled),
                 NavigationKey::Enter | NavigationKey::Space if !repeat => {
                     if let Some(index)=self.view.context_focus.selected(&enabled) {
-                        self.activate([320,321,323][index]);
+                        self.activate(actions[index].0);
                     }
                 }
                 NavigationKey::Backspace if !repeat => self.activate(323),
@@ -700,11 +725,13 @@ impl Browser {
     fn activate(&mut self, id: u32) {
         if id!=wire::POLL_NODE {
             let menu=std::mem::take(&mut self.view.context_menu);
+            let sorting=std::mem::take(&mut self.view.sort_menu);
             match id {
-                320 if menu => {self.activate(8);return;}
-                321 if menu => {self.view.info=true;self.view.stage_full=false;self.view.gallery_smooth=None;return;}
+                330..=337 if menu && sorting => {self.sort_by(Sort::ALL[(id-330) as usize]);return;}
+                320 if menu && !sorting => {self.activate(8);return;}
+                321 if menu && !sorting => {self.view.info=true;self.view.stage_full=false;self.view.gallery_smooth=None;return;}
                 323 if menu => return,
-                320 | 321 | 323 => return,
+                320 | 321 | 323 | 330..=337 => return,
                 // An outside activation dismisses the menu without also
                 // navigating or selecting a different item.
                 _ if menu => return,
@@ -748,6 +775,7 @@ impl Browser {
             17 => self.history_step(true),
             18 => self.history_step(false),
             19 if self.mode == Mode::Slide => { self.view.stage_full = !self.view.stage_full; self.view.stage_hidden = false; }
+            23 if self.view.options && !self.view.nav_hidden => self.open_sort_menu(),
             23 => self.sort_by(self.view.sort.next()),
             24 => { self.view.size = self.view.size.saturating_sub(1); self.repage(); }
             25 => { self.view.size = (self.view.size + 1).min(2); self.repage(); }
@@ -814,7 +842,7 @@ impl Browser {
             vec![(28, "SHOW NAV".into(), true, false), (13, "TREE".into(), !full, tree_visible), (19, "EXPAND / EXIT".into(), stage, full)]
         } else if self.view.options {
             vec![(14, "BROWSE".into(), true, false),
-                (23, self.view.sort.label().into(), true, false),
+                (23, format!("{} V",self.view.sort.label()), true, self.view.context_menu && self.view.sort_menu),
                 (SIZE_SLIDER, format!("SIZE {}/3",self.view.size+1), true, false),
                 (GAP_SLIDER, format!("GAP {}/4",self.view.spacing), true, false),
                 (16, "INFO".into(), !full, info_visible),
@@ -1091,14 +1119,27 @@ impl Browser {
         }
         if self.view.context_menu {
             use wyndlet_surface::spatial_controls::PopupMenu3D;
-            let menu=PopupMenu3D::place(self.view.context_anchor,[10,8,980,542],[214,36],3,4)
+            let actions=self.context_actions();
+            let count=actions.len();
+            let menu=PopupMenu3D::place(self.view.context_anchor,[10,8,980,542],[214,36],count as u16,4)
                 .expect("bounded finite context menu anchor");
-            // Do not change the grid shape, item-slot mapping or tree budget.
-            // When full, reclaim only redundant footer actions: first/last
-            // have keyboard equivalents, and Open is in the menu itself.
-            for id in [8,29,30] {
-                if nodes.len()+3<=wire::MAX_NODES {break;}
+            // Preserve the complete gallery/tree slot mapping. For the larger
+            // dropdown, temporarily reclaim redundant footer/navigation/info
+            // nodes and options controls only as needed. They return on close.
+            let reclaim: &[u32]=if self.view.sort_menu {
+                &[8,29,30,6,7,240,241,303,301,28,15,19,16,SIZE_SLIDER,GAP_SLIDER]
+            } else { &[8,29,30] };
+            for &id in reclaim {
+                if nodes.len()+count<=wire::MAX_NODES {break;}
                 nodes.retain(|n|n.id!=id);
+            }
+            // The options toolbar always supplies at least five of the
+            // reclaimable controls, plus the five footer actions. Keep this
+            // check in release builds as a final guard against future layouts.
+            if nodes.len()+count>wire::MAX_NODES || groups.len()>=graph::MAX_GROUPS {
+                self.view.context_menu=false;
+                self.view.sort_menu=false;
+                return self.scene(revision);
             }
             // Suppress background drag gestures while the menu owns input.
             for n in &mut nodes {
@@ -1108,9 +1149,10 @@ impl Browser {
             // bounded to Z=100, translated to the front of the Cog volume.
             const MENU_GROUP:u32=1300;
             groups.push(Group {id:MENU_GROUP,parent:0,pivot:[0;3],translation:[0,0,80],angles:[0;3]});
-            let focused=self.view.context_focus.selected(&self.context_enabled());
-            for (i,(id,title,enabled)) in [(320,"OPEN SELECTED",self.selected.is_some()),(321,"SHOW INFO",true),(323,"CLOSE MENU",true)].into_iter().enumerate() {
-                let mut action=node(id,menu.row(i as u16).unwrap(),title,if focused==Some(i) {ACTIVE} else {CARD},enabled,12);
+            let enabled: Vec<_>=actions.iter().map(|a|a.2).collect();
+            let focused=self.view.context_focus.selected(&enabled);
+            for (i,(id,title,enabled)) in actions.into_iter().enumerate() {
+                let mut action=node(id,menu.row(i as u16).unwrap(),&title,if focused==Some(i) {ACTIVE} else {CARD},enabled,12);
                 action.parent=MENU_GROUP;
                 action.elevation=88;
                 nodes.push(action);
@@ -1220,6 +1262,7 @@ impl MouseEvents {
                 // A new right-click retargets an already open menu. Keep the
                 // actual rest-space intersection, not the recycled slot ID.
                 browser.view.context_menu=false;
+                browser.view.sort_menu=false;
                 browser.activate(target.0);
                 if browser.selected_path().as_ref()==Some(&path) {
                     browser.view.context_anchor=canvas;
@@ -1276,7 +1319,7 @@ impl MouseEvents {
                 && (point[0]-client[0]).hypot(point[1]-client[1])<=4.));
         let click=UiEvent {kind:EventKind::Click,target,related_target:None,sample,detail:if double {2} else {1}};
         if !tree.dispatch(&click, |_| {}).is_some_and(|r|!r.default_prevented) {return Ok(());}
-        let dismissing=browser.view.context_menu && !matches!(target.0,320|321|323);
+        let dismissing=browser.view.context_menu && !browser.context_actions().iter().any(|a|a.0==target.0);
         browser.activate(target.0);
         if dismissing {self.last_click=None;return Ok(());}
         if let Some(path)=path.filter(|p|browser.selected_path().as_ref()==Some(p)) {
@@ -1298,6 +1341,7 @@ fn serve_connection(browser: &mut Browser, mut input: impl io::Read, mut output:
     browser.stop_scroll(); // Do not carry a timed gesture across reattachments.
     browser.view.renderer_clip=false;
     browser.view.context_menu=false;
+    browser.view.sort_menu=false;
     while let Some((request, clipped)) = viewport_clip::read_request(&mut input)? {
         if clipped && !current.as_ref().is_some_and(viewport_clip::advertised) {
             return Err(invalid("unnegotiated viewport clipping"));
@@ -1436,6 +1480,44 @@ mod tests {
         browser.activate(320);
         assert_eq!(browser.directory,browser.root.join("album"));
         assert!(!browser.view.context_menu);
+    }
+    #[test]
+    fn sort_dropdown_preserves_selection_and_scene_budget() {
+        let fixture=Fixture::new();
+        for i in 0..40 {fs::write(fixture.0.join(format!("file-{i:02}.txt")),vec![0u8;i+1]).unwrap();}
+        let mut browser=Browser::new(fixture.0.clone()).unwrap();
+        browser.select(12);
+        let path=browser.selected_path();
+        let key=|key| RootInput::Key {key,down:true,repeat:false,modifiers:0};
+        for mode in MODES {
+            browser.set_mode(mode);
+            browser.view.options=true;
+            for flags in 0..4 {
+                browser.view.tree=flags&1!=0; browser.view.info=flags&2!=0;
+                for (i,sort) in Sort::ALL.into_iter().enumerate() {
+                    browser.activate(23);
+                    let scene=browser.scene(1);
+                    scene.validate().unwrap();
+                    assert!(browser.view.context_menu && browser.view.sort_menu);
+                    assert_eq!(scene.nodes.iter().filter(|n|(330..=337).contains(&n.id)).count(),8);
+                    assert!(scene.nodes.iter().any(|n|n.id==323 && n.actionable));
+                    browser.activate(330+i as u32);
+                    assert_eq!(browser.view.sort,sort);
+                    assert_eq!(browser.selected_path(),path);
+                    assert!(!browser.view.context_menu && !browser.view.sort_menu);
+                }
+            }
+        }
+        browser.activate(23);
+        let scene=browser.scene(2);
+        assert_eq!(scene.nodes.iter().find(|n|n.id==337).unwrap().colour,ACTIVE);
+        browser.root_input(key(NavigationKey::Home),&scene);
+        browser.root_input(key(NavigationKey::Enter),&scene);
+        assert_eq!(browser.view.sort,Sort::NameAsc);
+        assert_eq!(browser.selected_path(),path);
+        browser.activate(23);
+        browser.activate(323);
+        assert!(!browser.view.context_menu && !browser.view.sort_menu);
     }
     #[test]
     fn popup_navigation_is_modal_and_uses_enabled_focused_action() {

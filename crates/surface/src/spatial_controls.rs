@@ -44,6 +44,11 @@ impl PopupMenu3D {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MenuFocus3D { row: Option<usize> }
 impl MenuFocus3D {
+    /// Start at the current value of a dropdown, falling back to an enabled row.
+    pub fn focus(&mut self, row: usize, enabled: &[bool]) {
+        self.row = enabled.get(row).copied().unwrap_or(false).then_some(row);
+        self.row = self.selected(enabled);
+    }
     pub fn selected(self, enabled: &[bool]) -> Option<usize> {
         self.row.filter(|&i| enabled.get(i)==Some(&true))
             .or_else(|| enabled.iter().position(|&ok| ok))
@@ -68,6 +73,16 @@ impl MenuFocus3D {
 #[cfg(test)]
 mod popup_tests {
     use super::*;
+    #[test]
+    fn dropdown_focus_initializes_to_current_value() {
+        let mut focus=MenuFocus3D::default();
+        focus.focus(2,&[true,false,true]);
+        assert_eq!(focus.selected(&[true,false,true]),Some(2));
+        focus.focus(1,&[true,false,true]);
+        assert_eq!(focus.selected(&[true,false,true]),Some(0));
+        focus.focus(99,&[]);
+        assert_eq!(focus.selected(&[]),None);
+    }
     #[test]
     fn menu_focus_wraps_skips_disabled_and_handles_replacement() {
         let mut focus=MenuFocus3D::default();
