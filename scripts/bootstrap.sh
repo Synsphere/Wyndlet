@@ -12,7 +12,7 @@ wyndlet_root_command() {
 wyndlet_system_ready() {
     command -v cc >/dev/null && command -v c++ >/dev/null && command -v make >/dev/null &&
         command -v pkg-config >/dev/null && command -v curl >/dev/null && command -v sha256sum >/dev/null &&
-        pkg-config --exists libudev x11 xi xkbcommon wayland-client
+        pkg-config --exists libudev x11 xi xkbcommon xkbcommon-x11 wayland-client
 }
 
 wyndlet_install_system() {
@@ -23,16 +23,16 @@ wyndlet_install_system() {
     # not rewrite sources, upgrade the distribution or modify GPU drivers.
     if command -v apt-get >/dev/null; then
         wyndlet_root_command apt-get update || return
-        wyndlet_root_command apt-get install -y --no-install-recommends build-essential pkg-config curl ca-certificates libudev-dev libx11-dev libxi-dev libxkbcommon-dev libwayland-dev libvulkan1 mesa-vulkan-drivers || return
+        wyndlet_root_command apt-get install -y --no-install-recommends build-essential pkg-config curl ca-certificates libudev-dev libx11-dev libxi-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan1 mesa-vulkan-drivers || return
     elif command -v dnf >/dev/null; then
-        wyndlet_root_command dnf install -y gcc gcc-c++ make pkgconf-pkg-config curl ca-certificates systemd-devel libX11-devel libXi-devel libxkbcommon-devel wayland-devel vulkan-loader mesa-vulkan-drivers || return
+        wyndlet_root_command dnf install -y gcc gcc-c++ make pkgconf-pkg-config curl ca-certificates systemd-devel libX11-devel libXi-devel libxkbcommon-devel libxkbcommon-x11-devel wayland-devel vulkan-loader mesa-vulkan-drivers || return
     elif command -v pacman >/dev/null; then
         # Never use pacman -Sy alone (partial-upgrade risk).
-        wyndlet_root_command pacman -S --needed --noconfirm base-devel pkgconf curl ca-certificates systemd-libs libx11 libxi libxkbcommon wayland vulkan-icd-loader vulkan-swrast || return
+        wyndlet_root_command pacman -S --needed --noconfirm base-devel pkgconf curl ca-certificates systemd-libs libx11 libxi libxkbcommon libxkbcommon-x11 wayland vulkan-icd-loader vulkan-swrast || return
     elif command -v zypper >/dev/null; then
-        wyndlet_root_command zypper --non-interactive install gcc gcc-c++ make pkg-config curl ca-certificates libudev-devel libX11-devel libXi-devel libxkbcommon-devel wayland-devel libvulkan1 || return
+        wyndlet_root_command zypper --non-interactive install gcc gcc-c++ make pkg-config curl ca-certificates libudev-devel libX11-devel libXi-devel libxkbcommon-devel 'pkgconfig(xkbcommon-x11)' wayland-devel libvulkan1 || return
     else
-        wyndlet_fail 'Unsupported package manager. Install a C/C++ toolchain, make, curl, CA certificates, pkg-config, libudev/X11/Xi/xkbcommon/Wayland development libraries and a working graphics driver.'; return 1
+        wyndlet_fail 'Unsupported package manager. Install a C/C++ toolchain, make, curl, CA certificates, pkg-config, libudev/X11/Xi/xkbcommon/xkbcommon-x11/Wayland development libraries and a working graphics driver.'; return 1
     fi
     wyndlet_system_ready || wyndlet_fail 'System dependencies still incomplete after package installation.'
 }

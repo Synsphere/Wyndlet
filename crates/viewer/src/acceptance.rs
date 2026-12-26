@@ -1,6 +1,7 @@
 //! Opt-in observation of the actual desktop model and projected mesh centres.
 //! The smoke runner drives the normal OS input path, not synthetic model calls.
 //! This mode grants no input privileges and changes no desktop behaviour.
+use super::camera_view::View;
 use super::presentation::{Feedback, Presentation};
 use super::{DesktopCamera, Hit, Interaction, KeyLight, Model, Part};
 use bevy::{prelude::*, window::PrimaryWindow};
@@ -31,7 +32,8 @@ pub(crate) fn trace_scene(
     presentation: Res<Presentation>,
     feedback: Res<Feedback>,
     windows: Query<&Window, With<PrimaryWindow>>,
-    camera: Query<(&Camera, &GlobalTransform), With<DesktopCamera>>,
+    camera: Query<(&Camera, &GlobalTransform, &Projection), With<DesktopCamera>>,
+    view: Res<View>,
     hits: Query<(&Hit, &GlobalTransform)>,
     light: Query<&DirectionalLight, With<KeyLight>>,
 ) {
@@ -39,7 +41,7 @@ pub(crate) fn trace_scene(
         return;
     }
     let Ok(window) = windows.single() else { return };
-    let Ok((camera, transform)) = camera.single() else {
+    let Ok((camera, transform, projection)) = camera.single() else {
         return;
     };
     let mut states = Vec::new();
@@ -104,10 +106,23 @@ pub(crate) fn trace_scene(
         .map_or(0.0, |hit| feedback.get(hit).press);
     let settled = AppId::ALL
         .into_iter()
-        .all(|id| !presentation.window(id).animating());
+        .all(|id| !presentation.window(id).animating())
+        && !view.transitioning();
     let shadows = light.single().is_ok_and(|light| light.shadow_maps_enabled);
+    let mode = match projection {
+        Projection::Perspective(_) => "Perspective",
+        Projection::Orthographic(_) => "Orthographic",
+        Projection::Custom(_) => "Custom",
+    };
+    let orbit = view.orbit();
     let line = format!(
-        "{{\"focused\":{focused},\"grabbed\":{grabbed},\"pressed\":{pressed},\"hovered\":{hovered},\"depression\":{depression:.5},\"settled\":{settled},\"keyShadows\":{shadows},\"windowFocused\":{},\"windows\":[{}],\"points\":{{{}}}}}",
+        "{{\"focused\":{focused},\"grabbed\":{grabbed},\"pressed\":{pressed},\"hovered\":{hovered},\"depression\":{depression:.5},\"settled\":{settled},\"keyShadows\":{shadows},\"cameraMode\":\"{mode}\",\"cameraTarget\":\"{:?}\",\"cameraTransition\":{},\"cameraFlatten\":{:.5},\"cameraOrbit\":[{:.5},{:.5}],\"cameraZoom\":{:.5},\"windowFocused\":{},\"windows\":[{}],\"points\":{{{}}}}}",
+        view.target(),
+        view.transitioning(),
+        view.flatten(),
+        orbit.x,
+        orbit.y,
+        view.radius(),
         window.focused,
         states.join(","),
         points.join(","),

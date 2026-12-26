@@ -15,7 +15,7 @@ The long-term goal is an extensible spatial desktop for local and remote Potbot 
 - Solid 3D window bodies with real depth, separate ECS mesh children and PBR chrome.
 - Extruded title lettering and button symbols, independently pickable close, minimise, maximise and resize controls.
 - Focus, movement, rotation, independent width/height resizing, minimise, maximise, close and restore.
-- Physical 3D dock, perspective camera, orbit and zoom controls.
+- Physical 3D dock, switchable perspective and orthographic camera, orbit and zoom controls.
 - Sliced/tiled nine-slice chrome, physical hover/press feedback and eased minimise/close/maximise/restore transitions.
 - Local versioned theme manifests: separate nine-slice body/title textures, palette, geometry, materials, lights and motion (M2.4 candidate).
 - Unlit application textures, separate from material lighting.
@@ -46,7 +46,7 @@ Wyndlet desktop (Bevy / wgpu)
   └─ wyndlet-core (pure Rust window state / input policy)
 ```
 
-Analytic ray-box picking compares hits in world-ray distance even with scaled objects. The viewer has a constrained perspective camera, fixed-size demo registry and in-memory state. Maximise is a temporary presentation pose; normal pose is retained. Closing and minimising change local visibility only. The initial title font is restricted bitmap-derived extruded geometry, not a general Unicode text engine.
+Analytic ray-box picking compares hits in world-ray distance even with scaled objects. The viewer has constrained native perspective/orthographic camera modes, a fixed-size demo registry and in-memory state. Maximise is a temporary presentation pose; normal pose is retained. Closing and minimising change local visibility only. The initial title font is restricted bitmap-derived extruded geometry, not a general Unicode text engine.
 
 | Layer | Technology |
 | --- | --- |
@@ -128,10 +128,13 @@ Studio adds warm/cool directional lighting, a shadow-receiving stage, adjustable
 | Tab | Cycle visible windows |
 | Arrow keys | Orbit camera |
 | Scroll or +/- | Zoom |
-| R | Reset camera and windows |
+| F7 | Switch between perspective and orthographic views |
+| R | Reset camera to perspective and reset windows |
 | F8 | Toggle key-light shadows without changing window layout |
 
 Maximising temporarily hides other windows; selecting another restores the maximised one. Title-bar and dock buttons depress and activate on release over the same control; release elsewhere cancels. The dock remains usable when all demo windows are closed. See [M2 motion](docs/m2-motion.md) for the presentation/input contract.
+
+F7 changes only the camera, preserving normal poses, dimensions, focus and dock state. A short dolly-and-zoom transition preserves focal-plane scale, then switches to Bevy’s true parallel-ray orthographic projection. Each mode remembers its own orbit; zoom is shared. Camera motion pauses during a captured drag or control press; F7 during a grab is ignored. Quiet switches immediately. See [M2.6 camera modes](docs/m2-camera.md) for limitations and qualification.
 
 Direct drag, rotation and resizing consume ordered native pointer events. Press and release retain their own logical cursor coordinates even when a fast gesture arrives in a single update; ordinary motion is applied without waiting for an animation. The presentation queue requests a one-frame latency hint while retaining vsync. Leaving the host window or losing focus cancels capture. See [pointer responsiveness](docs/pointer-responsiveness.md) for the regression tests, evidence requirements and performance limitations.
 

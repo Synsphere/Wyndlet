@@ -24,6 +24,18 @@ def state_of(trace, app):
     return trace['windows'][app]
 
 
+def check_camera_switch(before, after, expected):
+    """A real projection change must preserve logical windows and zoom."""
+    if after['cameraMode'] != expected or after['cameraTarget'] != expected or after['cameraTransition']:
+        raise RuntimeError(f'Camera failed to settle in native {expected} mode')
+    if before['windows'] != after['windows'] or before['focused'] != after['focused']:
+        raise RuntimeError('Camera switch unexpectedly changed window state or focus')
+    if before['cameraZoom'] != after['cameraZoom']:
+        raise RuntimeError('Camera switch unexpectedly changed shared zoom')
+    if before['keyShadows'] != after['keyShadows']:
+        raise RuntimeError('Camera switch unexpectedly disabled or enabled shadows')
+
+
 def content_region(trace, app):
     """Interior sample of the application, avoiding the title and frame."""
     x, y = trace['points'][f'{app}:Surface']
@@ -89,6 +101,7 @@ class DesktopSmoke:
         self.offset = 0
         self.results = []
         self.motion_seen = set()
+        self.camera_motion_seen = set()
         self.pointer_bursts = []
         self.record = record
         self.recorder = None
@@ -159,6 +172,8 @@ class DesktopSmoke:
                 self.offset = stream.tell()
                 if line.startswith(PREFIX.encode()):
                     self.last = json.loads(line[len(PREFIX):])
+                    if self.last.get('cameraTransition'):
+                        self.camera_motion_seen.add(self.last['cameraTarget'])
                     for state in self.last.get('windows', []):
                         if state.get('animating'):
                             self.motion_seen.add((state['id'], state['mode']))
@@ -400,6 +415,99 @@ class DesktopSmoke:
         self.screenshot('08-reset', regions=regions)
 
 
+    def switch_camera(self, mode):
+        before = self.wait('camera and windows settled', lambda t: t['settled'])
+        self.camera_motion_seen.discard(mode)
+        self.key('F7')
+        after = self.wait(f'native {mode} projection settled',
+                          lambda t: t['settled'] and t['cameraMode'] == mode)
+        check_camera_switch(before, after, mode)
+        if mode not in self.camera_motion_seen:
+            raise RuntimeError(f'No intermediate camera transition to {mode} observed')
+        return after
+
+    def camera_preview(self):
+        initial, regions = self.initial_desktop()
+        self.move((5, 5))
+        initial = self.wait('initial perspective projection', lambda t: t['settled'] and
+                            t['cameraMode'] == 'Perspective' and t['hovered'] is None)
+        perspective = self.screenshot('01-perspective', regions=regions)
+        ortho = self.switch_camera('Orthographic')
+        ortho_regions = [content_region(ortho, i) for i in range(4)]
+        parallel = self.screenshot('02-orthographic', perspective, regions=ortho_regions)
+        if ortho['keyShadows']:
+            self.key('F8')
+            self.wait('orthographic shadows disabled', lambda t: not t['keyShadows'])
+            no_shadows = self.screenshot('02b-orthographic-shadows-off', parallel,
+                                         regions=ortho_regions, min_change=.001)
+            check_unlit_content(parallel, no_shadows, ortho_regions)
+            self.key('F8')
+            self.wait('orthographic shadows restored', lambda t: t['keyShadows'])
+            parallel = self.screenshot('02c-orthographic-shadows-restored', no_shadows,
+                                       regions=ortho_regions, min_change=.001)
+
+        # Real native press/move/release through the orthographic ray. The
+        # camera must remain fixed while a grab owns the pointer, even if F7
+        # or an orbit key is pressed. Verify the grab still moves immediately.
+        x, y = self.position(3, 'Title')
+        before = state_of(ortho, 3)['pose']
+        self.move((x, y))
+        self.command('mousedown', 1)
+        try:
+            held = self.wait('orthographic title grabbed', lambda t: t['grabbed'] == 3)
+            self.key('F7')
+            self.key('Right')
+            self.move((x - 44, y + 16))
+            moved = self.wait('orthographic drag changed pose',
+                              lambda t: t['grabbed'] == 3 and
+                              abs(state_of(t, 3)['pose'][0] - before[0]) > .08)
+            for key in ('cameraMode', 'cameraTarget', 'cameraOrbit', 'cameraZoom', 'cameraFlatten'):
+                if moved[key] != held[key]:
+                    raise RuntimeError(f'Camera changed during a pointer grab: {key}')
+        finally:
+            self.command('mouseup', 1)
+        self.wait('orthographic grab released', lambda t: t['grabbed'] == -1)
+        moved_screen = self.screenshot('03-orthographic-dragged', parallel)
+        self.burst_drag(3, 'Surface', 3, 38, 16)
+        rotated = self.screenshot('04-orthographic-rotated', moved_screen)
+        width = state_of(self.state(), 3)['pose'][4]
+        self.drag(3, 'Resize', 1, 32, 8,
+                  lambda t: state_of(t, 3)['pose'][4] > width + .025)
+        self.screenshot('05-orthographic-resized', rotated)
+        self.move((5, 5))
+        # Hold until the real camera trace changes; do not assume the software
+        # renderer has a particular frame rate or samples a short key press.
+        previous = self.state()
+        self.command('keydown', 'Right')
+        try:
+            self.wait('parallel orbit', lambda t: t['cameraOrbit'][0] > previous['cameraOrbit'][0] + .025)
+        finally:
+            self.command('keyup', 'Right')
+        self.command('keydown', 'minus')
+        try:
+            self.wait('parallel zoom', lambda t: t['cameraZoom'] > previous['cameraZoom'] + .1)
+        finally:
+            self.command('keyup', 'minus')
+        # Get a post-release snapshot before checking mode-specific orbit and
+        # shared zoom restoration on the next switch.
+        time.sleep(.3)
+        saved = self.wait('parallel orbit/zoom settled', lambda t: t['settled'])
+        orbit_screen = self.screenshot('06-orthographic-orbit-zoom')
+        back = self.switch_camera('Perspective')
+        if back['cameraOrbit'] != initial['cameraOrbit']:
+            raise RuntimeError('Perspective orbit was not restored')
+        back_screen = self.screenshot('07-perspective-restored', orbit_screen)
+        returned = self.switch_camera('Orthographic')
+        if returned['cameraOrbit'] != saved['cameraOrbit']:
+            raise RuntimeError('Orthographic orbit was not restored')
+        self.screenshot('08-orthographic-restored', back_screen)
+        self.key('r')
+        self.wait('reset restores perspective and default windows',
+                  lambda t: t['settled'] and t['cameraMode'] == 'Perspective' and
+                  t['cameraOrbit'] == initial['cameraOrbit'] and t['cameraZoom'] == initial['cameraZoom'] and
+                  t['windows'] == initial['windows'] and t['focused'] == initial['focused'])
+        self.screenshot('09-camera-reset', regions=regions)
+
     def lighting_preview(self):
         initial, regions = self.initial_desktop()
         if not initial['keyShadows']:
@@ -450,11 +558,16 @@ def main():
     parser.add_argument('--record', action='store_true', help='Retain an optional bounded FFmpeg recording of the isolated viewer')
     parser.add_argument('--theme', type=Path, help='Theme for a separate rendered preview')
     parser.add_argument('--preview-baseline', type=Path, help='Default desktop screenshot to compare')
-    parser.add_argument('--lighting-preview', action='store_true', help='Compare a shadow-enabled theme with its own shadow map disabled')
+    previews = parser.add_mutually_exclusive_group()
+    previews.add_argument('--lighting-preview', action='store_true', help='Compare a shadow-enabled theme with its own shadow map disabled')
+    previews.add_argument('--camera-preview', action='store_true', help='Exercise both native camera projections on an isolated desktop')
     args = parser.parse_args()
     if args.lighting_preview:
         if not args.theme or args.preview_baseline:
             parser.error('--lighting-preview requires --theme and forbids --preview-baseline')
+    elif args.camera_preview:
+        if args.preview_baseline:
+            parser.error('--camera-preview forbids --preview-baseline')
     elif bool(args.theme) != bool(args.preview_baseline):
         parser.error('--theme and --preview-baseline must be used together')
     if os.name != 'posix' or not os.environ.get('DISPLAY'):
@@ -469,6 +582,8 @@ def main():
     try:
         if args.lighting_preview:
             run.lighting_preview()
+        elif args.camera_preview:
+            run.camera_preview()
         elif theme is not None:
             run.theme_preview(theme, baseline)
         else:
@@ -482,6 +597,8 @@ def main():
             'pointerBursts': run.pointer_bursts,
             'recording': run.recording,
             'lightingPreview': args.lighting_preview,
+            'cameraPreview': args.camera_preview,
+            'cameraTransitionsObserved': sorted(run.camera_motion_seen),
             'ciSourceCommit': os.environ.get('GITHUB_SHA'),
             'binarySha256': digest, 'requestedBackend': 'vulkan',
             'requestedDevice': 'software',

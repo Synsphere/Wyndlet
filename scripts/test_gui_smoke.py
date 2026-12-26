@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from PIL import Image, ImageDraw
 
-from gui_smoke import DesktopSmoke, binary_sha256, changed_pixels, check_unlit_content, content_present, content_region
+from gui_smoke import DesktopSmoke, binary_sha256, changed_pixels, check_camera_switch, check_unlit_content, content_present, content_region
 
 
 class SmokeEvidenceTests(unittest.TestCase):
@@ -42,6 +42,22 @@ class SmokeEvidenceTests(unittest.TestCase):
             check_unlit_content(a, b, [(30, 20, 100, 80)])
         with self.assertRaisesRegex(RuntimeError, 'outside'):
             check_unlit_content(a, b, [(-1, 0, 100, 80)])
+
+    def test_camera_switch_requires_real_projection_and_unchanged_window_state(self):
+        before = {'cameraMode': 'Perspective', 'cameraTarget': 'Perspective',
+                  'cameraTransition': False, 'cameraZoom': 12.8,
+                  'windows': [{'pose': [1, 2], 'mode': 'Normal'}], 'focused': 0,
+                  'keyShadows': True}
+        after = dict(before, cameraMode='Orthographic', cameraTarget='Orthographic')
+        check_camera_switch(before, after, 'Orthographic')
+        for change in (
+            {'cameraMode': 'Perspective'}, {'cameraTarget': 'Perspective'},
+            {'cameraTransition': True}, {'cameraZoom': 13.0},
+            {'windows': [{'pose': [1, 3], 'mode': 'Normal'}]},
+            {'focused': 1}, {'keyShadows': False},
+        ):
+            with self.assertRaises(RuntimeError):
+                check_camera_switch(before, dict(after, **change), 'Orthographic')
 
     def test_binary_evidence_digest(self):
         with tempfile.TemporaryDirectory() as folder:

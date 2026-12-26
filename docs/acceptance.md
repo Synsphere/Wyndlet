@@ -74,3 +74,11 @@ Initial source CI passed Linux compilation/tests and Windows compilation. These 
 
 - [ ] Review `01b-rapid-drag.png`, `01c-rapid-rotation.png`, the optional recording and the `pointerBursts` entries in the software-rendered smoke result.
 - [ ] On a real GPU, compare the first visible movement and tracking lag before/after the change, with the same theme, camera, display refresh, graphics backend and driver. Report frame time and observed latency rather than treating the CPU-side trace timestamp as input-to-photon latency. See [pointer responsiveness](pointer-responsiveness.md).
+
+## M2.6 camera projection evidence (draft)
+
+- [ ] Press F7 from perspective: camera eases towards the face-on orthographic view. Check real depth and separate window meshes remain present; the endpoint is a native parallel-ray projection, not a flattened screenshot.
+- [ ] Switch back and forth at different orbits and zoom levels. Each mode restores its own orbit and shares zoom; window poses, modes and focus are unchanged. Reverse a transition partway, check continuity. Quiet switches without motion.
+- [ ] Move, rotate, resize and operate physical window controls in orthographic mode. Hold a title drag and press F7/orbit keys; the captured window remains attached to the pointer and the camera stays frozen. Resume any paused transition only after release. Check host resize/DPI changes and focus loss separately.
+- [ ] Review the camera Studio lane screenshots and recording (`camera-studio/`). Verify the actual projection type, intermediate camera states, rendered differences, shadows and readable application content; check that no excessive clipping, shadow jumps or final projection pop impair usability.
+- [ ] Measure frame timing and first-motion responsiveness on a real GPU. The finite dolly approximation is not a mathematically continuous morph for all depths; see [M2.6 camera modes](m2-camera.md). A source test or CPU software capture is not hardware qualification.

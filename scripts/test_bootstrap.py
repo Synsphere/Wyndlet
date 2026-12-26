@@ -58,6 +58,42 @@ wyndlet_bootstrap "$2"
     def install_fixture(self):
         shutil.copy2(self.fixture, self.cargo_bin / 'rustup')
 
+    def test_system_probe_requires_x11_keyboard_runtime_package(self):
+        result = self.shell(r'''
+cc() { :; }
+function c++ { :; }
+make() { :; }
+curl() { :; }
+pkg-config() {
+    printf '%s\n' "$*" >> "$LOG"
+    for arg in "$@"; do
+        if [[ $arg == xkbcommon-x11 ]]; then return 1; fi
+    done
+    return 0
+}
+wyndlet_install_system
+''', WYNDLET_NO_BOOTSTRAP='1')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('bootstrap is disabled', result.stderr)
+        self.assertIn('xkbcommon-x11', self.log.read_text())
+
+    def test_apt_installs_x11_keyboard_prerequisite(self):
+        result = self.shell(r'''
+apt-get() { :; }
+wyndlet_system_ready() { [[ -f $STATE ]]; }
+wyndlet_root_command() {
+    printf '%s\n' "$*" >> "$LOG"
+    if [[ $1 == apt-get && $2 == install ]]; then
+        for arg in "$@"; do
+            if [[ $arg == libxkbcommon-x11-dev ]]; then : > "$STATE"; fi
+        done
+    fi
+}
+wyndlet_install_system
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('libxkbcommon-x11-dev', self.log.read_text())
+
     def test_existing_cargo_home_is_found_without_path_or_install(self):
         self.install_fixture()
         self.state.touch()

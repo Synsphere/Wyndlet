@@ -1,6 +1,7 @@
 //! Wyndlet standalone desktop prototype. All application pixels are embedded
 //! synthetic assets. There are no external processes, sockets or Potbot calls.
 mod acceptance;
+mod camera_view;
 mod geometry;
 mod pointer;
 mod presentation;
@@ -9,7 +10,6 @@ mod theme;
 use bevy::{
     asset::RenderAssetUsages,
     image::{CompressedImageFormats, ImageSampler, ImageType},
-    input::mouse::AccumulatedMouseScroll,
     light::{
         CascadeShadowConfigBuilder, DirectionalLightShadowMap, EnvironmentMapLight, NotShadowCaster,
         NotShadowReceiver,
@@ -17,6 +17,7 @@ use bevy::{
     prelude::*,
     window::{PrimaryWindow, WindowEvent, WindowResolution},
 };
+use camera_view::View;
 use pointer::{PointerAction, PointerTimeline};
 use presentation::{Feedback, Presentation};
 use theme::{GeometrySettings, MaterialSettings, PreparedChrome, ThemeConfig};
@@ -135,21 +136,6 @@ impl Interaction {
     }
 }
 #[derive(Resource)]
-struct View {
-    yaw: f32,
-    pitch: f32,
-    radius: f32,
-}
-impl Default for View {
-    fn default() -> Self {
-        Self {
-            yaw: 0.,
-            pitch: 0.04,
-            radius: 12.8,
-        }
-    }
-}
-#[derive(Resource)]
 struct Theme {
     title_active: [Handle<StandardMaterial>; 4],
     title_idle: [Handle<StandardMaterial>; 4],
@@ -199,7 +185,7 @@ fn main() {
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {
                 title: format!(
-                    "Wyndlet | {} | Drag title • Right-drag rotate • 1–4 restore • R reset • F8 shadows",
+                    "Wyndlet | {} | Perspective | Drag title • Right-drag rotate • 1–4 restore • R reset • F7 camera • F8 shadows",
                     settings.name
                 ),
                 resolution: WindowResolution::new(1440, 900),
@@ -230,7 +216,7 @@ fn main() {
             Update,
             (
                 interact,
-                camera_controls,
+                camera_view::controls,
                 toggle_shadows,
                 presentation::animate_windows,
                 presentation::animate_controls,
@@ -352,7 +338,7 @@ fn setup(
         .spawn((
             Camera3d::default(),
             DesktopCamera,
-            Transform::from_xyz(0., 0.5, 12.8).looking_at(Vec3::ZERO, Vec3::Y),
+            View::default().transform(),
         ))
         .id();
     if let Some(environment) = settings.lighting.environment {
@@ -1270,45 +1256,6 @@ fn interact(
     interaction.hovered = interaction.pointer.cursor().and_then(|cursor| {
         hit_at(cursor, &model.0, &presentation, camera, &hits)
     });
-}
-
-fn camera_controls(
-    keys: Res<ButtonInput<KeyCode>>,
-    scroll: Res<AccumulatedMouseScroll>,
-    time: Res<Time>,
-    interaction: Res<Interaction>,
-    mut view: ResMut<View>,
-    mut camera: Query<&mut Transform, With<DesktopCamera>>,
-    windows: Query<&Window, With<PrimaryWindow>>,
-) {
-    if !windows.single().is_ok_and(|window| window.focused) {
-        return;
-    }
-    if keys.just_pressed(KeyCode::KeyR) {
-        *view = View::default();
-    }
-    if interaction.grab.is_some() || interaction.press.held().is_some() {
-        return;
-    }
-    let dt = time.delta_secs().min(0.05);
-    let axis =
-        |positive, negative| (keys.pressed(positive) as i32 - keys.pressed(negative) as i32) as f32;
-    view.yaw =
-        (view.yaw + axis(KeyCode::ArrowRight, KeyCode::ArrowLeft) * dt * 0.65).clamp(-0.48, 0.48);
-    view.pitch =
-        (view.pitch + axis(KeyCode::ArrowUp, KeyCode::ArrowDown) * dt * 0.65).clamp(-0.3, 0.3);
-    view.radius = (view.radius
-        - scroll.delta.y.clamp(-5., 5.) * 0.28
-        - axis(KeyCode::Equal, KeyCode::Minus) * dt * 5.)
-        .clamp(10., 19.);
-    let pos =
-        Quat::from_euler(EulerRot::YXZ, view.yaw, view.pitch, 0.) * Vec3::new(0., 0., view.radius);
-    if let Ok(mut transform) = camera.single_mut() {
-        let target = Transform::from_translation(pos).looking_at(Vec3::ZERO, Vec3::Y);
-        if *transform != target {
-            *transform = target;
-        }
-    }
 }
 
 /// Toggle only the shadow map. Camera, materials, local window state and the

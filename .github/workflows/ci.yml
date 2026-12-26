@@ -70,7 +70,7 @@ jobs:
       - if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential pkg-config libudev-dev libx11-dev libxi-dev libxkbcommon-dev libwayland-dev libvulkan1 mesa-vulkan-drivers xvfb xauth xdotool imagemagick python3-pil ffmpeg
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config libudev-dev libx11-dev libxi-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan1 mesa-vulkan-drivers xvfb xauth xdotool imagemagick python3-pil ffmpeg
       - name: Install pinned Rust toolchain
         run: rustup toolchain install 1.97.1 --profile minimal --component rustfmt --component clippy
       - name: Record toolchain
@@ -128,6 +128,7 @@ jobs:
             status=1
           fi
           xvfb-run -a -s '-screen 0 1600x1000x24 -nolisten tcp' /usr/bin/python3 -B scripts/gui_smoke.py --disposable-display --binary target/release/wyndlet --out artifacts/gui-smoke/theme-studio --theme themes/studio.json --lighting-preview --record || status=1
+          xvfb-run -a -s '-screen 0 1600x1000x24 -nolisten tcp' /usr/bin/python3 -B scripts/gui_smoke.py --disposable-display --binary target/release/wyndlet --out artifacts/gui-smoke/camera-studio --theme themes/studio.json --camera-preview --record || status=1
           exit "$status"
       - name: Retain rendered evidence and logs (including failed smoke)
         if: always() && runner.os == 'Linux'
