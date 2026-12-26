@@ -44,6 +44,7 @@ fn main() -> std::io::Result<()> {
         match input {
             Some(Input::Pointer(x, y)) => pointer = Some((x, y)),
             Some(Input::PointerGone) => pointer = None,
+            Some(Input::Focus(false)) => { pointer = None; delayed_about = None; },
             Some(Input::Left(x, y)) if (270..470).contains(&x) && (246..280).contains(&y) => {
                 delayed_about = Some(Instant::now() + Duration::from_secs(1));
             }

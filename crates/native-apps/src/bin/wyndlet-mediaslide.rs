@@ -212,7 +212,16 @@ fn main() -> io::Result<()> {
     let root = args.next().ok_or_else(|| invalid("missing root"))?;
     if args.next().is_some() { return Err(invalid("unexpected argument")); }
     let mut browser = Browser::new(PathBuf::from(root))?;
-    let (mut input, mut output) = (io::stdin().lock(), io::stdout().lock());
+    if let Some(host) = wyndlet_surface::attachment::Host::from_env()? {
+        host.serve(|stream| serve_connection(&mut browser, stream.try_clone()?, &stream))
+    } else {
+        serve_connection(&mut browser, io::stdin().lock(), io::stdout().lock())
+    }
+}
+
+fn serve_connection(browser: &mut Browser, mut input: impl io::Read, mut output: impl io::Write) -> io::Result<()> {
+    // Scene revisions are scoped to the connection; directory, selection and
+    // presentation mode remain owned by the persistent application process.
     let mut current: Option<Scene> = None;
     while let Some(command) = wire::read_command(&mut input)? {
         let revision = if let Some(scene) = &current {

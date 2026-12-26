@@ -42,3 +42,6 @@ Historical plans reconstruct the initial design discussion and its assumptions, 
 - [M3.9 decoded surface boundary](m3-surface-interface.md) — transport-neutral lifecycle validation, decoded raster dimensions/revisions, common texture installation and adapter integration limits.
 
 - [M3.10 native spatial Type-interface Cogs](m3-spatial-cogs.md) — bounded 3D scene content, independent Rust MediaSlide directory browser and candidate Syn Cog association; draft pending qualification.
+
+- [Native process launch and recovery](native-launch-recovery.md) — Windows-safe
+  launch generations and the authenticated local application reattachment contract.

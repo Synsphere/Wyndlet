@@ -246,3 +246,13 @@ See the [documentation index](docs/README.md) for the complete design history an
 Independent repository; existing Potbot installations and clients remain intact. Future integration must preserve workspace identity, read-only agents, server-side input leases, lifecycle authority and authenticated Syn routes. Local Close never implies remote process termination. No upstream Xpra Rust client code is incorporated. Project license and public crate publication remain owner decisions (`publish = false`); visibility alone does not imply redistribution permission. Preserve third-party notices for any future distribution.
 
 Repository: [Synsphere/Wyndlet](https://github.com/Synsphere/Wyndlet).
+
+### Native application reconnect and build isolation
+
+The supported launchers build into a separate cache and run a complete immutable
+sibling-executable generation. This avoids replacing live executables on Windows.
+Native applications launched in a normal profile can survive viewer exit and
+reattach on the next launch, preserving their primary application state. See
+[Native process launch and recovery](docs/native-launch-recovery.md) for
+profile isolation, explicit restart/close, the two-hour detached idle limit,
+legacy stdio limitations, and current qualification status.

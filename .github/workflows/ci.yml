@@ -101,7 +101,7 @@ jobs:
           persist-credentials: false
       - name: Install pinned Rust toolchain
         run: rustup toolchain install 1.97.1 --profile minimal
-      - name: Test native protocol and apps without compiling Bevy
+      - name: Test native protocol, apps and authenticated reconnect without compiling Bevy
         run: cargo test -p wyndlet-surface -p wyndlet-native-apps --locked
       - name: Build independent native executables
         run: cargo build -p wyndlet-native-apps --release --locked
@@ -135,6 +135,8 @@ jobs:
           cargo --version
       - name: Repository helper tests
         run: python -B -m unittest discover -s scripts -p test_check.py
+      - name: Verify immutable launch generation and argument forwarding
+        run: python -B -m unittest discover -s scripts -p test_launcher.py
       - name: Verify Windows launcher prerequisite detection without installation
         if: runner.os == 'Windows'
         shell: powershell

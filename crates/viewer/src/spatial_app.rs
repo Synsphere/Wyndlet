@@ -1,40 +1,47 @@
 //! One admitted local spatial Cog, on the existing Files shell. The reusable
 //! scene protocol is not a webview, shader upload or executable plugin API.
-use crate::{Hit, Model, Part, WindowRoot, presentation::Presentation};
+use crate::{Hit, Model, Part, WindowRoot, presentation::Presentation, app_connection::{Link, Profile}};
 use bevy::{asset::RenderAssetUsages, light::{NotShadowCaster, NotShadowReceiver}, prelude::*, render::render_resource::{Extent3d, TextureDimension, TextureFormat}};
-use std::{path::PathBuf, process::{Child, Command as ProcessCommand, Stdio}, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}, mpsc::{self, Receiver, SyncSender, TryRecvError}}, thread::{self, JoinHandle}, time::{Duration, Instant}};
+use std::{path::PathBuf, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}, mpsc::{self, Receiver, SyncSender, TryRecvError}}, thread::{self, JoinHandle}, time::{Duration, Instant}};
 use wyndlet_core::{AppId, Mode, WindowLayout};
 use wyndlet_surface::spatial_ui::{self as wire, Command, Node, Scene};
 
 pub(crate) const COG_DESCRIPTOR: &str = include_str!("../../../interfaces/mediaslide-directory.json");
 
 const TIMEOUT: Duration = Duration::from_secs(15);
-struct ChildGuard(Child);
-impl Drop for ChildGuard {
-    fn drop(&mut self) { let _ = self.0.kill(); let _ = self.0.wait(); }
-}
 enum Reply { Started(u32), Scene(Scene), Failed }
 struct Worker {
     tx: SyncSender<Command>,
     rx: Mutex<Receiver<Reply>>,
     stop: Arc<AtomicBool>,
+    terminate: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 impl Worker {
-    fn spawn(root: PathBuf) -> std::io::Result<Self> {
+    fn spawn(root: PathBuf, profile: Option<Arc<Profile>>) -> std::io::Result<Self> {
         let mut exe = std::env::current_exe()?;
         exe.set_file_name(format!("wyndlet-mediaslide{}", std::env::consts::EXE_SUFFIX));
         let (tx, commands) = mpsc::sync_channel(1);
         let (replies, rx) = mpsc::sync_channel(2);
         let stop = Arc::new(AtomicBool::new(false));
         let signal = stop.clone();
+        let terminate = Arc::new(AtomicBool::new(false));
+        let quit = terminate.clone();
         let thread = thread::Builder::new().name("wyndlet-spatial-cog".into()).spawn(move || {
-            if let Err(error) = run_child(exe, root, &signal, commands, &replies) {
+            if let Err(error) = run_child(exe, root, &signal, &quit, commands, &replies, profile) {
                 if !signal.load(Ordering::Acquire) { eprintln!("MediaSlide connection: {error}"); let _ = replies.try_send(Reply::Failed); }
             }
         })?;
-        Ok(Self { tx, rx: Mutex::new(rx), stop, thread: Some(thread) })
+        Ok(Self { tx, rx: Mutex::new(rx), stop, terminate, thread: Some(thread) })
     }
+}
+impl Worker {
+    fn stopping(&self, terminate: bool) {
+        if terminate { self.terminate.store(true, Ordering::Release); }
+        self.stop.store(true, Ordering::Release);
+    }
+    fn finished(&self) -> bool { self.thread.as_ref().is_none_or(|thread| thread.is_finished()) }
+    fn is_stopping(&self) -> bool { self.stop.load(Ordering::Acquire) }
 }
 impl Drop for Worker {
     fn drop(&mut self) {
@@ -42,17 +49,10 @@ impl Drop for Worker {
         if let Some(worker) = self.thread.take() { let _ = worker.join(); }
     }
 }
-fn run_child(exe: PathBuf, root: PathBuf, stop: &AtomicBool, commands: Receiver<Command>, replies: &SyncSender<Reply>) -> Result<(), String> {
-    let mut cmd = ProcessCommand::new(exe);
-    cmd.arg("--root").arg(root).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
-    #[cfg(windows)] {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
-    let mut child = ChildGuard(cmd.spawn().map_err(|e| e.to_string())?);
-    let mut input = child.0.stdin.take().ok_or("missing spatial stdin")?;
-    let mut output = child.0.stdout.take().ok_or("missing spatial stdout")?;
-    replies.try_send(Reply::Started(child.0.id())).map_err(|_| "viewer disconnected")?;
+fn run_child(exe: PathBuf, root: PathBuf, stop: &AtomicBool, terminate: &AtomicBool, commands: Receiver<Command>, replies: &SyncSender<Reply>, profile: Option<Arc<Profile>>) -> Result<(), String> {
+    let (mut link, mut input, mut output) = Link::open(&exe, &["--root".into(), root.into_os_string()], profile, "mediaslide", false)
+        .map_err(|e| e.to_string())?;
+    replies.try_send(Reply::Started(link.pid)).map_err(|_| "viewer disconnected")?;
     let (send, receive) = mpsc::sync_channel(1);
     let reader = thread::Builder::new().name("wyndlet-spatial-reader".into()).spawn(move || {
         loop {
@@ -83,7 +83,7 @@ fn run_child(exe: PathBuf, root: PathBuf, stop: &AtomicBool, commands: Receiver<
             replies.try_send(Reply::Scene(scene)).map_err(|_| "spatial response backpressure")?;
             next = loop {
                 if stop.load(Ordering::Acquire) { return Ok(()); }
-                if child.0.try_wait().map_err(|e| e.to_string())?.is_some() { return Err("spatial process exited".into()); }
+                if link.exited().map_err(|e| e.to_string())? { return Err("spatial process exited".into()); }
                 if !matches!(receive.try_recv(), Err(TryRecvError::Empty)) { return Err("unsolicited spatial scene".into()); }
                 match commands.recv_timeout(Duration::from_millis(15)) {
                     Ok(command) if command.revision == revision && current.contains(&command.node) => break command,
@@ -96,22 +96,31 @@ fn run_child(exe: PathBuf, root: PathBuf, stop: &AtomicBool, commands: Receiver<
     })();
     drop(input);
     drop(receive);
-    drop(child);
+    let closed = link.close(terminate.load(Ordering::Acquire)).map_err(|e| e.to_string());
     let _ = reader.join();
-    result
+    if let Err(error) = &closed { eprintln!("MediaSlide detach/close: {error}"); }
+    result.and(closed)
 }
 
 #[derive(Resource)]
 pub(crate) struct SpatialApp {
-    root: Option<PathBuf>, worker: Option<Worker>, scene: Option<Scene>, epoch: u64,
+    root: Option<PathBuf>, profile: Option<Arc<Profile>>, worker: Option<Worker>, scene: Option<Scene>, epoch: u64,
     pid: Option<u32>, busy: bool, failed: bool, displayed: Option<(u64, u64, bool)>, entities: Vec<Entity>,
 }
 impl SpatialApp {
-    pub(crate) fn new(root: Option<PathBuf>) -> Self {
-        Self { root, worker: None, scene: None, epoch: 0, pid: None, busy: false, failed: false, displayed: None, entities: vec![] }
+    pub(crate) fn new(root: Option<PathBuf>, profile: Option<Arc<Profile>>) -> Self {
+        Self { root, profile, worker: None, scene: None, epoch: 0, pid: None, busy: false, failed: false, displayed: None, entities: vec![] }
     }
     pub(crate) fn enabled(&self) -> bool { self.root.is_some() }
-    pub(crate) fn reset(&mut self) { self.worker = None; self.scene = None; self.pid = None; self.busy = false; self.failed = false; }
+    pub(crate) fn reset(&mut self) { self.clear(true); }
+    fn clear(&mut self, terminate: bool) {
+        if let Some(worker) = &self.worker { worker.stopping(terminate); }
+        // Do not join a possibly blocked IO worker in the render loop.
+        self.scene = None; self.pid = None; self.busy = false; self.failed = false;
+    }
+    pub(crate) fn retry(&mut self) -> bool {
+        if self.failed && self.enabled() { self.failed = false; true } else { false }
+    }
     pub(crate) fn activate(&mut self, epoch: u64, revision: u64, node: u32) -> bool {
         let command = Command { revision, node };
         if self.busy || self.failed || self.epoch != epoch || !self.scene.as_ref().is_some_and(|scene| scene.actionable(command)) { return false; }
@@ -127,10 +136,16 @@ impl SpatialApp {
 }
 pub(crate) fn update(mut app: ResMut<SpatialApp>, model: Res<Model>) {
     if !app.enabled() { return; }
-    if model.0.window(AppId::Files).mode == Mode::Closed { app.reset(); return; }
+    let closed = model.0.window(AppId::Files).mode == Mode::Closed;
+    if closed { app.reset(); }
+    if app.worker.as_ref().is_some_and(Worker::is_stopping) {
+        if app.worker.as_ref().is_some_and(Worker::finished) { app.worker = None; }
+        else { return; }
+    }
+    if closed { return; }
     if app.worker.is_none() && !app.failed {
         let Some(epoch) = app.epoch.checked_add(1) else { app.failed = true; return; };
-        match Worker::spawn(app.root.clone().expect("enabled directory")) {
+        match Worker::spawn(app.root.clone().expect("enabled directory"), app.profile.clone()) {
             Ok(worker) => { app.worker = Some(worker); app.epoch = epoch; app.busy = true; }
             Err(error) => { eprintln!("MediaSlide launch: {error}"); app.failed = true; }
         }
@@ -144,7 +159,7 @@ pub(crate) fn update(mut app: ResMut<SpatialApp>, model: Res<Model>) {
             Ok(Reply::Started(pid)) => app.pid = Some(pid),
             Ok(Reply::Scene(scene)) => { app.scene = Some(scene); app.busy = false; }
             Ok(Reply::Failed) | Err(TryRecvError::Disconnected) => {
-                app.reset(); app.failed = true; break;
+                app.clear(false); app.failed = true; break;
             }
             Err(TryRecvError::Empty) => break,
         }
@@ -152,7 +167,7 @@ pub(crate) fn update(mut app: ResMut<SpatialApp>, model: Res<Model>) {
 }
 
 #[derive(Component, Clone, Copy)]
-struct Visual { rect: [u16;4], depth: u16, elevation: u16, yaw: i8, kind: VisualKind }
+pub(crate) struct Visual { rect: [u16;4], depth: u16, elevation: u16, yaw: i8, kind: VisualKind }
 #[derive(Clone, Copy)]
 enum VisualKind { Solid, Label { count: usize, preview: bool }, Image { aspect: f32 } }
 impl Visual {

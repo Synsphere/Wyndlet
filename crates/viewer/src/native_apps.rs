@@ -1,7 +1,7 @@
 //! Process-backed surfaces. Only the fixed, reviewed sibling executables can
 //! be launched. Child IO and decoding never execute on the renderer thread.
 use crate::{
-    DesktopCamera, Interaction, Model, PieceKind, WindowPiece, keyboard_desk::KeyboardDesk,
+    DesktopCamera, Interaction, Model, PieceKind, WindowPiece, keyboard_desk::KeyboardDesk, app_connection::{Link, Profile},
 };
 use crate::{camera_view::View, presentation::Presentation, surface_scene::{self, SurfacePixels}};
 use bevy::{
@@ -13,7 +13,6 @@ use bevy::{
 use std::{
     collections::{BTreeMap, VecDeque},
     path::PathBuf,
-    process::{Child, Command, Stdio},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -140,14 +139,6 @@ fn executable(app: AppId) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-struct ChildGuard(Child);
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
 enum Reply {
     Started(u32),
     Frame(SurfaceReply),
@@ -159,21 +150,25 @@ struct Worker {
     tx: SyncSender<Request>,
     rx: Mutex<Receiver<Reply>>,
     stop: Arc<AtomicBool>,
+    terminate: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Worker {
-    fn spawn(app: AppId, epoch: u64) -> Result<Self, String> {
+    fn spawn(app: AppId, epoch: u64, profile: Option<Arc<Profile>>, fresh: bool) -> Result<Self, String> {
         let connection = connection(app, epoch);
         let path = executable(app)?;
         let (tx, commands) = mpsc::sync_channel(1);
         let (replies, rx) = mpsc::sync_channel(2);
         let stop = Arc::new(AtomicBool::new(false));
         let signal = stop.clone();
+        let terminate = Arc::new(AtomicBool::new(false));
+        let quit = terminate.clone();
+        let name = match app { AppId::Xeyes => "xeyes", AppId::Minesweeper => "minesweeper", _ => return Err("invalid app".into()) };
         let thread = thread::Builder::new()
             .name(format!("wyndlet-app-{app:?}"))
             .spawn(move || {
-                if let Err(error) = run_child(path, connection, true, &signal, commands, &replies) {
+                if let Err(error) = run_child(path, connection, true, &signal, &quit, commands, &replies, profile, name, fresh) {
                     if !signal.load(Ordering::Acquire) {
                         // Never block the supervisor on a closing renderer.
                         let _ = replies.try_send(Reply::Failed(error));
@@ -185,11 +180,13 @@ impl Worker {
             tx,
             rx: Mutex::new(rx),
             stop,
+            terminate,
             thread: Some(thread),
         })
     }
 
-    fn stopping(&self) {
+    fn stopping(&self, terminate: bool) {
+        if terminate { self.terminate.store(true, Ordering::Release); }
         self.stop.store(true, Ordering::Release);
     }
     fn finished(&self) -> bool {
@@ -199,7 +196,7 @@ impl Worker {
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        self.stopping();
+        self.stopping(false);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -211,26 +208,16 @@ fn run_child(
     connection: ConnectionKey,
     allow_auxiliary: bool,
     stop: &AtomicBool,
+    terminate: &AtomicBool,
     commands: Receiver<Request>,
     replies: &SyncSender<Reply>,
+    profile: Option<Arc<Profile>>,
+    name: &str,
+    fresh: bool,
 ) -> Result<(), String> {
-    let mut command = Command::new(&path);
-    command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x08000000); // CREATE_NO_WINDOW
-    }
-    let child = command
-        .spawn()
-        .map_err(|e| format!("{}: {e}; build the workspace first", path.display()))?;
-    let mut child = ChildGuard(child);
-    let mut stdin = child.0.stdin.take().ok_or("child input unavailable")?;
-    let mut stdout = child.0.stdout.take().ok_or("child output unavailable")?;
-    let pid = child.0.id();
+    let (mut link, mut stdin, mut stdout) = Link::open(&path, &[], profile, name, fresh)
+        .map_err(|e| format!("{name}: {e}"))?;
+    let pid = link.pid;
     let (frame_tx, frame_rx) = mpsc::sync_channel(1);
     let reader = thread::Builder::new()
         .name(format!("wyndlet-pixels-{pid}"))
@@ -274,8 +261,8 @@ fn run_child(
             let message = match frame_rx.recv_timeout(Duration::from_millis(10)) {
                 Ok(message) => message.map_err(|e| e.to_string())?,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if let Some(status) = child.0.try_wait().map_err(|e| e.to_string())? {
-                        return Err(format!("application exited: {status}"));
+                    if link.exited().map_err(|e| e.to_string())? {
+                        return Err("application exited".into());
                     }
                     continue;
                 }
@@ -310,12 +297,14 @@ fn run_child(
             }
         }
     })();
-    // Release the reader even if the child never completes its current frame.
+    // Invalidate the old connection and release the reader before returning.
+    // Viewer shutdown detaches; explicit Close/Restart asks the owner to quit.
     drop(stdin);
-    drop(child);
     drop(frame_rx);
+    let closed = link.close(terminate.load(Ordering::Acquire)).map_err(|e| e.to_string());
     let _ = reader.join();
-    result
+    if let Err(error) = &closed { eprintln!("Wyndlet {name} detach/close: {error}"); }
+    result.and(closed)
 }
 
 enum ImageChange {
@@ -436,6 +425,7 @@ struct Slot {
     denied: u64,
     inflight: Option<Request>,
     restart_requested: bool,
+    fresh: bool,
     restarts: u64,
 }
 
@@ -451,8 +441,10 @@ struct Auxiliary {
 struct SurfacePolicy { visible: bool, configure: bool, texture_available: bool }
 
 impl Slot {
-    fn stop(&mut self) {
-        if let Some(worker) = &self.worker { worker.stopping(); }
+    fn stop(&mut self) { self.retire(true); }
+
+    fn retire(&mut self, terminate: bool) {
+        if let Some(worker) = &self.worker { worker.stopping(terminate); }
         self.stopped = true;
         self.pid = None;
         self.primary = SurfaceState::default();
@@ -461,6 +453,7 @@ impl Slot {
         self.denied = 0;
         self.inflight = None;
         self.restart_requested = false;
+        self.fresh = false;
     }
 
     fn close_bound(&self, model: &mut Desktop) {
@@ -473,7 +466,7 @@ impl Slot {
         eprintln!("Wyndlet {app:?}: {error}");
         self.close_bound(model);
         model.clear_window_metadata(app);
-        self.stop();
+        self.retire(false);
         self.failed = true;
     }
 
@@ -497,7 +490,7 @@ impl Slot {
         else { self.auxiliary.get_mut(&surface).map(|aux| &mut aux.state) }
     }
 
-    fn poll(&mut self, app: AppId, model: &mut Desktop, policy: &[SurfacePolicy; APP_COUNT], free: &mut WindowSet) -> Vec<(AppId, ImageChange)> {
+    fn poll(&mut self, app: AppId, model: &mut Desktop, policy: &[SurfacePolicy; APP_COUNT], free: &mut WindowSet, profile: Option<Arc<Profile>>) -> Vec<(AppId, ImageChange)> {
         let mut changes = Vec::new();
         let mode = model.window(app).mode;
         // A replacement connection may never race the previous worker. Stop
@@ -506,6 +499,7 @@ impl Slot {
             self.close_bound(model);
             model.clear_window_metadata(app);
             self.stop();
+            self.fresh = true;
             self.failed = false;
             self.restarts = self.restarts.saturating_add(1);
             changes.push((app, ImageChange::Clear(false)));
@@ -524,7 +518,7 @@ impl Slot {
         }
         if self.worker.is_none() && mode != Mode::Closed && !self.failed {
             let epoch = self.epoch.checked_add(1).expect("application connection epoch exhausted");
-            match Worker::spawn(app, epoch) {
+            match Worker::spawn(app, epoch, profile, std::mem::take(&mut self.fresh)) {
                 Ok(worker) => {
                     self.epoch = epoch;
                     self.worker = Some(worker);
@@ -672,9 +666,10 @@ impl Slot {
 }
 
 #[derive(Resource, Default)]
-pub(crate) struct NativeApps([Slot; 2]);
+pub(crate) struct NativeApps([Slot; 2], Option<Arc<Profile>>);
 
 impl NativeApps {
+    pub(crate) fn new(profile: Option<Arc<Profile>>) -> Self { Self(Default::default(), profile) }
     fn binding(&self, app: AppId) -> Option<(usize, SurfaceId)> {
         if app == AppId::Xeyes { return Some((0, PRIMARY)); }
         if app == AppId::Minesweeper { return Some((1, PRIMARY)); }
@@ -758,16 +753,22 @@ impl NativeApps {
     /// Request a full raster for just this live surface. Repeated requests
     /// coalesce while a refresh is queued or in flight.
     pub(crate) fn request_refresh(&mut self, app: AppId) -> bool {
-        if self.key(app).is_none() { return false; }
         let Some((owner, id)) = self.binding(app) else { return false; };
+        // On a failed primary, F10 retries attachment without discarding
+        // state. A dead endpoint is replaced only if no listener remains.
+        if id == PRIMARY && self.0[owner].failed {
+            self.0[owner].failed = false;
+            return true;
+        }
+        if self.key(app).is_none() { return false; }
         let slot = &mut self.0[owner];
         if slot.inflight == Some(Request { surface: id, input: Input::Resync }) { return true; }
         if let Some(state) = slot.state_mut(id) { state.refresh_requested = true; return true; }
         false
     }
 
-    /// Stdio cannot reattach to a dead child. Start a new connection to the
-    /// owning executable, with a new epoch; keep the primary shell in place.
+    /// Explicit restart terminates the owning app, even if an authenticated
+    /// detached process could otherwise be reused. The shell remains in place.
     pub(crate) fn request_restart(&mut self, app: AppId) -> bool {
         let Some((owner, _)) = self.binding(app) else { return false; };
         self.0[owner].restart_requested = true;
@@ -935,7 +936,8 @@ pub(crate) fn update(
     let busy = desk.blocks_scene() || interaction.grab.is_some() || interaction.surface_press.is_some() || interaction.press.held().is_some();
     let mut free = apps.free_shells(&model.0, &presentation, busy);
     for (index, owner) in AppId::NATIVE.into_iter().enumerate() {
-        let changes = apps.0[index].poll(owner, &mut model.0, &policy, &mut free);
+        let profile = apps.1.clone();
+        let changes = apps.0[index].poll(owner, &mut model.0, &policy, &mut free, profile);
         for (app, change) in changes {
             match change {
                 ImageChange::Clear(failed) => {

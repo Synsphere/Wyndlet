@@ -307,57 +307,94 @@ impl Server {
     }
 }
 
-/// Input-driven applications need no timer or extra reader thread.
-pub fn serve_multi(metadata: impl Fn(SurfaceId) -> Metadata, draw: impl FnMut(SurfaceId, Input, Resolution, &mut [u8]) -> bool) -> io::Result<()> {
-    serve_stream(io::stdin().lock(), io::stdout().lock(), metadata, draw)
+/// Input-driven applications retain their application closure across local
+/// attachment sessions. Raster baselines and auxiliary surface IDs are scoped
+/// to each connection, not to the lifetime of the process.
+pub fn serve_multi(metadata: impl Fn(SurfaceId) -> Metadata, mut draw: impl FnMut(SurfaceId, Input, Resolution, &mut [u8]) -> bool) -> io::Result<()> {
+    let mut adapt = |id, input: Option<Input>, size, pixels: &mut [u8]| input.map(|input| draw(id, input, size, pixels));
+    if let Some(host) = crate::attachment::Host::from_env()? {
+        host.serve(|stream| {
+            let result = serve_stream(stream.try_clone()?, &stream, &metadata, &mut adapt);
+            clear_focus(&mut adapt);
+            result
+        })
+    } else {
+        serve_stream(io::stdin().lock(), io::stdout().lock(), &metadata, &mut adapt)
+    }
 }
 
-fn serve_stream(mut reader: impl Read, mut writer: impl Write, metadata: impl Fn(SurfaceId) -> Metadata, mut draw: impl FnMut(SurfaceId, Input, Resolution, &mut [u8]) -> bool) -> io::Result<()> {
+fn clear_focus(draw: &mut impl FnMut(SurfaceId, Option<Input>, Resolution, &mut [u8]) -> Option<bool>) {
+    let size = Resolution::Standard;
+    let mut scratch = vec![0; size.byte_len()];
+    let _ = draw(PRIMARY, Some(Input::Focus(false)), size, &mut scratch);
+    let _ = draw(PRIMARY, Some(Input::PointerGone), size, &mut scratch);
+}
+
+fn serve_stream(mut reader: impl Read, mut writer: impl Write, metadata: &impl Fn(SurfaceId) -> Metadata,
+    draw: &mut impl FnMut(SurfaceId, Option<Input>, Resolution, &mut [u8]) -> Option<bool>) -> io::Result<()> {
     let mut server = Server::default();
-    let mut adapt = |id, input: Option<Input>, size, pixels: &mut [u8]| input.map(|input| draw(id, input, size, pixels));
     while let Some((seq, request)) = read_request(&mut reader)? {
-        write_reply(&mut writer, &server.respond(seq, request, &metadata, &mut adapt)?)?;
+        write_reply(&mut writer, &server.respond(seq, request, metadata, draw)?)?;
     }
     Ok(())
 }
 
-/// Opt-in app-owned timer. `Some(input)` always draws a reply. `None` is
-/// a timer tick: return None to skip drawing, or Some(open_child) after
-/// repainting the entire scratch raster. No fake input or polling required.
-/// One writer serializes events and replies; a bounded reader queue provides
-/// backpressure. Missed ticks are skipped, never replayed as a burst.
+/// Opt-in app-owned timer. One writer serializes events and replies. On a
+/// detached connection the timer pauses; no stale commands or auxiliary
+/// announcements are replayed when a new viewer connects.
 pub fn serve_multi_timed(interval: std::time::Duration, metadata: impl Fn(SurfaceId) -> Metadata,
     mut draw: impl FnMut(SurfaceId, Option<Input>, Resolution, &mut [u8]) -> Option<bool>) -> io::Result<()> {
-    use std::{sync::mpsc, thread, time::{Duration, Instant}};
+    use std::time::Duration;
     if !(Duration::from_millis(33)..=Duration::from_secs(60)).contains(&interval) {
         return Err(invalid("timer interval outside supported range"));
     }
+    if let Some(host) = crate::attachment::Host::from_env()? {
+        host.serve(|stream| {
+            let result = serve_timed_stream(stream.try_clone()?, &stream, interval, &metadata, &mut draw,
+                || { let _ = stream.shutdown(std::net::Shutdown::Both); }, true);
+            clear_focus(&mut draw);
+            result
+        })
+    } else {
+        // An inherited stdin cannot be cancelled on an output error. The
+        // original one-shot executable exits rather than joining that reader.
+        serve_timed_stream(io::stdin(), io::stdout().lock(), interval, &metadata, &mut draw, || {}, false)
+    }
+}
+
+fn serve_timed_stream(mut reader: impl Read + Send + 'static, mut writer: impl Write, interval: std::time::Duration,
+    metadata: &impl Fn(SurfaceId) -> Metadata,
+    draw: &mut impl FnMut(SurfaceId, Option<Input>, Resolution, &mut [u8]) -> Option<bool>,
+    cancel: impl FnOnce(), join_reader: bool) -> io::Result<()> {
+    use std::{sync::mpsc, thread, time::Instant};
     let (tx, rx) = mpsc::sync_channel(1);
-    // This function owns the child process's stdin for its lifetime. On an
-    // output/protocol error the caller exits, so do not join a blocked reader.
-    let _reader = thread::Builder::new().name("wyndlet-command-reader".into()).spawn(move || {
-        let mut input = io::stdin().lock();
+    let reader = thread::Builder::new().name("wyndlet-command-reader".into()).spawn(move || {
         loop {
-            let request = read_request(&mut input);
+            let request = read_request(&mut reader);
             let terminal = !matches!(&request, Ok(Some(_)));
             if tx.send(request).is_err() || terminal { break; }
         }
     })?;
-    let mut writer = io::stdout().lock();
-    let mut server = Server::default();
-    let mut deadline = Instant::now() + interval;
-    loop {
-        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            Ok(Ok(Some((seq, request)))) => write_reply(&mut writer, &server.respond(seq, request, &metadata, &mut draw)?)?,
-            Ok(Ok(None)) | Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
-            Ok(Err(error)) => return Err(error),
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
+    let result = (|| {
+        let mut server = Server::default();
+        let mut deadline = Instant::now() + interval;
+        loop {
+            match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(Ok(Some((seq, request)))) => write_reply(&mut writer, &server.respond(seq, request, metadata, draw)?)?,
+                Ok(Ok(None)) | Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+                Ok(Err(error)) => return Err(error),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+            if Instant::now() >= deadline {
+                server.tick(&mut writer, draw)?;
+                deadline = Instant::now() + interval;
+            }
         }
-        if Instant::now() >= deadline {
-            server.tick(&mut writer, &mut draw)?;
-            deadline = Instant::now() + interval;
-        }
-    }
+    })();
+    drop(rx);
+    cancel();
+    if join_reader { let _ = reader.join(); }
+    result
 }
 
 #[cfg(test)]
@@ -475,9 +512,9 @@ mod tests {
             write_request(&mut bytes, i as u32 + 1, Request { surface, input }).unwrap();
         }
         let mut replies = Vec::new();
-        serve_stream(bytes.as_slice(), &mut replies, |_| Metadata::default(), |id, input, _, pixels| {
+        serve_stream(bytes.as_slice(), &mut replies, &|_| Metadata::default(), &mut |id, input, _, pixels| {
             pixels.fill(id as u8);
-            matches!(input, Left(..))
+            Some(matches!(input, Some(Left(..))))
         }).unwrap();
         let mut stream = replies.as_slice();
         let mut book = SurfaceBook::new(true);

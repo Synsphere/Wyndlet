@@ -330,7 +330,7 @@ fn read_snapshot(path: &Path) -> Result<Option<Snapshot>, String> {
     wire.decode().map(Some)
 }
 
-fn default_path() -> Option<PathBuf> {
+pub(crate) fn default_path() -> Option<PathBuf> {
     let absolute_env = |name| {
         std::env::var_os(name)
             .map(PathBuf::from)

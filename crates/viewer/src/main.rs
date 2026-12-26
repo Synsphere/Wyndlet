@@ -1,6 +1,7 @@
 //! Wyndlet native desktop. Static regression fixtures and independent local
 //! native applications share the same window geometry. No Potbot/Xpra calls.
 mod acceptance;
+mod app_connection;
 mod app_input;
 mod camera_view;
 mod geometry;
@@ -237,6 +238,11 @@ fn main() {
     }
     let settings = loaded.config;
     let demo = DemoMode { static_demo, directory: directory.is_some() };
+    let isolated = static_demo || std::env::args_os().skip(1).any(|arg| arg == "--no-layout" || arg == "--acceptance-trace");
+    let profile = match app_connection::Profile::open(&layout, directory.as_deref(), isolated) {
+        Ok(profile) => profile,
+        Err(error) => { eprintln!("Wyndlet native app profile: {error}"); std::process::exit(2); }
+    };
     let (mut desktop, view, layout_store) =
         session_layout::LayoutStore::open_with_default(layout, demo.initial());
     if demo.directory { desktop.dispatch(AppId::Files, Action::Restore); desktop.set_window_metadata(AppId::Files, "MediaSlide".into(), Default::default()); }
@@ -266,9 +272,9 @@ fn main() {
         .insert_resource(settings)
         .insert_resource(loaded.chrome)
         .insert_resource(Model(desktop))
-        .insert_resource(spatial_app::SpatialApp::new(directory))
+        .insert_resource(spatial_app::SpatialApp::new(directory, profile.clone()))
         .insert_resource(demo)
-        .init_resource::<native_apps::NativeApps>()
+        .insert_resource(native_apps::NativeApps::new(profile))
         .init_resource::<app_input::Capture>()
         .init_resource::<Interaction>()
         .init_resource::<keyboard_desk::KeyboardDesk>()
@@ -1319,6 +1325,8 @@ fn interact(
         if let Some(id) = model.0.focused().filter(|&id| model.0.presented(id) && presentation.window(id).interactive()) {
             if keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight) {
                 apps.request_restart(id);
+            } else if id == AppId::Files && spatial.enabled() {
+                spatial.retry();
             } else {
                 apps.request_refresh(id);
             }

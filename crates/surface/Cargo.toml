@@ -6,3 +6,7 @@ rust-version.workspace = true
 publish.workspace = true
 repository.workspace = true
 description = "Bounded native application pixel and input protocol"
+
+[dependencies]
+blake3 = "=1.8.9"
+getrandom = "=0.4.4"

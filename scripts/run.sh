@@ -16,5 +16,13 @@ if [[ -z ${DISPLAY:-} && -z ${WAYLAND_DISPLAY:-} ]]; then
     printf '%s\n' 'Wyndlet requires an active graphical session (X11, Wayland or WSLg).' >&2
     exit 1
 fi
-"$WYNDLET_RUSTUP" run "$WYNDLET_TOOLCHAIN" cargo build --workspace --release --locked
-exec "$WYNDLET_RUSTUP" run "$WYNDLET_TOOLCHAIN" cargo run -p wyndlet --release --locked -- "$@"
+# Never execute from Cargo's mutable output directory. Keep launch generations
+# intact for any live viewer or independently running native applications.
+build_dir="$PWD/target/wyndlet-build"
+"$WYNDLET_RUSTUP" run "$WYNDLET_TOOLCHAIN" cargo build --workspace --release --locked --target-dir "$build_dir"
+mkdir -p "$PWD/target/wyndlet-runs"
+stage=$(mktemp -d "$PWD/target/wyndlet-runs/run.XXXXXXXXXX")
+for name in wyndlet wyndlet-xeyes wyndlet-minesweeper wyndlet-mediaslide; do
+    cp -- "$build_dir/release/$name" "$stage/$name"
+done
+exec "$stage/wyndlet" "$@"
