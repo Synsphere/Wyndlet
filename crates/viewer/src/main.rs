@@ -11,10 +11,10 @@ mod native_apps;
 mod pointer;
 mod presentation;
 mod session_layout;
-mod spatial_guides;
 mod spatial_app;
-mod spatial_drag;
 mod spatial_clip;
+mod spatial_drag;
+mod spatial_guides;
 mod surface_scene;
 mod theme;
 
@@ -46,7 +46,9 @@ struct DemoMode {
     spatial_titles: [Option<&'static str>; 4],
 }
 impl DemoMode {
-    fn title(&self, id: AppId) -> Option<&'static str> { self.spatial_titles.get(id.index()).copied().flatten() }
+    fn title(&self, id: AppId) -> Option<&'static str> {
+        self.spatial_titles.get(id.index()).copied().flatten()
+    }
     fn configure(&self, desktop: &mut Desktop) {
         for id in spatial_app::COG_SHELLS.into_iter().rev() {
             if let Some(title) = self.title(id) {
@@ -121,7 +123,11 @@ enum Part {
     Close,
     Resize,
     Dock,
-    Spatial { epoch: u64, revision: u64, node: u32 },
+    Spatial {
+        epoch: u64,
+        revision: u64,
+        node: u32,
+    },
 }
 impl Part {
     fn control_slot(self) -> Option<usize> {
@@ -232,7 +238,9 @@ fn main() {
             );
             return;
         }
-        theme::Launch::Run(path, layout, static_demo, sources) => (path, false, layout, static_demo, sources),
+        theme::Launch::Run(path, layout, static_demo, sources) => {
+            (path, false, layout, static_demo, sources)
+        }
         theme::Launch::Check(path) => (
             Some(path),
             true,
@@ -253,17 +261,35 @@ fn main() {
         return;
     }
     let settings = loaded.config;
-    let sources = match sources.into_iter().map(spatial_app::Source::canonical).collect::<std::io::Result<Vec<_>>>() {
+    let sources = match sources
+        .into_iter()
+        .map(spatial_app::Source::canonical)
+        .collect::<std::io::Result<Vec<_>>>()
+    {
         Ok(source) => source,
-        Err(error) => { eprintln!("Wyndlet spatial Cog: {error}"); std::process::exit(2); }
+        Err(error) => {
+            eprintln!("Wyndlet spatial Cog: {error}");
+            std::process::exit(2);
+        }
     };
     let mut spatial_titles = [None; 4];
-    for (id, source) in spatial_app::COG_SHELLS.into_iter().zip(&sources) { spatial_titles[id.index()] = Some(source.cog.title()); }
-    let demo = DemoMode { static_demo, spatial_titles };
-    let isolated = static_demo || std::env::args_os().skip(1).any(|arg| arg == "--no-layout" || arg == "--acceptance-trace");
+    for (id, source) in spatial_app::COG_SHELLS.into_iter().zip(&sources) {
+        spatial_titles[id.index()] = Some(source.cog.title());
+    }
+    let demo = DemoMode {
+        static_demo,
+        spatial_titles,
+    };
+    let isolated = static_demo
+        || std::env::args_os()
+            .skip(1)
+            .any(|arg| arg == "--no-layout" || arg == "--acceptance-trace");
     let profile = match app_connection::Profile::open(&layout, &sources, isolated) {
         Ok(profile) => profile,
-        Err(error) => { eprintln!("Wyndlet native app profile: {error}"); std::process::exit(2); }
+        Err(error) => {
+            eprintln!("Wyndlet native app profile: {error}");
+            std::process::exit(2);
+        }
     };
     let (mut desktop, view, layout_store) =
         session_layout::LayoutStore::open_with_default(layout, demo.initial());
@@ -361,7 +387,12 @@ fn image_for(id: AppId) -> Image {
         AppId::Files => include_bytes!("../assets/files.png"),
         AppId::Monitor => include_bytes!("../assets/monitor.png"),
         AppId::Notes => include_bytes!("../assets/notes.png"),
-        AppId::Xeyes | AppId::Minesweeper | AppId::Auxiliary1 | AppId::Auxiliary2 | AppId::Auxiliary3 | AppId::Auxiliary4 => return native_apps::placeholder(false),
+        AppId::Xeyes
+        | AppId::Minesweeper
+        | AppId::Auxiliary1
+        | AppId::Auxiliary2
+        | AppId::Auxiliary3
+        | AppId::Auxiliary4 => return native_apps::placeholder(false),
     };
     embedded_png(data)
 }
@@ -654,7 +685,11 @@ fn setup(
             PieceKind::Bezel,
             geometry,
         );
-        let surface_image = images.add(if demo.title(id).is_some() { native_apps::placeholder(false) } else { image_for(id) });
+        let surface_image = images.add(if demo.title(id).is_some() {
+            native_apps::placeholder(false)
+        } else {
+            image_for(id)
+        });
         let surface_mat = materials.add(StandardMaterial {
             base_color_texture: Some(surface_image.clone()),
             unlit: true,
@@ -712,7 +747,9 @@ fn setup(
             "Extruded title text",
             model.0.title(id),
             Vec3::ZERO,
-            if demo.title(id).is_some() { (1.60 / (model.0.title(id).len().max(1) as f32 * 6.0)).min(0.023) } else if id == AppId::Minesweeper || id.is_auxiliary() {
+            if demo.title(id).is_some() {
+                (1.60 / (model.0.title(id).len().max(1) as f32 * 6.0)).min(0.023)
+            } else if id == AppId::Minesweeper || id.is_auxiliary() {
                 0.023
             } else {
                 0.027
@@ -726,7 +763,11 @@ fn setup(
             PieceKind::TitleText,
             geometry,
         );
-        if id.is_native() { commands.entity(title_text).insert(native_apps::NativeLabel::new(id, false)); }
+        if id.is_native() {
+            commands
+                .entity(title_text)
+                .insert(native_apps::NativeLabel::new(id, false));
+        }
         for (i, part, symbol, name, mat) in [
             (0, Part::Minimise, "-", "Minimise button", &button),
             (1, Part::Maximise, "#", "Maximise button", &button),
@@ -853,13 +894,19 @@ fn setup(
             "Dock label",
             model.0.title(id),
             Vec3::new(x, y, 0.28),
-            if demo.title(id).is_some() { (1.35 / (model.0.title(id).len().max(1) as f32 * 6.0)).min(0.020) } else if id == AppId::Minesweeper || id.is_auxiliary() {
+            if demo.title(id).is_some() {
+                (1.35 / (model.0.title(id).len().max(1) as f32 * 6.0)).min(0.020)
+            } else if id == AppId::Minesweeper || id.is_auxiliary() {
                 0.020
             } else {
                 0.023
             },
         );
-        if id.is_native() { commands.entity(text).insert(native_apps::NativeLabel::new(id, true)); }
+        if id.is_native() {
+            commands
+                .entity(text)
+                .insert(native_apps::NativeLabel::new(id, true));
+        }
         commands.entity(text).insert(DockPiece {
             app: id,
             rest: Transform::from_xyz(x, y, 0.28),
@@ -1017,10 +1064,15 @@ fn sync_dock(
     mut pieces: Query<(&DockPiece, &mut Transform, &mut Visibility)>,
 ) {
     for (piece, mut transform, mut visibility) in &mut pieces {
-        let desired = if piece.app.is_auxiliary() && model.0.window(piece.app).mode == Mode::Closed {
+        let desired = if piece.app.is_auxiliary() && model.0.window(piece.app).mode == Mode::Closed
+        {
             Visibility::Hidden
-        } else { Visibility::Inherited };
-        if *visibility != desired { *visibility = desired; }
+        } else {
+            Visibility::Inherited
+        };
+        if *visibility != desired {
+            *visibility = desired;
+        }
         let mut target = piece.rest;
         target.translation.z += feedback
             .get(Hit {
@@ -1154,7 +1206,10 @@ fn hit_at(
     let ray = camera.0.viewport_to_world(camera.1, cursor).ok()?;
     let mut nearest: Option<(f32, Hit)> = None;
     for (hit, global, clip) in hits {
-        if hit.part == Part::Dock && hit.app.is_auxiliary() && model.window(hit.app).mode == Mode::Closed {
+        if hit.part == Part::Dock
+            && hit.app.is_auxiliary()
+            && model.window(hit.app).mode == Mode::Closed
+        {
             continue;
         }
         if hit.part != Part::Dock && !presentation.window(hit.app).drawn() {
@@ -1163,7 +1218,11 @@ fn hit_at(
         let inverse = global.affine().inverse();
         let o = inverse.transform_point3(ray.origin);
         let d = inverse.transform_vector3(*ray.direction);
-        let distance = if let Some(clip) = clip { clip.ray(o, d) } else { ray_box(o.to_array(), d.to_array(), [0.5; 3]) };
+        let distance = if let Some(clip) = clip {
+            clip.ray(o, d)
+        } else {
+            ray_box(o.to_array(), d.to_array(), [0.5; 3])
+        };
         if let Some(distance) = distance {
             if nearest.is_none_or(|(best, _)| distance < best) {
                 nearest = Some((distance, *hit));
@@ -1345,16 +1404,33 @@ fn interact(
         return;
     }
     let shortcuts = !capture.blocks_shortcuts();
-    if !shortcuts { spatial.clear_input(); }
-    if shortcuts && keys.just_pressed(KeyCode::F10)
-        && interaction.grab.is_none() && interaction.press.held().is_none()
-        && interaction.surface_press.is_none() && buttons.get_pressed().next().is_none()
+    if !shortcuts {
+        spatial.clear_input();
+    }
+    if shortcuts
+        && keys.just_pressed(KeyCode::F10)
+        && interaction.grab.is_none()
+        && interaction.press.held().is_none()
+        && interaction.surface_press.is_none()
+        && buttons.get_pressed().next().is_none()
     {
-        if let Some(id) = model.0.focused().filter(|&id| model.0.presented(id) && presentation.window(id).interactive()) {
+        if let Some(id) = model
+            .0
+            .focused()
+            .filter(|&id| model.0.presented(id) && presentation.window(id).interactive())
+        {
             let restart = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
             if spatial.enabled_for(id) {
-                if restart { spatial.restart(id); } else { spatial.retry(id); }
-            } else if restart { apps.request_restart(id); } else { apps.request_refresh(id); }
+                if restart {
+                    spatial.restart(id);
+                } else {
+                    spatial.retry(id);
+                }
+            } else if restart {
+                apps.request_restart(id);
+            } else {
+                apps.request_refresh(id);
+            }
         }
         interaction.cancel();
         interaction.pointer.reset(true, window.cursor_position());
@@ -1408,15 +1484,22 @@ fn interact(
             }
         }
     }
-    let ctrl = shortcuts && (keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight));
-    let align = shortcuts && (keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight));
+    let ctrl =
+        shortcuts && (keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight));
+    let align =
+        shortcuts && (keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight));
     let allowed = WindowSet::from_filter(|id| presentation.window(id).interactive());
-    if shortcuts && interaction.grab.is_none()
+    if shortcuts
+        && interaction.grab.is_none()
         && interaction.press.held().is_none()
         && interaction.surface_press.is_none()
     {
         let selection_command = if keys.just_pressed(KeyCode::Escape) {
-            if !model.0.focused().is_some_and(|id|spatial.dismiss_popup(id)) {
+            if !model
+                .0
+                .focused()
+                .is_some_and(|id| spatial.dismiss_popup(id))
+            {
                 model.0.clear_selection();
             }
             true
@@ -1502,8 +1585,11 @@ fn interact(
     for event in events {
         // Native raster keyboard capture and window gestures retain priority.
         // Only an explicitly focused Cog receives keys; wheel follows the ray.
-        if shortcuts && interaction.grab.is_none() && interaction.press.held().is_none()
-            && interaction.surface_press.is_none() {
+        if shortcuts
+            && interaction.grab.is_none()
+            && interaction.press.held().is_none()
+            && interaction.surface_press.is_none()
+        {
             use wyndlet_surface::spatial_pointer_wire::{DeltaMode, NavigationKey};
             let modifiers = spatial_drag::modifiers(&keys);
             if modifiers & 14 == 0 {
@@ -1511,11 +1597,22 @@ fn interact(
                     WindowEvent::MouseWheel(e) if e.window == primary => {
                         use bevy::input::mouse::MouseScrollUnit;
                         if let Some(cursor) = interaction.pointer.cursor() {
-                            if let Some(hit) = hit_at(cursor, &model.0, &presentation, camera, &hits) {
-                                let mode = match e.unit { MouseScrollUnit::Line => DeltaMode::Line, MouseScrollUnit::Pixel => DeltaMode::Pixel };
+                            if let Some(hit) =
+                                hit_at(cursor, &model.0, &presentation, camera, &hits)
+                            {
+                                let mode = match e.unit {
+                                    MouseScrollUnit::Line => DeltaMode::Line,
+                                    MouseScrollUnit::Pixel => DeltaMode::Pixel,
+                                };
                                 // Bevy is positive up/right; DOM deltas denote
                                 // content scrolling in the opposite direction.
-                                interaction.spatial_wheel |= spatial.wheel_input(hit, mode, [-e.x, -e.y], cursor.to_array(), modifiers);
+                                interaction.spatial_wheel |= spatial.wheel_input(
+                                    hit,
+                                    mode,
+                                    [-e.x, -e.y],
+                                    cursor.to_array(),
+                                    modifiers,
+                                );
                             }
                         }
                     }
@@ -1551,16 +1648,25 @@ fn interact(
         match action {
             PointerAction::Cancel => {
                 spatial.clear_input();
-                if let Some(hit) = interaction.press.held() { spatial.cancel_pointer(hit); }
+                if let Some(hit) = interaction.press.held() {
+                    spatial.cancel_pointer(hit);
+                }
                 interaction.cancel();
             }
             PointerAction::Move(cursor) => {
-                if interaction.spatial_press_origin.is_some_and(|p|p.distance(cursor)>4.) {
-                    interaction.spatial_press_origin=None;
-                    interaction.spatial_button=None;
+                if interaction
+                    .spatial_press_origin
+                    .is_some_and(|p| p.distance(cursor) > 4.)
+                {
+                    interaction.spatial_press_origin = None;
+                    interaction.spatial_button = None;
                     interaction.press.cancel();
                 }
-                if let Some(hit) = interaction.press.held().filter(|&h| spatial_drag::is_control(h)) {
+                if let Some(hit) = interaction
+                    .press
+                    .held()
+                    .filter(|&h| spatial_drag::is_control(h))
+                {
                     let over = hit_at(cursor, &model.0, &presentation, camera, &hits);
                     spatial.move_pointer(hit, camera, cursor, spatial_drag::modifiers(&keys), over);
                 }
@@ -1571,34 +1677,62 @@ fn interact(
                     && interaction.press.held().is_none()
                     && interaction.surface_press.is_none() =>
             {
-                let over=hit_at(cursor, &model.0, &presentation, camera, &hits);
+                let over = hit_at(cursor, &model.0, &presentation, camera, &hits);
                 // Empty space has no leaf action for the child to dismiss on.
                 // Consume this press rather than starting a background grab.
-                if button==MouseButton::Left && shortcuts && !ctrl
-                    && model.0.focused().is_some_and(|id| over.is_none_or(|h|
-                        h.app==id && matches!(h.part,Part::Body|Part::Surface)) && spatial.dismiss_popup(id)) {
+                if button == MouseButton::Left
+                    && shortcuts
+                    && !ctrl
+                    && model.0.focused().is_some_and(|id| {
+                        over.is_none_or(|h| {
+                            h.app == id && matches!(h.part, Part::Body | Part::Surface)
+                        }) && spatial.dismiss_popup(id)
+                    })
+                {
                     continue;
                 }
                 if let Some(hit) = over {
-                    let modifiers=spatial_drag::modifiers(&keys);
-                    let edges=spatial.mouse_edges_enabled(hit);
-                    if matches!(hit.part, Part::Spatial { .. }) && (button==MouseButton::Left
-                        || (button==MouseButton::Right && edges && shortcuts && modifiers&14==0)) {
+                    let modifiers = spatial_drag::modifiers(&keys);
+                    let edges = spatial.mouse_edges_enabled(hit);
+                    if matches!(hit.part, Part::Spatial { .. })
+                        && (button == MouseButton::Left
+                            || (button == MouseButton::Right
+                                && edges
+                                && shortcuts
+                                && modifiers & 14 == 0))
+                    {
                         if spatial_drag::is_control(hit) {
-                            if hits.iter().find(|(candidate, _, _)| **candidate == hit).is_some_and(|(_, solid, _)| {
-                                spatial.begin_pointer(hit, solid, camera, cursor, modifiers)
-                            }) { interaction.press.arm(hit); }
+                            if hits
+                                .iter()
+                                .find(|(candidate, _, _)| **candidate == hit)
+                                .is_some_and(|(_, solid, _)| {
+                                    spatial.begin_pointer(hit, solid, camera, cursor, modifiers)
+                                })
+                            {
+                                interaction.press.arm(hit);
+                            }
                         } else {
                             use wyndlet_surface::spatial_pointer_wire::MousePhase;
-                            let phase=if button==MouseButton::Left {MousePhase::LeftDown} else {MousePhase::RightDown};
-                            let armed=if edges {
-                                hits.iter().find(|(candidate,_,_)|**candidate==hit).is_some_and(|(_,solid,_)|
-                                    spatial.button_control(hit,solid,camera,cursor,modifiers,phase))
-                            } else {button==MouseButton::Left};
+                            let phase = if button == MouseButton::Left {
+                                MousePhase::LeftDown
+                            } else {
+                                MousePhase::RightDown
+                            };
+                            let armed = if edges {
+                                hits.iter()
+                                    .find(|(candidate, _, _)| **candidate == hit)
+                                    .is_some_and(|(_, solid, _)| {
+                                        spatial.button_control(
+                                            hit, solid, camera, cursor, modifiers, phase,
+                                        )
+                                    })
+                            } else {
+                                button == MouseButton::Left
+                            };
                             if armed {
                                 interaction.press.arm(hit);
-                                interaction.spatial_press_origin=Some(cursor);
-                                interaction.spatial_button=Some(button);
+                                interaction.spatial_press_origin = Some(cursor);
+                                interaction.spatial_button = Some(button);
                             }
                         }
                     } else if button == MouseButton::Left && hit.part.click_action().is_some() {
@@ -1613,8 +1747,9 @@ fn interact(
                         }
                     } else if hit.app.is_native()
                         && hit.part == Part::Surface
-                        && (!shortcuts || (!keys.pressed(KeyCode::AltLeft)
-                        && !keys.pressed(KeyCode::AltRight)))
+                        && (!shortcuts
+                            || (!keys.pressed(KeyCode::AltLeft)
+                                && !keys.pressed(KeyCode::AltRight)))
                     {
                         // Map to the displayed content quad before raising the window.
                         // The press position, not its later focused depth, owns the click.
@@ -1693,34 +1828,79 @@ fn interact(
                     }
                     interaction.grab = None;
                     interaction.guides = Guides::default();
-                } else if interaction.press.held().is_some() && button==interaction.spatial_button.unwrap_or(MouseButton::Left) {
+                } else if interaction.press.held().is_some()
+                    && button == interaction.spatial_button.unwrap_or(MouseButton::Left)
+                {
                     let over = cursor
                         .and_then(|cursor| hit_at(cursor, &model.0, &presentation, camera, &hits));
-                    if let Some(hit) = interaction.press.held().filter(|&h| spatial_drag::is_control(h)) {
+                    if let Some(hit) = interaction
+                        .press
+                        .held()
+                        .filter(|&h| spatial_drag::is_control(h))
+                    {
                         // Captured releases belong to the original control even
                         // outside its bounds or after its scene revision changes.
-                        let finished = spatial.finish_pointer(hit, camera, cursor, spatial_drag::modifiers(&keys), over);
+                        let finished = spatial.finish_pointer(
+                            hit,
+                            camera,
+                            cursor,
+                            spatial_drag::modifiers(&keys),
+                            over,
+                        );
                         interaction.press.cancel();
-                        if finished { model.0.dispatch(hit.app, Action::Focus); model.0.clear_selection(); }
+                        if finished {
+                            model.0.dispatch(hit.app, Action::Focus);
+                            model.0.clear_selection();
+                        }
                     } else if let Some(hit) = interaction.press.release(over) {
-                        if let Part::Spatial { epoch, revision, node } = hit.part {
-                            let origin=interaction.spatial_press_origin.take();
-                            if let Some(cursor)=cursor.filter(|c|origin.is_some_and(|p|p.distance(*c)<=4.)) {
+                        if let Part::Spatial {
+                            epoch,
+                            revision,
+                            node,
+                        } = hit.part
+                        {
+                            let origin = interaction.spatial_press_origin.take();
+                            if let Some(cursor) =
+                                cursor.filter(|c| origin.is_some_and(|p| p.distance(*c) <= 4.))
+                            {
                                 use wyndlet_surface::spatial_pointer_wire::MousePhase;
-                                let edges=spatial.mouse_edges_enabled(hit);
-                                let phase=if button==MouseButton::Left {MousePhase::LeftUp} else {MousePhase::RightUp};
-                                let modifiers=spatial_drag::modifiers(&keys);
-                                let delivered=hits.iter().find(|(candidate,_,_)|**candidate==hit).is_some_and(|(_,solid,_)|
-                                    if edges {spatial.button_control(hit,solid,camera,cursor,modifiers,phase)}
-                                    else {button==MouseButton::Left && spatial.click_control(hit,solid,camera,cursor,modifiers)});
-                                if delivered || (!edges && button==MouseButton::Left && spatial.activate(hit.app, epoch, revision, node)) {
-                                    model.0.dispatch(hit.app, Action::Focus); model.0.clear_selection();
+                                let edges = spatial.mouse_edges_enabled(hit);
+                                let phase = if button == MouseButton::Left {
+                                    MousePhase::LeftUp
+                                } else {
+                                    MousePhase::RightUp
+                                };
+                                let modifiers = spatial_drag::modifiers(&keys);
+                                let delivered = hits
+                                    .iter()
+                                    .find(|(candidate, _, _)| **candidate == hit)
+                                    .is_some_and(|(_, solid, _)| {
+                                        if edges {
+                                            spatial.button_control(
+                                                hit, solid, camera, cursor, modifiers, phase,
+                                            )
+                                        } else {
+                                            button == MouseButton::Left
+                                                && spatial.click_control(
+                                                    hit, solid, camera, cursor, modifiers,
+                                                )
+                                        }
+                                    });
+                                if delivered
+                                    || (!edges
+                                        && button == MouseButton::Left
+                                        && spatial.activate(hit.app, epoch, revision, node))
+                                {
+                                    model.0.dispatch(hit.app, Action::Focus);
+                                    model.0.clear_selection();
                                 }
                             }
-                        } else { activate_control(&mut model.0, hit); }
+                        } else {
+                            activate_control(&mut model.0, hit);
+                        }
                     }
-                    interaction.spatial_button=None;
-                    interaction.spatial_press_origin=None;
+                    interaction.spatial_button = None;
+                    interaction.spatial_press_origin = None;
                 }
             }
             _ => {}
@@ -1751,16 +1931,25 @@ fn interact(
     }
     if !buttons.pressed(interaction.spatial_button.unwrap_or(MouseButton::Left)) {
         interaction.press.cancel();
-        interaction.spatial_press_origin=None;
-        interaction.spatial_button=None;
+        interaction.spatial_press_origin = None;
+        interaction.spatial_button = None;
     }
     interaction.hovered = interaction
         .pointer
         .cursor()
         .and_then(|cursor| hit_at(cursor, &model.0, &presentation, camera, &hits));
     if shortcuts && interaction.press.held().is_none() && interaction.surface_press.is_none() {
-        let hovered=interaction.hovered.and_then(|h|hits.iter().find(|(candidate,_,_)|**candidate==h).map(|(_,solid,_)|(h,solid)));
-        spatial.hover_control(hovered,camera,interaction.pointer.cursor(),spatial_drag::modifiers(&keys));
+        let hovered = interaction.hovered.and_then(|h| {
+            hits.iter()
+                .find(|(candidate, _, _)| **candidate == h)
+                .map(|(_, solid, _)| (h, solid))
+        });
+        spatial.hover_control(
+            hovered,
+            camera,
+            interaction.pointer.cursor(),
+            spatial_drag::modifiers(&keys),
+        );
     }
 }
 

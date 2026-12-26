@@ -38,16 +38,24 @@ struct Envelope {
     payload: String,
 }
 
-fn json_error(e: serde_json::Error) -> io::Error { bad(format!("Session JSON: {e}")) }
+fn json_error(e: serde_json::Error) -> io::Error {
+    bad(format!("Session JSON: {e}"))
+}
 
 fn regular(path: &Path, directory: bool) -> io::Result<()> {
     let meta = fs::symlink_metadata(path)?;
-    if (directory && !meta.is_dir()) || (!directory && !meta.is_file()) || meta.file_type().is_symlink() {
+    if (directory && !meta.is_dir())
+        || (!directory && !meta.is_file())
+        || meta.file_type().is_symlink()
+    {
         return Err(bad("Session must use regular files and a real directory"));
     }
-    #[cfg(windows)] {
+    #[cfg(windows)]
+    {
         use std::os::windows::fs::MetadataExt;
-        if meta.file_attributes() & 0x400 != 0 { return Err(bad("Session reparse point refused")); }
+        if meta.file_attributes() & 0x400 != 0 {
+            return Err(bad("Session reparse point refused"));
+        }
     }
     Ok(())
 }
@@ -67,110 +75,164 @@ fn decode(path: &Path) -> io::Result<Snapshot> {
 }
 
 fn valid_history_kind(original: Kind, candidate: Kind) -> bool {
-    match (original,candidate) {
-        (Kind::Note(_),Kind::Note(p)) => p<=127,
-        (Kind::Gain(_),Kind::Gain(v)) => (-96. ..=12.).contains(&v),
-        (Kind::Balance(_),Kind::Balance(v)) => (-1. ..=1.).contains(&v),
-        (Kind::Zoom(_),Kind::Zoom(v)) => (2f64.powi(-8)..=2f64.powi(24)).contains(&v),
+    match (original, candidate) {
+        (Kind::Note(_), Kind::Note(p)) => p <= 127,
+        (Kind::Gain(_), Kind::Gain(v)) => (-96. ..=12.).contains(&v),
+        (Kind::Balance(_), Kind::Balance(v)) => (-1. ..=1.).contains(&v),
+        (Kind::Zoom(_), Kind::Zoom(v)) => (2f64.powi(-8)..=2f64.powi(24)).contains(&v),
         _ => false,
     }
 }
 
 fn valid_cue_event(candidate: &Event, duration: f64) -> bool {
-    candidate.kind==Kind::Point && candidate.start.is_finite() &&
-        candidate.start>=0. && candidate.start==candidate.end &&
-        candidate.end<=duration && candidate.title.len()<=4096 &&
-        candidate.detail.len()<=4096
+    candidate.kind == Kind::Point
+        && candidate.start.is_finite()
+        && candidate.start >= 0.
+        && candidate.start == candidate.end
+        && candidate.end <= duration
+        && candidate.title.len() <= 4096
+        && candidate.detail.len() <= 4096
 }
 
 // Build an isolated edit projection. A history record is executable state, so
 // validating each record against the same final snapshot is insufficient:
 // the stack must be replayable in its actual pop order.
 fn history_state(browser: &Browser) -> Browser {
-    let mut state=Browser::new(browser.timeline.clone());
-    state.cues=browser.cues;
-    state.local_times=browser.local_times.clone();
-    state.local_values=browser.local_values.clone();
-    state.local_lanes=browser.local_lanes.clone();
-    state.fragment_sources=browser.fragment_sources.clone();
+    let mut state = Browser::new(browser.timeline.clone());
+    state.cues = browser.cues;
+    state.local_times = browser.local_times.clone();
+    state.local_values = browser.local_values.clone();
+    state.local_lanes = browser.local_lanes.clone();
+    state.fragment_sources = browser.fragment_sources.clone();
     state
 }
 
 // History is executable state: validate and simulate every inverse before
 // making it available to Undo/Redo. Group children are applied in reverse
 // order, exactly as Browser::swap_history replays them.
-fn validate_history(change: &Undo, browser: &mut Browser, depth: usize, records: &mut usize) -> io::Result<()> {
-    if depth>MAX_HISTORY_DEPTH { return Err(bad("Session history nesting limit")); }
-    *records=(*records).checked_add(1).ok_or_else(||bad("Session history count overflow"))?;
-    if *records>MAX_HISTORY_RECORDS { return Err(bad("Session history record limit")); }
+fn validate_history(
+    change: &Undo,
+    browser: &mut Browser,
+    depth: usize,
+    records: &mut usize,
+) -> io::Result<()> {
+    if depth > MAX_HISTORY_DEPTH {
+        return Err(bad("Session history nesting limit"));
+    }
+    *records = (*records)
+        .checked_add(1)
+        .ok_or_else(|| bad("Session history count overflow"))?;
+    if *records > MAX_HISTORY_RECORDS {
+        return Err(bad("Session history record limit"));
+    }
     match change {
-        Undo::CueLane(lane,events) => {
-            if Some(*lane)!=browser.cues ||
-                browser.timeline.lanes.get(*lane).is_none() ||
-                events.len()>256 || events.iter().any(|e|!valid_cue_event(e,browser.timeline.duration)) {
+        Undo::CueLane(lane, events) => {
+            if Some(*lane) != browser.cues
+                || browser.timeline.lanes.get(*lane).is_none()
+                || events.len() > 256
+                || events
+                    .iter()
+                    .any(|e| !valid_cue_event(e, browser.timeline.duration))
+            {
                 return Err(bad("Invalid legacy scratch-cue undo state"));
             }
         }
-        Undo::CueEvent(lane,index,event) => {
-            let events=&browser.timeline.lanes.get(*lane)
-                .ok_or_else(||bad("Unknown scratch-cue history lane"))?.events;
-            let valid_index=match event {
-                Some(candidate)=>*index<=events.len() && valid_cue_event(candidate,browser.timeline.duration),
-                None=>(*index).checked_add(1)==Some(events.len()),
+        Undo::CueEvent(lane, index, event) => {
+            let events = &browser
+                .timeline
+                .lanes
+                .get(*lane)
+                .ok_or_else(|| bad("Unknown scratch-cue history lane"))?
+                .events;
+            let valid_index = match event {
+                Some(candidate) => {
+                    *index <= events.len() && valid_cue_event(candidate, browser.timeline.duration)
+                }
+                None => (*index).checked_add(1) == Some(events.len()),
             };
-            if Some(*lane)!=browser.cues || !valid_index {
+            if Some(*lane) != browser.cues || !valid_index {
                 return Err(bad("Invalid scratch-cue history delta order"));
             }
         }
-        Undo::Item(key,times,kind) => {
-            let original=browser.timeline.lanes.get(key.0).and_then(|l|l.events.get(key.1))
-                .ok_or_else(||bad("Unknown session history item"))?.kind;
-            if matches!(original,Kind::Wave(_)) { return Err(bad("Derived waveform cannot appear in edit history")); }
-            if let Some((a,b))=times {
-                if !a.is_finite() || !b.is_finite() || *a<0. || *b<*a ||
-                    *b>browser.timeline.duration+1e-7 {
+        Undo::Item(key, times, kind) => {
+            let original = browser
+                .timeline
+                .lanes
+                .get(key.0)
+                .and_then(|l| l.events.get(key.1))
+                .ok_or_else(|| bad("Unknown session history item"))?
+                .kind;
+            if matches!(original, Kind::Wave(_)) {
+                return Err(bad("Derived waveform cannot appear in edit history"));
+            }
+            if let Some((a, b)) = times {
+                if !a.is_finite()
+                    || !b.is_finite()
+                    || *a < 0.
+                    || *b < *a
+                    || *b > browser.timeline.duration + 1e-7
+                {
                     return Err(bad("Invalid session history timing"));
                 }
             }
-            if let Some(candidate)=kind {
-                if !valid_history_kind(original,*candidate) {
+            if let Some(candidate) = kind {
+                if !valid_history_kind(original, *candidate) {
                     return Err(bad("Invalid session history value"));
                 }
             }
         }
-        Undo::Track(key,lane) => {
-            let original=browser.timeline.lanes.get(key.0).and_then(|l|l.events.get(key.1))
-                .ok_or_else(||bad("Unknown session history track item"))?.kind;
-            if matches!(original,Kind::Wave(_)) { return Err(bad("Derived waveform cannot appear in edit history")); }
-            if let Some(destination)=lane {
-                if !browser.compatible_lane(*key,*destination) {
+        Undo::Track(key, lane) => {
+            let original = browser
+                .timeline
+                .lanes
+                .get(key.0)
+                .and_then(|l| l.events.get(key.1))
+                .ok_or_else(|| bad("Unknown session history track item"))?
+                .kind;
+            if matches!(original, Kind::Wave(_)) {
+                return Err(bad("Derived waveform cannot appear in edit history"));
+            }
+            if let Some(destination) = lane {
+                if !browser.compatible_lane(*key, *destination) {
                     return Err(bad("Invalid session history destination"));
                 }
             }
         }
         Undo::Group(changes) => {
-            if changes.is_empty() || changes.len()>MAX_HISTORY_RECORDS {
+            if changes.is_empty() || changes.len() > MAX_HISTORY_RECORDS {
                 return Err(bad("Invalid session history group"));
             }
             for child in changes.iter().rev() {
-                validate_history(child,browser,depth+1,records)?;
+                validate_history(child, browser, depth + 1, records)?;
             }
             return Ok(());
         }
     }
-    let _inverse=browser.swap_history(change.clone());
+    let _inverse = browser.swap_history(change.clone());
     Ok(())
 }
 
 impl Snapshot {
     fn capture(browser: &Browser, source: String, sequence: u64) -> Self {
         Self {
-            schema: SCHEMA.into(), source, sequence,
-            fragments: browser.fragment_sources.iter().map(|(&k,&v)|(k,v)).collect(),
-            times: browser.local_times.iter().map(|(&k,&v)|(k,v)).collect(),
-            values: browser.local_values.iter().map(|(&k,&v)|(k,v)).collect(),
-            lanes: browser.local_lanes.iter().map(|(&k,&v)|(k,v)).collect(),
-            cues: browser.cues.map(|l| browser.timeline.lanes[l].events.iter().map(|e|e.start).collect()),
+            schema: SCHEMA.into(),
+            source,
+            sequence,
+            fragments: browser
+                .fragment_sources
+                .iter()
+                .map(|(&k, &v)| (k, v))
+                .collect(),
+            times: browser.local_times.iter().map(|(&k, &v)| (k, v)).collect(),
+            values: browser.local_values.iter().map(|(&k, &v)| (k, v)).collect(),
+            lanes: browser.local_lanes.iter().map(|(&k, &v)| (k, v)).collect(),
+            cues: browser.cues.map(|l| {
+                browser.timeline.lanes[l]
+                    .events
+                    .iter()
+                    .map(|e| e.start)
+                    .collect()
+            }),
             undo: browser.undo.clone(),
             redo: browser.redo.clone(),
         }
@@ -180,85 +242,133 @@ impl Snapshot {
     // projection is the authority: the sidecar cannot supply arbitrary events,
     // media paths, lane roles, or executable project data.
     fn restore(self, browser: &mut Browser) -> io::Result<()> {
-        if self.schema!=SCHEMA_V1 && self.schema!=SCHEMA_V2 {
+        if self.schema != SCHEMA_V1 && self.schema != SCHEMA_V2 {
             return Err(bad("Unsupported session schema"));
         }
         let duration = browser.timeline.duration;
-        let base: Vec<usize> = browser.timeline.lanes.iter().map(|l|l.events.len()).collect();
+        let base: Vec<usize> = browser
+            .timeline
+            .lanes
+            .iter()
+            .map(|l| l.events.len())
+            .collect();
         let count: usize = base.iter().sum();
         let cue_count = self.cues.as_ref().map_or(0, Vec::len);
-        if self.fragments.len() > MAX_FRAGMENTS || cue_count > 256 ||
-            count.saturating_add(self.fragments.len()).saturating_add(cue_count) > MAX_EVENTS ||
-            self.times.len() > MAX_EVENTS || self.values.len() > MAX_EVENTS || self.lanes.len() > MAX_EVENTS {
+        if self.fragments.len() > MAX_FRAGMENTS
+            || cue_count > 256
+            || count
+                .saturating_add(self.fragments.len())
+                .saturating_add(cue_count)
+                > MAX_EVENTS
+            || self.times.len() > MAX_EVENTS
+            || self.values.len() > MAX_EVENTS
+            || self.lanes.len() > MAX_EVENTS
+        {
             return Err(bad("Session event budget exceeded"));
         }
         for (key, root) in self.fragments {
-            let (l,i) = key;
-            if root.0 != l || base.get(l).is_none_or(|&n|root.1 >= n) ||
-                i != browser.timeline.lanes[l].events.len() || !browser.media_clip(root) {
+            let (l, i) = key;
+            if root.0 != l
+                || base.get(l).is_none_or(|&n| root.1 >= n)
+                || i != browser.timeline.lanes[l].events.len()
+                || !browser.media_clip(root)
+            {
                 return Err(bad("Invalid session fragment lineage"));
             }
             let copy = browser.timeline.lanes[l].events[root.1].clone();
-            if copy.end <= copy.start { return Err(bad("Invalid fragment source duration")); }
+            if copy.end <= copy.start {
+                return Err(bad("Invalid fragment source duration"));
+            }
             browser.timeline.lanes[l].events.push(copy);
-            browser.fragment_sources.insert(key,root);
+            browser.fragment_sources.insert(key, root);
         }
         let get_event = |key: ItemKey, timeline: &Timeline| -> io::Result<Kind> {
-            let e = timeline.lanes.get(key.0).and_then(|l|l.events.get(key.1)).ok_or_else(||bad("Unknown session event"))?;
+            let e = timeline
+                .lanes
+                .get(key.0)
+                .and_then(|l| l.events.get(key.1))
+                .ok_or_else(|| bad("Unknown session event"))?;
             Ok(e.kind)
         };
-        for (key,(a,b)) in self.times {
-            if matches!(get_event(key,&browser.timeline)?,Kind::Wave(_)) ||
-                !a.is_finite() || !b.is_finite() || a < 0. || b < a || b > duration+1e-7 ||
-                browser.local_times.insert(key,(a,b)).is_some() {
+        for (key, (a, b)) in self.times {
+            if matches!(get_event(key, &browser.timeline)?, Kind::Wave(_))
+                || !a.is_finite()
+                || !b.is_finite()
+                || a < 0.
+                || b < a
+                || b > duration + 1e-7
+                || browser.local_times.insert(key, (a, b)).is_some()
+            {
                 return Err(bad("Invalid session timing override"));
             }
         }
-        if browser.fragment_sources.keys().any(|k|!browser.local_times.contains_key(k)) {
+        if browser
+            .fragment_sources
+            .keys()
+            .any(|k| !browser.local_times.contains_key(k))
+        {
             return Err(bad("Fragment lacks timing projection"));
         }
-        for (key,kind) in self.values {
-            let original = get_event(key,&browser.timeline)?;
-            let valid = match (original,kind) {
-                (Kind::Note(_),Kind::Note(p)) => p<=127,
-                (Kind::Gain(_),Kind::Gain(v)) => (-96. ..=12.).contains(&v),
-                (Kind::Balance(_),Kind::Balance(v)) => (-1. ..=1.).contains(&v),
-                (Kind::Zoom(_),Kind::Zoom(v)) => (2f64.powi(-8)..=2f64.powi(24)).contains(&v),
+        for (key, kind) in self.values {
+            let original = get_event(key, &browser.timeline)?;
+            let valid = match (original, kind) {
+                (Kind::Note(_), Kind::Note(p)) => p <= 127,
+                (Kind::Gain(_), Kind::Gain(v)) => (-96. ..=12.).contains(&v),
+                (Kind::Balance(_), Kind::Balance(v)) => (-1. ..=1.).contains(&v),
+                (Kind::Zoom(_), Kind::Zoom(v)) => (2f64.powi(-8)..=2f64.powi(24)).contains(&v),
                 _ => false,
             };
-            if !valid || browser.local_values.insert(key,kind).is_some() { return Err(bad("Invalid session value override")); }
+            if !valid || browser.local_values.insert(key, kind).is_some() {
+                return Err(bad("Invalid session value override"));
+            }
         }
-        for (key,lane) in self.lanes {
-            get_event(key,&browser.timeline)?;
-            if !browser.compatible_lane(key,lane) || browser.local_lanes.insert(key,lane).is_some() {
+        for (key, lane) in self.lanes {
+            get_event(key, &browser.timeline)?;
+            if !browser.compatible_lane(key, lane)
+                || browser.local_lanes.insert(key, lane).is_some()
+            {
                 return Err(bad("Invalid session track override"));
             }
         }
         if let Some(cues) = self.cues {
-            if browser.timeline.lanes.len() >= MAX_LANES { return Err(bad("Session lane budget exceeded")); }
+            if browser.timeline.lanes.len() >= MAX_LANES {
+                return Err(bad("Session lane budget exceeded"));
+            }
             let mut events = Vec::new();
             for at in cues {
-                if !at.is_finite() || at < 0. || at > duration { return Err(bad("Invalid scratch cue time")); }
-                events.push(event(at,at,"Cue",format!("Local cue {at:.6}s"),Kind::Point));
+                if !at.is_finite() || at < 0. || at > duration {
+                    return Err(bad("Invalid scratch cue time"));
+                }
+                events.push(event(
+                    at,
+                    at,
+                    "Cue",
+                    format!("Local cue {at:.6}s"),
+                    Kind::Point,
+                ));
             }
             browser.cues = Some(browser.timeline.lanes.len());
             // Keep insertion order: scratch cue indices are not sorted by time.
-            browser.timeline.lanes.push(Lane {title:"Scratch cues".into(),events,role:TrackRole::Fixed});
+            browser.timeline.lanes.push(Lane {
+                title: "Scratch cues".into(),
+                events,
+                role: TrackRole::Fixed,
+            });
         }
-        if self.undo.len()>MAX_HISTORY || self.redo.len()>MAX_HISTORY {
+        if self.undo.len() > MAX_HISTORY || self.redo.len() > MAX_HISTORY {
             return Err(bad("Session undo/redo history limit"));
         }
-        let mut records=0;
-        let mut undo_state=history_state(browser);
+        let mut records = 0;
+        let mut undo_state = history_state(browser);
         for change in self.undo.iter().rev() {
-            validate_history(change,&mut undo_state,0,&mut records)?;
+            validate_history(change, &mut undo_state, 0, &mut records)?;
         }
-        let mut redo_state=history_state(browser);
+        let mut redo_state = history_state(browser);
         for change in self.redo.iter().rev() {
-            validate_history(change,&mut redo_state,0,&mut records)?;
+            validate_history(change, &mut redo_state, 0, &mut records)?;
         }
-        browser.undo=self.undo;
-        browser.redo=self.redo;
+        browser.undo = self.undo;
+        browser.redo = self.redo;
         Ok(())
     }
 }
@@ -273,103 +383,157 @@ pub(super) struct Session {
 
 impl Session {
     pub(super) fn open(path: &Path, adapter: &str, browser: &mut Browser) -> io::Result<Self> {
-        let source = fingerprint(adapter,&browser.timeline)?;
+        let source = fingerprint(adapter, &browser.timeline)?;
         match fs::create_dir(path) {
-            Ok(()) => {},
-            Err(e) if e.kind()==io::ErrorKind::AlreadyExists => {},
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e),
         }
-        regular(path,true)?;
+        regular(path, true)?;
         let directory = path.canonicalize()?;
         // Refuse an arbitrary existing populated directory. Known temporary
         // snapshot names can remain after a crash; never delete foreign files.
         for entry in fs::read_dir(&directory)? {
             let name = entry?.file_name();
-            let name = name.to_str().ok_or_else(||bad("Unexpected session directory entry"))?;
-            if name!="session.lock" && !SLOTS.contains(&name) && !name.starts_with(".snapshot-") {
+            let name = name
+                .to_str()
+                .ok_or_else(|| bad("Unexpected session directory entry"))?;
+            if name != "session.lock" && !SLOTS.contains(&name) && !name.starts_with(".snapshot-") {
                 return Err(bad("Session directory contains unrelated files"));
             }
         }
         let lock_path = directory.join("session.lock");
-        match regular(&lock_path,false) {
-            Ok(())=>{}, Err(e) if e.kind()==io::ErrorKind::NotFound=>{}, Err(e)=>return Err(e),
+        match regular(&lock_path, false) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
         }
-        let lock = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(lock_path)?;
-        lock.try_lock().map_err(|e|bad(format!("Session is already open or cannot be locked: {e:?}")))?;
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(lock_path)?;
+        lock.try_lock().map_err(|e| {
+            bad(format!(
+                "Session is already open or cannot be locked: {e:?}"
+            ))
+        })?;
         let mut snapshots = Vec::new();
         let mut present = false;
         for slot in SLOTS {
-            let path=directory.join(slot);
-            match regular(&path,false) {
-                Err(e) if e.kind()==io::ErrorKind::NotFound=>continue,
-                Err(e)=>return Err(e),
-                Ok(())=>present=true,
+            let path = directory.join(slot);
+            match regular(&path, false) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+                Ok(()) => present = true,
             }
             match decode(&path) {
-                Ok(snapshot)=>{
-                    if (snapshot.schema!=SCHEMA_V1 && snapshot.schema!=SCHEMA_V2) ||
-                        snapshot.source!=source || snapshot.sequence==0 {
-                        eprintln!("Ignoring incompatible session slot {slot}: schema or source projection changed");
+                Ok(snapshot) => {
+                    if (snapshot.schema != SCHEMA_V1 && snapshot.schema != SCHEMA_V2)
+                        || snapshot.source != source
+                        || snapshot.sequence == 0
+                    {
+                        eprintln!(
+                            "Ignoring incompatible session slot {slot}: schema or source projection changed"
+                        );
                         continue;
                     }
                     snapshots.push(snapshot);
-                },
-                Err(e)=>eprintln!("Ignoring damaged session slot {slot}: {e}"),
+                }
+                Err(e) => eprintln!("Ignoring damaged session slot {slot}: {e}"),
             }
         }
-        snapshots.sort_by_key(|snapshot|std::cmp::Reverse(snapshot.sequence));
-        let mut sequence=0;
-        let mut saved_generation=None;
-        let mut restored=false;
+        snapshots.sort_by_key(|snapshot| std::cmp::Reverse(snapshot.sequence));
+        let mut sequence = 0;
+        let mut saved_generation = None;
+        let mut restored = false;
         for snapshot in snapshots {
-            let candidate_sequence=snapshot.sequence;
-            let candidate_schema=snapshot.schema.clone();
+            let candidate_sequence = snapshot.sequence;
+            let candidate_schema = snapshot.schema.clone();
             // A checksum-valid snapshot can still contain an invalid projection
             // or executable Undo/Redo record. Restore into an isolated browser so
             // a rejected newest slot cannot poison fallback to the prior slot.
-            let mut candidate=Browser::new(browser.timeline.clone());
+            let mut candidate = Browser::new(browser.timeline.clone());
             match snapshot.restore(&mut candidate) {
-                Ok(())=>{
-                    *browser=candidate;
-                    sequence=candidate_sequence;
+                Ok(()) => {
+                    *browser = candidate;
+                    sequence = candidate_sequence;
                     // Force a v1 checkpoint to be rewritten as v2 on the next
                     // save, while retaining the previous slot until publication.
-                    saved_generation=if candidate_schema==SCHEMA_V1 {None}else{Some(browser.edit_generation)};
-                    restored=true;
+                    saved_generation = if candidate_schema == SCHEMA_V1 {
+                        None
+                    } else {
+                        Some(browser.edit_generation)
+                    };
+                    restored = true;
                     break;
-                },
-                Err(error)=>eprintln!("Ignoring invalid session snapshot at sequence {candidate_sequence}: {error}"),
+                }
+                Err(error) => eprintln!(
+                    "Ignoring invalid session snapshot at sequence {candidate_sequence}: {error}"
+                ),
             }
         }
-        if !restored && present { return Err(bad("No valid session recovery snapshot")); }
-        Ok(Self {directory,_lock:lock,source,sequence,saved_generation})
+        if !restored && present {
+            return Err(bad("No valid session recovery snapshot"));
+        }
+        Ok(Self {
+            directory,
+            _lock: lock,
+            source,
+            sequence,
+            saved_generation,
+        })
     }
 
-    pub(super) fn save(&mut self,browser:&Browser)->io::Result<()> {
-        if self.saved_generation==Some(browser.edit_generation) {return Ok(());}
-        let sequence=self.sequence.checked_add(1).ok_or_else(||bad("Session sequence exhausted"))?;
-        let snapshot=Snapshot::capture(browser,self.source.clone(),sequence);
-        let payload=serde_json::to_string(&snapshot).map_err(json_error)?;
-        let envelope=Envelope {checksum:blake3::hash(payload.as_bytes()).to_hex().to_string(),payload};
-        let bytes=serde_json::to_vec(&envelope).map_err(json_error)?;
-        if bytes.len() as u64>MAX_BYTES {return Err(bad("Session snapshot exceeds size limit"));}
-        let slot=self.directory.join(SLOTS[(sequence%2) as usize]);
-        match regular(&slot,false) {
-            Ok(())=>{},Err(e) if e.kind()==io::ErrorKind::NotFound=>{},Err(e)=>return Err(e),
+    pub(super) fn save(&mut self, browser: &Browser) -> io::Result<()> {
+        if self.saved_generation == Some(browser.edit_generation) {
+            return Ok(());
+        }
+        let sequence = self
+            .sequence
+            .checked_add(1)
+            .ok_or_else(|| bad("Session sequence exhausted"))?;
+        let snapshot = Snapshot::capture(browser, self.source.clone(), sequence);
+        let payload = serde_json::to_string(&snapshot).map_err(json_error)?;
+        let envelope = Envelope {
+            checksum: blake3::hash(payload.as_bytes()).to_hex().to_string(),
+            payload,
+        };
+        let bytes = serde_json::to_vec(&envelope).map_err(json_error)?;
+        if bytes.len() as u64 > MAX_BYTES {
+            return Err(bad("Session snapshot exceeds size limit"));
+        }
+        let slot = self.directory.join(SLOTS[(sequence % 2) as usize]);
+        match regular(&slot, false) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
         }
         // No truncation of existing files, even if a previous crash left a
         // temporary file. Alternate slots preserve the previous checkpoint.
-        let mut temporary=None;
+        let mut temporary = None;
         for attempt in 0..64 {
-            let path=self.directory.join(format!(".snapshot-{}-{sequence}-{attempt}",std::process::id()));
-            match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(file)=>{temporary=Some((path,file));break;},
-                Err(e) if e.kind()==io::ErrorKind::AlreadyExists=>{},
-                Err(e)=>return Err(e),
+            let path = self.directory.join(format!(
+                ".snapshot-{}-{sequence}-{attempt}",
+                std::process::id()
+            ));
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(file) => {
+                    temporary = Some((path, file));
+                    break;
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
             }
         }
-        let (path,mut file)=temporary.ok_or_else(||bad("No available session temporary file"))?;
-        let result=(|| {
+        let (path, mut file) =
+            temporary.ok_or_else(|| bad("No available session temporary file"))?;
+        let result = (|| {
             file.write_all(&bytes)?;
             file.sync_all()?;
             // Test-only failpoint: terminate a real child process after the
@@ -379,12 +543,19 @@ impl Session {
                 std::process::exit(86);
             }
             drop(file);
-            fs::rename(&path,&slot)?;
-            #[cfg(unix)] {fs::File::open(&self.directory)?.sync_all()?;}
-            Ok::<(),io::Error>(())})();
-        if let Err(error)=result {let _=fs::remove_file(&path);return Err(error);}
-        self.sequence=sequence;
-        self.saved_generation=Some(browser.edit_generation);
+            fs::rename(&path, &slot)?;
+            #[cfg(unix)]
+            {
+                fs::File::open(&self.directory)?.sync_all()?;
+            }
+            Ok::<(), io::Error>(())
+        })();
+        if let Err(error) = result {
+            let _ = fs::remove_file(&path);
+            return Err(error);
+        }
+        self.sequence = sequence;
+        self.saved_generation = Some(browser.edit_generation);
         Ok(())
     }
 }
@@ -392,127 +563,177 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn fresh()->Browser {
-        let mut t=Timeline::new("Session".into(),"Seconds".into(),10.).unwrap();
-        t.typed_lane("Video",vec![event(1.,7.,"Clip","Source",Kind::Block)],TrackRole::Video).unwrap();
-        t.typed_lane("Video B",vec![],TrackRole::Video).unwrap();
-        t.typed_lane("MIDI",vec![event(1.,2.,"Note","Source",Kind::Note(60))],TrackRole::Midi).unwrap();
+    fn fresh() -> Browser {
+        let mut t = Timeline::new("Session".into(), "Seconds".into(), 10.).unwrap();
+        t.typed_lane(
+            "Video",
+            vec![event(1., 7., "Clip", "Source", Kind::Block)],
+            TrackRole::Video,
+        )
+        .unwrap();
+        t.typed_lane("Video B", vec![], TrackRole::Video).unwrap();
+        t.typed_lane(
+            "MIDI",
+            vec![event(1., 2., "Note", "Source", Kind::Note(60))],
+            TrackRole::Midi,
+        )
+        .unwrap();
         Browser::new(t)
     }
     #[test]
     fn restores_committed_fragments_values_cues_and_previous_slot() {
-        let root=std::env::temp_dir().join(format!("wyndlet-session-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-        let mut b=fresh();
-        let mut s=Session::open(&root,"test",&mut b).unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "wyndlet-session-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut b = fresh();
+        let mut s = Session::open(&root, "test", &mut b).unwrap();
         s.save(&b).unwrap(); // empty baseline
-        assert!(Session::open(&root,"test",&mut fresh()).is_err());
-        b.selected=Some(Select::Event(0,0));b.range=Some((3.,5.));b.split_selected();
-        b.local_lanes.insert((0,1),1);b.local_values.insert((2,0),Kind::Note(64));
+        assert!(Session::open(&root, "test", &mut fresh()).is_err());
+        b.selected = Some(Select::Event(0, 0));
+        b.range = Some((3., 5.));
+        b.split_selected();
+        b.local_lanes.insert((0, 1), 1);
+        b.local_values.insert((2, 0), Kind::Note(64));
         b.activate(9);
         s.save(&b).unwrap();
-        let saved=s.sequence;
-        b.undo_edit();s.save(&b).unwrap();
-        let latest=root.join(SLOTS[(s.sequence%2) as usize]);
+        let saved = s.sequence;
+        b.undo_edit();
+        s.save(&b).unwrap();
+        let latest = root.join(SLOTS[(s.sequence % 2) as usize]);
         drop(s);
-        fs::write(latest,b"damaged").unwrap();
-        let mut reopened=fresh();
-        let recovered=Session::open(&root,"test",&mut reopened).unwrap();
-        assert_eq!(recovered.sequence,saved);
-        assert_eq!(reopened.event_times((0,0)),(1.,3.));
-        assert_eq!(reopened.event_times((0,1)),(3.,7.));
-        assert_eq!(reopened.event_lane((0,1)),1);
-        assert_eq!(reopened.event_kind((2,0)),Kind::Note(64));
-        assert_eq!(reopened.timeline.lanes[reopened.cues.unwrap()].events.len(),1);
-        assert_eq!(reopened.undo.len(),2);assert!(reopened.redo.is_empty());
+        fs::write(latest, b"damaged").unwrap();
+        let mut reopened = fresh();
+        let recovered = Session::open(&root, "test", &mut reopened).unwrap();
+        assert_eq!(recovered.sequence, saved);
+        assert_eq!(reopened.event_times((0, 0)), (1., 3.));
+        assert_eq!(reopened.event_times((0, 1)), (3., 7.));
+        assert_eq!(reopened.event_lane((0, 1)), 1);
+        assert_eq!(reopened.event_kind((2, 0)), Kind::Note(64));
+        assert_eq!(
+            reopened.timeline.lanes[reopened.cues.unwrap()].events.len(),
+            1
+        );
+        assert_eq!(reopened.undo.len(), 2);
+        assert!(reopened.redo.is_empty());
         reopened.undo_edit();
-        assert!(reopened.timeline.lanes[reopened.cues.unwrap()].events.is_empty());
+        assert!(
+            reopened.timeline.lanes[reopened.cues.unwrap()]
+                .events
+                .is_empty()
+        );
         reopened.redo_edit();
-        assert_eq!(reopened.timeline.lanes[reopened.cues.unwrap()].events.len(),1);
-        reopened.undo_edit();reopened.undo_edit();
-        assert!(!reopened.event_visible((0,1)));
+        assert_eq!(
+            reopened.timeline.lanes[reopened.cues.unwrap()].events.len(),
+            1
+        );
+        reopened.undo_edit();
+        reopened.undo_edit();
+        assert!(!reopened.event_visible((0, 1)));
         reopened.redo_edit();
-        assert!(reopened.event_visible((0,1)));
+        assert!(reopened.event_visible((0, 1)));
         reopened.scene(1).validate().unwrap();
         drop(recovered);
-        assert!(Session::open(&root,"different adapter",&mut fresh()).is_err());
+        assert!(Session::open(&root, "different adapter", &mut fresh()).is_err());
         fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn persists_redo_after_restart_and_restores_fragment_visibility() {
-        let root=std::env::temp_dir().join(format!("wyndlet-history-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-        let mut b=fresh();
-        let mut session=Session::open(&root,"test",&mut b).unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "wyndlet-history-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut b = fresh();
+        let mut session = Session::open(&root, "test", &mut b).unwrap();
         session.save(&b).unwrap();
-        b.selected=Some(Select::Event(0,0));b.range=Some((3.,5.));b.split_selected();
+        b.selected = Some(Select::Event(0, 0));
+        b.range = Some((3., 5.));
+        b.split_selected();
         session.save(&b).unwrap();
-        b.undo_edit();session.save(&b).unwrap();
+        b.undo_edit();
+        session.save(&b).unwrap();
         drop(session);
-        let mut reopened=fresh();
-        let recovered=Session::open(&root,"test",&mut reopened).unwrap();
+        let mut reopened = fresh();
+        let recovered = Session::open(&root, "test", &mut reopened).unwrap();
         assert!(reopened.undo.is_empty());
-        assert_eq!(reopened.redo.len(),1);
-        assert!(!reopened.event_visible((0,1)));
+        assert_eq!(reopened.redo.len(), 1);
+        assert!(!reopened.event_visible((0, 1)));
         reopened.redo_edit();
-        assert!(reopened.event_visible((0,1)));
+        assert!(reopened.event_visible((0, 1)));
         reopened.undo_edit();
-        assert!(!reopened.event_visible((0,1)));
+        assert!(!reopened.event_visible((0, 1)));
         drop(recovered);
         fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn rejects_history_that_references_unknown_items() {
-        let mut browser=fresh();
-        let mut snapshot=Snapshot::capture(&browser,"test".into(),1);
-        snapshot.undo.push(Undo::Item((99,0),None,None));
+        let mut browser = fresh();
+        let mut snapshot = Snapshot::capture(&browser, "test".into(), 1);
+        snapshot.undo.push(Undo::Item((99, 0), None, None));
         assert!(snapshot.restore(&mut browser).is_err());
     }
 
     #[test]
     fn persists_track_undo_and_redo_across_restart() {
-        let root=std::env::temp_dir().join(format!("wyndlet-track-history-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-        let mut browser=fresh();
-        let mut session=Session::open(&root,"test",&mut browser).unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "wyndlet-track-history-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut browser = fresh();
+        let mut session = Session::open(&root, "test", &mut browser).unwrap();
         session.save(&browser).unwrap();
-        browser.local_lanes.insert((0,0),1);
-        browser.push_undo(Undo::Track((0,0),None));
+        browser.local_lanes.insert((0, 0), 1);
+        browser.push_undo(Undo::Track((0, 0), None));
         session.save(&browser).unwrap();
         drop(session);
 
-        let mut reopened=fresh();
-        let recovered=Session::open(&root,"test",&mut reopened).unwrap();
-        assert_eq!(reopened.event_lane((0,0)),1);
-        assert_eq!(reopened.undo.len(),1);
+        let mut reopened = fresh();
+        let recovered = Session::open(&root, "test", &mut reopened).unwrap();
+        assert_eq!(reopened.event_lane((0, 0)), 1);
+        assert_eq!(reopened.undo.len(), 1);
         reopened.undo_edit();
-        assert_eq!(reopened.event_lane((0,0)),0);
+        assert_eq!(reopened.event_lane((0, 0)), 0);
         reopened.redo_edit();
-        assert_eq!(reopened.event_lane((0,0)),1);
+        assert_eq!(reopened.event_lane((0, 0)), 1);
         drop(recovered);
         fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn rejects_incompatible_track_history_destinations() {
-        let mut browser=fresh();
-        let mut snapshot=Snapshot::capture(&browser,"test".into(),1);
+        let mut browser = fresh();
+        let mut snapshot = Snapshot::capture(&browser, "test".into(), 1);
         // The video clip cannot be moved to the MIDI lane.
-        snapshot.undo.push(Undo::Track((0,0),Some(2)));
+        snapshot.undo.push(Undo::Track((0, 0), Some(2)));
         assert!(snapshot.restore(&mut browser).is_err());
     }
 
     #[test]
     fn rejects_oversized_and_deep_history_before_replay() {
-        let mut oversized=fresh();
-        let mut snapshot=Snapshot::capture(&oversized,"test".into(),1);
-        snapshot.undo=vec![Undo::Item((0,0),None,None);MAX_HISTORY+1];
+        let mut oversized = fresh();
+        let mut snapshot = Snapshot::capture(&oversized, "test".into(), 1);
+        snapshot.undo = vec![Undo::Item((0, 0), None, None); MAX_HISTORY + 1];
         assert!(snapshot.restore(&mut oversized).is_err());
 
-        let mut deeply_nested=fresh();
-        let mut snapshot=Snapshot::capture(&deeply_nested,"test".into(),1);
-        let mut change=Undo::Item((0,0),None,None);
+        let mut deeply_nested = fresh();
+        let mut snapshot = Snapshot::capture(&deeply_nested, "test".into(), 1);
+        let mut change = Undo::Item((0, 0), None, None);
         for _ in 0..=MAX_HISTORY_DEPTH {
-            change=Undo::Group(vec![change]);
+            change = Undo::Group(vec![change]);
         }
         snapshot.undo.push(change);
         assert!(snapshot.restore(&mut deeply_nested).is_err());
@@ -520,32 +741,39 @@ mod tests {
 
     #[test]
     fn falls_back_when_newest_checksum_valid_snapshot_has_invalid_history() {
-        let root=std::env::temp_dir().join(format!("wyndlet-semantic-fallback-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-        let mut browser=fresh();
-        let mut session=Session::open(&root,"test",&mut browser).unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "wyndlet-semantic-fallback-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut browser = fresh();
+        let mut session = Session::open(&root, "test", &mut browser).unwrap();
         session.save(&browser).unwrap(); // valid sequence 1 remains as fallback
 
-        browser.selected=Some(Select::Event(0,0));
-        browser.range=Some((3.,5.));
+        browser.selected = Some(Select::Event(0, 0));
+        browser.range = Some((3., 5.));
         browser.split_selected();
-        let mut invalid=Snapshot::capture(&browser,session.source.clone(),2);
+        let mut invalid = Snapshot::capture(&browser, session.source.clone(), 2);
         // This slot has a valid envelope/checksum and committed fragment state,
         // but the history references an item outside the source projection.
-        invalid.undo.push(Undo::Item((99,0),None,None));
-        let payload=serde_json::to_string(&invalid).unwrap();
-        let envelope=Envelope {
-            checksum:blake3::hash(payload.as_bytes()).to_hex().to_string(),
+        invalid.undo.push(Undo::Item((99, 0), None, None));
+        let payload = serde_json::to_string(&invalid).unwrap();
+        let envelope = Envelope {
+            checksum: blake3::hash(payload.as_bytes()).to_hex().to_string(),
             payload,
         };
-        let bytes=serde_json::to_vec(&envelope).unwrap();
-        fs::write(root.join(SLOTS[(invalid.sequence%2) as usize]),bytes).unwrap();
+        let bytes = serde_json::to_vec(&envelope).unwrap();
+        fs::write(root.join(SLOTS[(invalid.sequence % 2) as usize]), bytes).unwrap();
         drop(session);
 
-        let mut reopened=fresh();
-        let recovered=Session::open(&root,"test",&mut reopened).unwrap();
-        assert_eq!(recovered.sequence,1);
-        assert_eq!(reopened.timeline.lanes[0].events.len(),1);
-        assert_eq!(reopened.event_times((0,0)),(1.,7.));
+        let mut reopened = fresh();
+        let recovered = Session::open(&root, "test", &mut reopened).unwrap();
+        assert_eq!(recovered.sequence, 1);
+        assert_eq!(reopened.timeline.lanes[0].events.len(), 1);
+        assert_eq!(reopened.event_times((0, 0)), (1., 7.));
         assert!(reopened.local_times.is_empty());
         assert!(reopened.undo.is_empty() && reopened.redo.is_empty());
         drop(recovered);
@@ -554,193 +782,266 @@ mod tests {
 
     #[test]
     fn persists_grouped_edit_undo_and_redo_across_restart() {
-        let root=std::env::temp_dir().join(format!("wyndlet-group-history-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-        let mut timeline=Timeline::new("Grouped session".into(),"Seconds".into(),10.).unwrap();
-        timeline.typed_lane("Video",vec![
-            event(1.,2.,"A","Source",Kind::Block),
-            event(3.,4.,"B","Source",Kind::Block),
-        ],TrackRole::Video).unwrap();
-        timeline.typed_lane("Video B",vec![],TrackRole::Video).unwrap();
-        let source=timeline.clone();
-        let mut browser=Browser::new(timeline);
-        let mut writer=Session::open(&root,"test",&mut browser).unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "wyndlet-group-history-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut timeline = Timeline::new("Grouped session".into(), "Seconds".into(), 10.).unwrap();
+        timeline
+            .typed_lane(
+                "Video",
+                vec![
+                    event(1., 2., "A", "Source", Kind::Block),
+                    event(3., 4., "B", "Source", Kind::Block),
+                ],
+                TrackRole::Video,
+            )
+            .unwrap();
+        timeline
+            .typed_lane("Video B", vec![], TrackRole::Video)
+            .unwrap();
+        let source = timeline.clone();
+        let mut browser = Browser::new(timeline);
+        let mut writer = Session::open(&root, "test", &mut browser).unwrap();
         writer.save(&browser).unwrap();
 
-        browser.group_before=BTreeMap::from([((0,0),(1.,2.)),((0,1),(3.,4.))]);
-        browser.group_delta=1.;
-        browser.group_lanes=BTreeMap::from([((0,0),0),((0,1),0)]);
-        browser.item_drag=Some(ItemDrag {
-            target:MOVE_ITEM,key:(0,0),before:(1.,2.),preview:(2.,3.),
-            press:0.,resume:false,before_kind:Kind::Block,preview_kind:Kind::Block,
-            press_y:0.,before_lane:0,preview_lane:0,cross_track:false,valid_destination:true,
+        browser.group_before = BTreeMap::from([((0, 0), (1., 2.)), ((0, 1), (3., 4.))]);
+        browser.group_delta = 1.;
+        browser.group_lanes = BTreeMap::from([((0, 0), 0), ((0, 1), 0)]);
+        browser.item_drag = Some(ItemDrag {
+            target: MOVE_ITEM,
+            key: (0, 0),
+            before: (1., 2.),
+            preview: (2., 3.),
+            press: 0.,
+            resume: false,
+            before_kind: Kind::Block,
+            preview_kind: Kind::Block,
+            press_y: 0.,
+            before_lane: 0,
+            preview_lane: 0,
+            cross_track: false,
+            valid_destination: true,
         });
-        browser.finish_item_drag(false,false);
+        browser.finish_item_drag(false, false);
         assert!(matches!(browser.undo.first(),Some(Undo::Group(changes)) if changes.len()==2));
-        assert_eq!(browser.event_times((0,0)),(2.,3.));
-        assert_eq!(browser.event_times((0,1)),(4.,5.));
+        assert_eq!(browser.event_times((0, 0)), (2., 3.));
+        assert_eq!(browser.event_times((0, 1)), (4., 5.));
         writer.save(&browser).unwrap();
         drop(writer);
 
-        let mut reopened=Browser::new(source.clone());
-        let mut recovered=Session::open(&root,"test",&mut reopened).unwrap();
-        assert_eq!(reopened.undo.len(),1);
-        assert_eq!(reopened.event_times((0,0)),(2.,3.));
-        assert_eq!(reopened.event_times((0,1)),(4.,5.));
+        let mut reopened = Browser::new(source.clone());
+        let mut recovered = Session::open(&root, "test", &mut reopened).unwrap();
+        assert_eq!(reopened.undo.len(), 1);
+        assert_eq!(reopened.event_times((0, 0)), (2., 3.));
+        assert_eq!(reopened.event_times((0, 1)), (4., 5.));
         reopened.undo_edit();
-        assert_eq!(reopened.event_times((0,0)),(1.,2.));
-        assert_eq!(reopened.event_times((0,1)),(3.,4.));
+        assert_eq!(reopened.event_times((0, 0)), (1., 2.));
+        assert_eq!(reopened.event_times((0, 1)), (3., 4.));
         recovered.save(&reopened).unwrap();
         drop(recovered);
 
-        let mut replayed=Browser::new(source);
-        let recovered=Session::open(&root,"test",&mut replayed).unwrap();
+        let mut replayed = Browser::new(source);
+        let recovered = Session::open(&root, "test", &mut replayed).unwrap();
         assert!(replayed.undo.is_empty());
-        assert_eq!(replayed.redo.len(),1);
+        assert_eq!(replayed.redo.len(), 1);
         replayed.redo_edit();
-        assert_eq!(replayed.event_times((0,0)),(2.,3.));
-        assert_eq!(replayed.event_times((0,1)),(4.,5.));
+        assert_eq!(replayed.event_times((0, 0)), (2., 3.));
+        assert_eq!(replayed.event_times((0, 1)), (4., 5.));
         drop(recovered);
         fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn persists_multi_fragment_overwrite_as_one_undo_redo_transaction() {
-        let root=std::env::temp_dir().join(format!("wyndlet-overwrite-history-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-        let mut timeline=Timeline::new("Overwrite session".into(),"Seconds".into(),12.).unwrap();
-        timeline.typed_lane("Moving",vec![event(0.,2.,"Moving","Source",Kind::Block)],TrackRole::Video).unwrap();
-        let underlying=(0..130).map(|i|event(0.,10.,format!("Underlying {i}"),"Source",Kind::Block)).collect();
-        timeline.typed_lane("Destination",underlying,TrackRole::Video).unwrap();
-        let source=timeline.clone();
-        let mut browser=Browser::new(timeline);
-        browser.overwrite=true;
-        let mut writer=Session::open(&root,"test",&mut browser).unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "wyndlet-overwrite-history-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut timeline =
+            Timeline::new("Overwrite session".into(), "Seconds".into(), 12.).unwrap();
+        timeline
+            .typed_lane(
+                "Moving",
+                vec![event(0., 2., "Moving", "Source", Kind::Block)],
+                TrackRole::Video,
+            )
+            .unwrap();
+        let underlying = (0..130)
+            .map(|i| event(0., 10., format!("Underlying {i}"), "Source", Kind::Block))
+            .collect();
+        timeline
+            .typed_lane("Destination", underlying, TrackRole::Video)
+            .unwrap();
+        let source = timeline.clone();
+        let mut browser = Browser::new(timeline);
+        browser.overwrite = true;
+        let mut writer = Session::open(&root, "test", &mut browser).unwrap();
         writer.save(&browser).unwrap();
 
-        let proposed=BTreeMap::from([((0,0),(1,(4.,6.)))]);
-        let (updates,fragments)=browser.overwrite_plan(&proposed).unwrap();
-        assert_eq!(updates.len(),130);
-        assert_eq!(fragments.len(),130);
-        browser.item_drag=Some(ItemDrag {
-            target:MOVE_ITEM,key:(0,0),before:(0.,2.),preview:(4.,6.),
-            press:0.,resume:false,before_kind:Kind::Block,preview_kind:Kind::Block,
-            press_y:0.,before_lane:0,preview_lane:1,cross_track:true,valid_destination:true,
+        let proposed = BTreeMap::from([((0, 0), (1, (4., 6.)))]);
+        let (updates, fragments) = browser.overwrite_plan(&proposed).unwrap();
+        assert_eq!(updates.len(), 130);
+        assert_eq!(fragments.len(), 130);
+        browser.item_drag = Some(ItemDrag {
+            target: MOVE_ITEM,
+            key: (0, 0),
+            before: (0., 2.),
+            preview: (4., 6.),
+            press: 0.,
+            resume: false,
+            before_kind: Kind::Block,
+            preview_kind: Kind::Block,
+            press_y: 0.,
+            before_lane: 0,
+            preview_lane: 1,
+            cross_track: true,
+            valid_destination: true,
         });
-        browser.ripple_preview=updates;
-        browser.fragment_preview=fragments;
-        browser.finish_item_drag(false,false);
+        browser.ripple_preview = updates;
+        browser.fragment_preview = fragments;
+        browser.finish_item_drag(false, false);
         assert!(matches!(browser.undo.first(),Some(Undo::Group(changes)) if changes.len()==262));
-        assert_eq!(browser.event_lane((0,0)),1);
-        assert_eq!(browser.event_times((0,0)),(4.,6.));
-        assert_eq!(browser.event_times((1,0)),(0.,4.));
-        assert_eq!(browser.event_times((1,129)),(0.,4.));
-        assert_eq!(browser.event_times((1,130)),(6.,10.));
-        assert_eq!(browser.event_times((1,259)),(6.,10.));
-        assert_eq!(browser.timeline.lanes[1].events[0].end,10.);
+        assert_eq!(browser.event_lane((0, 0)), 1);
+        assert_eq!(browser.event_times((0, 0)), (4., 6.));
+        assert_eq!(browser.event_times((1, 0)), (0., 4.));
+        assert_eq!(browser.event_times((1, 129)), (0., 4.));
+        assert_eq!(browser.event_times((1, 130)), (6., 10.));
+        assert_eq!(browser.event_times((1, 259)), (6., 10.));
+        assert_eq!(browser.timeline.lanes[1].events[0].end, 10.);
         writer.save(&browser).unwrap();
         drop(writer);
 
-        let mut reopened=Browser::new(source.clone());
-        let mut recovered=Session::open(&root,"test",&mut reopened).unwrap();
-        assert_eq!(reopened.undo.len(),1);
-        assert_eq!(reopened.timeline.lanes[1].events.len(),260);
-        assert_eq!(reopened.event_lane((0,0)),1);
-        assert_eq!(reopened.event_times((1,130)),(6.,10.));
-        assert_eq!(reopened.event_times((1,259)),(6.,10.));
-        assert_eq!(reopened.fragment_sources[&(1,130)],(1,0));
-        assert_eq!(reopened.fragment_sources[&(1,259)],(1,129));
-        assert!(reopened.event_visible((1,130))&&reopened.event_visible((1,259)));
+        let mut reopened = Browser::new(source.clone());
+        let mut recovered = Session::open(&root, "test", &mut reopened).unwrap();
+        assert_eq!(reopened.undo.len(), 1);
+        assert_eq!(reopened.timeline.lanes[1].events.len(), 260);
+        assert_eq!(reopened.event_lane((0, 0)), 1);
+        assert_eq!(reopened.event_times((1, 130)), (6., 10.));
+        assert_eq!(reopened.event_times((1, 259)), (6., 10.));
+        assert_eq!(reopened.fragment_sources[&(1, 130)], (1, 0));
+        assert_eq!(reopened.fragment_sources[&(1, 259)], (1, 129));
+        assert!(reopened.event_visible((1, 130)) && reopened.event_visible((1, 259)));
 
         reopened.undo_edit();
-        assert_eq!(reopened.event_lane((0,0)),0);
-        assert_eq!(reopened.event_times((0,0)),(0.,2.));
-        assert_eq!(reopened.event_times((1,0)),(0.,10.));
-        assert_eq!(reopened.event_times((1,129)),(0.,10.));
-        assert!((130..260).all(|i|!reopened.event_visible((1,i))));
+        assert_eq!(reopened.event_lane((0, 0)), 0);
+        assert_eq!(reopened.event_times((0, 0)), (0., 2.));
+        assert_eq!(reopened.event_times((1, 0)), (0., 10.));
+        assert_eq!(reopened.event_times((1, 129)), (0., 10.));
+        assert!((130..260).all(|i| !reopened.event_visible((1, i))));
         recovered.save(&reopened).unwrap();
         drop(recovered);
 
-        let mut replayed=Browser::new(source);
-        let recovered=Session::open(&root,"test",&mut replayed).unwrap();
+        let mut replayed = Browser::new(source);
+        let recovered = Session::open(&root, "test", &mut replayed).unwrap();
         assert!(replayed.undo.is_empty());
-        assert_eq!(replayed.redo.len(),1);
-        assert!(!replayed.event_visible((1,130))&&!replayed.event_visible((1,259)));
+        assert_eq!(replayed.redo.len(), 1);
+        assert!(!replayed.event_visible((1, 130)) && !replayed.event_visible((1, 259)));
         replayed.redo_edit();
-        assert_eq!(replayed.event_lane((0,0)),1);
-        assert_eq!(replayed.event_times((0,0)),(4.,6.));
-        assert!(replayed.event_visible((1,130))&&replayed.event_visible((1,259)));
-        assert_eq!(replayed.event_times((1,130)),(6.,10.));
-        assert_eq!(replayed.event_times((1,259)),(6.,10.));
+        assert_eq!(replayed.event_lane((0, 0)), 1);
+        assert_eq!(replayed.event_times((0, 0)), (4., 6.));
+        assert!(replayed.event_visible((1, 130)) && replayed.event_visible((1, 259)));
+        assert_eq!(replayed.event_times((1, 130)), (6., 10.));
+        assert_eq!(replayed.event_times((1, 259)), (6., 10.));
         drop(recovered);
         fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn ignores_interrupted_temporary_write_and_retries_without_losing_checkpoint() {
-        let root=std::env::temp_dir().join(format!("wyndlet-interrupted-save-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-        let mut browser=fresh();
-        let mut writer=Session::open(&root,"test",&mut browser).unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "wyndlet-interrupted-save-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut browser = fresh();
+        let mut writer = Session::open(&root, "test", &mut browser).unwrap();
         writer.save(&browser).unwrap();
-        assert_eq!(writer.sequence,1);
+        assert_eq!(writer.sequence, 1);
 
         // Simulate a process dying after creating/writing its temporary file,
         // but before the atomic rename publishes the next checkpoint.
-        let orphan=root.join(format!(".snapshot-{}-2-0",std::process::id()));
-        fs::write(&orphan,b"partial snapshot").unwrap();
+        let orphan = root.join(format!(".snapshot-{}-2-0", std::process::id()));
+        fs::write(&orphan, b"partial snapshot").unwrap();
         drop(writer);
 
-        let mut reopened=fresh();
-        let mut recovered=Session::open(&root,"test",&mut reopened).unwrap();
-        assert_eq!(recovered.sequence,1);
+        let mut reopened = fresh();
+        let mut recovered = Session::open(&root, "test", &mut reopened).unwrap();
+        assert_eq!(recovered.sequence, 1);
         assert!(reopened.cues.is_none());
         reopened.activate(9);
         recovered.save(&reopened).unwrap();
-        assert_eq!(recovered.sequence,2);
+        assert_eq!(recovered.sequence, 2);
         assert!(orphan.is_file());
         drop(recovered);
 
-        let mut final_browser=fresh();
-        let final_session=Session::open(&root,"test",&mut final_browser).unwrap();
-        assert_eq!(final_session.sequence,2);
-        let cues=final_browser.cues.unwrap();
-        assert_eq!(final_browser.timeline.lanes[cues].events.len(),1);
-        assert_eq!(final_browser.undo.len(),1);
+        let mut final_browser = fresh();
+        let final_session = Session::open(&root, "test", &mut final_browser).unwrap();
+        assert_eq!(final_session.sequence, 2);
+        let cues = final_browser.cues.unwrap();
+        assert_eq!(final_browser.timeline.lanes[cues].events.len(), 1);
+        assert_eq!(final_browser.undo.len(), 1);
         drop(final_session);
         fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn retains_latest_history_window_and_replays_repeated_cycles_after_restart() {
-        let root=std::env::temp_dir().join(format!("wyndlet-history-window-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-        let mut browser=fresh();
-        let mut writer=Session::open(&root,"test",&mut browser).unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "wyndlet-history-window-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut browser = fresh();
+        let mut writer = Session::open(&root, "test", &mut browser).unwrap();
         writer.save(&browser).unwrap();
 
-        for _ in 0..40 { browser.activate(9); }
-        let lane=browser.cues.unwrap();
-        assert_eq!(browser.timeline.lanes[lane].events.len(),40);
-        assert_eq!(browser.undo.len(),MAX_HISTORY);
+        for _ in 0..40 {
+            browser.activate(9);
+        }
+        let lane = browser.cues.unwrap();
+        assert_eq!(browser.timeline.lanes[lane].events.len(), 40);
+        assert_eq!(browser.undo.len(), MAX_HISTORY);
         assert!(browser.redo.is_empty());
         writer.save(&browser).unwrap();
         drop(writer);
 
-        let mut undone= fresh();
-        let mut recovery=Session::open(&root,"test",&mut undone).unwrap();
-        assert_eq!(undone.undo.len(),MAX_HISTORY);
-        for _ in 0..MAX_HISTORY { undone.undo_edit(); }
-        let lane=undone.cues.unwrap();
-        assert_eq!(undone.timeline.lanes[lane].events.len(),8);
+        let mut undone = fresh();
+        let mut recovery = Session::open(&root, "test", &mut undone).unwrap();
+        assert_eq!(undone.undo.len(), MAX_HISTORY);
+        for _ in 0..MAX_HISTORY {
+            undone.undo_edit();
+        }
+        let lane = undone.cues.unwrap();
+        assert_eq!(undone.timeline.lanes[lane].events.len(), 8);
         assert!(undone.undo.is_empty());
-        assert_eq!(undone.redo.len(),MAX_HISTORY);
+        assert_eq!(undone.redo.len(), MAX_HISTORY);
         recovery.save(&undone).unwrap();
         drop(recovery);
 
-        let mut replayed=fresh();
-        let mut recovery=Session::open(&root,"test",&mut replayed).unwrap();
-        assert_eq!(replayed.redo.len(),MAX_HISTORY);
-        for _ in 0..MAX_HISTORY { replayed.redo_edit(); }
-        let lane=replayed.cues.unwrap();
-        assert_eq!(replayed.timeline.lanes[lane].events.len(),40);
-        assert_eq!(replayed.undo.len(),MAX_HISTORY);
+        let mut replayed = fresh();
+        let mut recovery = Session::open(&root, "test", &mut replayed).unwrap();
+        assert_eq!(replayed.redo.len(), MAX_HISTORY);
+        for _ in 0..MAX_HISTORY {
+            replayed.redo_edit();
+        }
+        let lane = replayed.cues.unwrap();
+        assert_eq!(replayed.timeline.lanes[lane].events.len(), 40);
+        assert_eq!(replayed.undo.len(), MAX_HISTORY);
         assert!(replayed.redo.is_empty());
 
         // Repeatedly swapping the same latest transaction must remain stable.
@@ -748,15 +1049,15 @@ mod tests {
             replayed.undo_edit();
             replayed.redo_edit();
         }
-        assert_eq!(replayed.timeline.lanes[lane].events.len(),40);
+        assert_eq!(replayed.timeline.lanes[lane].events.len(), 40);
         recovery.save(&replayed).unwrap();
         drop(recovery);
 
-        let mut final_browser=fresh();
-        let final_session=Session::open(&root,"test",&mut final_browser).unwrap();
-        let lane=final_browser.cues.unwrap();
-        assert_eq!(final_browser.timeline.lanes[lane].events.len(),40);
-        assert_eq!(final_browser.undo.len(),MAX_HISTORY);
+        let mut final_browser = fresh();
+        let final_session = Session::open(&root, "test", &mut final_browser).unwrap();
+        let lane = final_browser.cues.unwrap();
+        assert_eq!(final_browser.timeline.lanes[lane].events.len(), 40);
+        assert_eq!(final_browser.undo.len(), MAX_HISTORY);
         assert!(final_browser.redo.is_empty());
         drop(final_session);
         fs::remove_dir_all(root).unwrap();
@@ -764,41 +1065,50 @@ mod tests {
 
     #[test]
     fn new_edit_after_restart_invalidates_persisted_redo() {
-        let root=std::env::temp_dir().join(format!("wyndlet-redo-invalidation-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-        let mut browser=fresh();
-        let mut writer=Session::open(&root,"test",&mut browser).unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "wyndlet-redo-invalidation-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut browser = fresh();
+        let mut writer = Session::open(&root, "test", &mut browser).unwrap();
         writer.save(&browser).unwrap();
-        for _ in 0..3 { browser.activate(9); }
+        for _ in 0..3 {
+            browser.activate(9);
+        }
         writer.save(&browser).unwrap();
         browser.undo_edit();
         writer.save(&browser).unwrap();
         drop(writer);
 
-        let mut reopened=fresh();
-        let mut recovery=Session::open(&root,"test",&mut reopened).unwrap();
-        assert_eq!(reopened.redo.len(),1);
-        let lane=reopened.cues.unwrap();
-        assert_eq!(reopened.timeline.lanes[lane].events.len(),2);
-        reopened.cursor=2.;
+        let mut reopened = fresh();
+        let mut recovery = Session::open(&root, "test", &mut reopened).unwrap();
+        assert_eq!(reopened.redo.len(), 1);
+        let lane = reopened.cues.unwrap();
+        assert_eq!(reopened.timeline.lanes[lane].events.len(), 2);
+        reopened.cursor = 2.;
         reopened.transport.seek(2.);
         reopened.activate(9);
-        assert_eq!(reopened.timeline.lanes[lane].events.len(),3);
-        assert_eq!(reopened.timeline.lanes[lane].events[2].start,2.);
+        assert_eq!(reopened.timeline.lanes[lane].events.len(), 3);
+        assert_eq!(reopened.timeline.lanes[lane].events[2].start, 2.);
         assert!(reopened.redo.is_empty());
         recovery.save(&reopened).unwrap();
         drop(recovery);
 
-        let mut final_browser=fresh();
-        let final_session=Session::open(&root,"test",&mut final_browser).unwrap();
-        let lane=final_browser.cues.unwrap();
-        assert_eq!(final_browser.timeline.lanes[lane].events.len(),3);
-        assert_eq!(final_browser.timeline.lanes[lane].events[2].start,2.);
+        let mut final_browser = fresh();
+        let final_session = Session::open(&root, "test", &mut final_browser).unwrap();
+        let lane = final_browser.cues.unwrap();
+        assert_eq!(final_browser.timeline.lanes[lane].events.len(), 3);
+        assert_eq!(final_browser.timeline.lanes[lane].events[2].start, 2.);
         assert!(final_browser.redo.is_empty());
         final_browser.undo_edit();
-        assert_eq!(final_browser.timeline.lanes[lane].events.len(),2);
+        assert_eq!(final_browser.timeline.lanes[lane].events.len(), 2);
         final_browser.redo_edit();
-        assert_eq!(final_browser.timeline.lanes[lane].events.len(),3);
-        assert_eq!(final_browser.timeline.lanes[lane].events[2].start,2.);
+        assert_eq!(final_browser.timeline.lanes[lane].events.len(), 3);
+        assert_eq!(final_browser.timeline.lanes[lane].events[2].start, 2.);
         drop(final_session);
         fs::remove_dir_all(root).unwrap();
     }
@@ -807,9 +1117,11 @@ mod tests {
     // crash test. In the normal test run, the environment variable is absent.
     #[test]
     fn crash_child_after_temp_sync() {
-        let Some(root)=std::env::var_os("WYNDLET_CRASH_SESSION_DIR") else { return; };
-        let mut browser=fresh();
-        let mut session=Session::open(&PathBuf::from(root),"test",&mut browser).unwrap();
+        let Some(root) = std::env::var_os("WYNDLET_CRASH_SESSION_DIR") else {
+            return;
+        };
+        let mut browser = fresh();
+        let mut session = Session::open(&PathBuf::from(root), "test", &mut browser).unwrap();
         browser.activate(9);
         session.save(&browser).unwrap();
         panic!("snapshot crash failpoint did not terminate the child");
@@ -817,101 +1129,126 @@ mod tests {
 
     #[test]
     fn process_termination_after_snapshot_sync_preserves_previous_checkpoint() {
-        let root=std::env::temp_dir().join(format!("wyndlet-process-crash-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-        let mut browser=fresh();
-        let mut initial=Session::open(&root,"test",&mut browser).unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "wyndlet-process-crash-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut browser = fresh();
+        let mut initial = Session::open(&root, "test", &mut browser).unwrap();
         initial.save(&browser).unwrap();
-        assert_eq!(initial.sequence,1);
+        assert_eq!(initial.sequence, 1);
         browser.activate(9);
         initial.save(&browser).unwrap();
-        assert_eq!(initial.sequence,2);
+        assert_eq!(initial.sequence, 2);
         drop(initial);
 
-        let status=std::process::Command::new(std::env::current_exe().unwrap())
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
             .arg("--exact")
             .arg("timeline_session::tests::crash_child_after_temp_sync")
             .arg("--nocapture")
-            .env("WYNDLET_CRASH_SESSION_DIR",&root)
-            .env("WYNDLET_TEST_CRASH_AFTER_TEMP_SYNC","1")
-            .status().unwrap();
-        assert_eq!(status.code(),Some(86));
+            .env("WYNDLET_CRASH_SESSION_DIR", &root)
+            .env("WYNDLET_TEST_CRASH_AFTER_TEMP_SYNC", "1")
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(86));
 
         // The child died while replacing the older alternate slot. Sequence 2
         // must recover intact, without the child's uncommitted second cue.
-        let mut recovered_browser=fresh();
-        let mut recovered=Session::open(&root,"test",&mut recovered_browser).unwrap();
-        assert_eq!(recovered.sequence,2);
-        let lane=recovered_browser.cues.unwrap();
-        assert_eq!(recovered_browser.timeline.lanes[lane].events.len(),1);
-        recovered_browser.cursor=2.;
+        let mut recovered_browser = fresh();
+        let mut recovered = Session::open(&root, "test", &mut recovered_browser).unwrap();
+        assert_eq!(recovered.sequence, 2);
+        let lane = recovered_browser.cues.unwrap();
+        assert_eq!(recovered_browser.timeline.lanes[lane].events.len(), 1);
+        recovered_browser.cursor = 2.;
         recovered_browser.transport.seek(2.);
         recovered_browser.activate(9);
         recovered.save(&recovered_browser).unwrap();
-        assert_eq!(recovered.sequence,3);
+        assert_eq!(recovered.sequence, 3);
         drop(recovered);
 
-        let mut final_browser=fresh();
-        let final_session=Session::open(&root,"test",&mut final_browser).unwrap();
-        assert_eq!(final_session.sequence,3);
-        let lane=final_browser.cues.unwrap();
-        assert_eq!(final_browser.timeline.lanes[lane].events.len(),2);
-        assert_eq!(final_browser.timeline.lanes[lane].events[1].start,2.);
-        assert_eq!(final_browser.undo.len(),2);
+        let mut final_browser = fresh();
+        let final_session = Session::open(&root, "test", &mut final_browser).unwrap();
+        assert_eq!(final_session.sequence, 3);
+        let lane = final_browser.cues.unwrap();
+        assert_eq!(final_browser.timeline.lanes[lane].events.len(), 2);
+        assert_eq!(final_browser.timeline.lanes[lane].events[1].start, 2.);
+        assert_eq!(final_browser.undo.len(), 2);
         drop(final_session);
         fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn persists_compact_cue_insert_and_nudge_deltas_across_restart() {
-        let root=std::env::temp_dir().join(format!("wyndlet-cue-deltas-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-        let mut browser=fresh();
-        let mut writer=Session::open(&root,"test",&mut browser).unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "wyndlet-cue-deltas-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut browser = fresh();
+        let mut writer = Session::open(&root, "test", &mut browser).unwrap();
         writer.save(&browser).unwrap();
 
         for i in 0..64 {
-            let at=i as f64*0.1;
-            browser.cursor=at;
+            let at = i as f64 * 0.1;
+            browser.cursor = at;
             browser.transport.seek(at);
             browser.activate(9);
         }
-        browser.cursor=7.;
+        browser.cursor = 7.;
         browser.transport.seek(7.);
         browser.activate(9);
-        let lane=browser.cues.unwrap();
+        let lane = browser.cues.unwrap();
         assert!(matches!(browser.undo.last(),Some(Undo::CueEvent(l,64,None)) if *l==lane));
-        let inserted=browser.timeline.lanes[lane].events[64].start;
+        let inserted = browser.timeline.lanes[lane].events[64].start;
         browser.activate(11);
-        let nudged=browser.timeline.lanes[lane].events[64].start;
-        assert!(nudged>inserted);
+        let nudged = browser.timeline.lanes[lane].events[64].start;
+        assert!(nudged > inserted);
         assert!(matches!(browser.undo.last(),Some(Undo::CueEvent(l,64,Some(_))) if *l==lane));
 
-        let compact=serde_json::to_vec(browser.undo.last().unwrap()).unwrap().len();
-        let legacy=serde_json::to_vec(&Undo::CueLane(lane,browser.timeline.lanes[lane].events.clone())).unwrap().len();
-        assert!(compact*8<legacy,"per-cue delta ({compact} bytes) should be much smaller than lane snapshot ({legacy} bytes)");
+        let compact = serde_json::to_vec(browser.undo.last().unwrap())
+            .unwrap()
+            .len();
+        let legacy = serde_json::to_vec(&Undo::CueLane(
+            lane,
+            browser.timeline.lanes[lane].events.clone(),
+        ))
+        .unwrap()
+        .len();
+        assert!(
+            compact * 8 < legacy,
+            "per-cue delta ({compact} bytes) should be much smaller than lane snapshot ({legacy} bytes)"
+        );
 
         writer.save(&browser).unwrap();
         drop(writer);
-        let mut reopened=fresh();
-        let mut recovered=Session::open(&root,"test",&mut reopened).unwrap();
-        let lane=reopened.cues.unwrap();
-        assert_eq!(reopened.timeline.lanes[lane].events.len(),65);
-        assert_eq!(reopened.timeline.lanes[lane].events[64].start,nudged);
+        let mut reopened = fresh();
+        let mut recovered = Session::open(&root, "test", &mut reopened).unwrap();
+        let lane = reopened.cues.unwrap();
+        assert_eq!(reopened.timeline.lanes[lane].events.len(), 65);
+        assert_eq!(reopened.timeline.lanes[lane].events[64].start, nudged);
         reopened.undo_edit();
-        assert_eq!(reopened.timeline.lanes[lane].events[64].start,inserted);
+        assert_eq!(reopened.timeline.lanes[lane].events[64].start, inserted);
         reopened.undo_edit();
-        assert_eq!(reopened.timeline.lanes[lane].events.len(),64);
+        assert_eq!(reopened.timeline.lanes[lane].events.len(), 64);
         reopened.redo_edit();
-        assert_eq!(reopened.timeline.lanes[lane].events.len(),65);
-        assert_eq!(reopened.timeline.lanes[lane].events[64].start,inserted);
+        assert_eq!(reopened.timeline.lanes[lane].events.len(), 65);
+        assert_eq!(reopened.timeline.lanes[lane].events[64].start, inserted);
         reopened.redo_edit();
-        assert_eq!(reopened.timeline.lanes[lane].events[64].start,nudged);
+        assert_eq!(reopened.timeline.lanes[lane].events[64].start, nudged);
         recovered.save(&reopened).unwrap();
         drop(recovered);
 
-        let mut final_browser=fresh();
-        let final_session=Session::open(&root,"test",&mut final_browser).unwrap();
-        let lane=final_browser.cues.unwrap();
-        assert_eq!(final_browser.timeline.lanes[lane].events[64].start,nudged);
+        let mut final_browser = fresh();
+        let final_session = Session::open(&root, "test", &mut final_browser).unwrap();
+        let lane = final_browser.cues.unwrap();
+        assert_eq!(final_browser.timeline.lanes[lane].events[64].start, nudged);
         assert!(final_browser.redo.is_empty());
         drop(final_session);
         fs::remove_dir_all(root).unwrap();
@@ -919,116 +1256,173 @@ mod tests {
 
     #[test]
     fn persists_grouped_scratch_cue_deltas_across_restart() {
-        let root=std::env::temp_dir().join(format!("wyndlet-grouped-cue-deltas-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-        let mut browser=fresh();
-        let mut writer=Session::open(&root,"test",&mut browser).unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "wyndlet-grouped-cue-deltas-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut browser = fresh();
+        let mut writer = Session::open(&root, "test", &mut browser).unwrap();
         writer.save(&browser).unwrap();
-        for at in [1.,2.,3.] {
-            browser.cursor=at;
+        for at in [1., 2., 3.] {
+            browser.cursor = at;
             browser.transport.seek(at);
             browser.activate(9);
         }
-        let lane=browser.cues.unwrap();
-        let before=(0..3).map(|i|((lane,i),browser.event_times((lane,i)))).collect();
-        browser.group_before=before;
-        browser.group_delta=1.;
-        browser.item_drag=Some(ItemDrag {
-            target:MOVE_ITEM,key:(lane,0),before:(1.,1.),preview:(2.,2.),
-            press:0.,resume:false,before_kind:Kind::Point,preview_kind:Kind::Point,
-            press_y:0.,before_lane:lane,preview_lane:lane,cross_track:false,valid_destination:true,
+        let lane = browser.cues.unwrap();
+        let before = (0..3)
+            .map(|i| ((lane, i), browser.event_times((lane, i))))
+            .collect();
+        browser.group_before = before;
+        browser.group_delta = 1.;
+        browser.item_drag = Some(ItemDrag {
+            target: MOVE_ITEM,
+            key: (lane, 0),
+            before: (1., 1.),
+            preview: (2., 2.),
+            press: 0.,
+            resume: false,
+            before_kind: Kind::Point,
+            preview_kind: Kind::Point,
+            press_y: 0.,
+            before_lane: lane,
+            preview_lane: lane,
+            cross_track: false,
+            valid_destination: true,
         });
-        browser.finish_item_drag(false,false);
+        browser.finish_item_drag(false, false);
         assert!(matches!(browser.undo.last(),Some(Undo::Group(changes))
             if changes.len()==3 && changes.iter().all(|change|matches!(change,Undo::CueEvent(_,_,Some(_))))));
         writer.save(&browser).unwrap();
         drop(writer);
 
-        let mut reopened=fresh();
-        let mut recovered=Session::open(&root,"test",&mut reopened).unwrap();
-        let lane=reopened.cues.unwrap();
-        assert_eq!((0..3).map(|i|reopened.timeline.lanes[lane].events[i].start).collect::<Vec<_>>(),vec![2.,3.,4.]);
+        let mut reopened = fresh();
+        let mut recovered = Session::open(&root, "test", &mut reopened).unwrap();
+        let lane = reopened.cues.unwrap();
+        assert_eq!(
+            (0..3)
+                .map(|i| reopened.timeline.lanes[lane].events[i].start)
+                .collect::<Vec<_>>(),
+            vec![2., 3., 4.]
+        );
         reopened.undo_edit();
-        assert_eq!((0..3).map(|i|reopened.timeline.lanes[lane].events[i].start).collect::<Vec<_>>(),vec![1.,2.,3.]);
+        assert_eq!(
+            (0..3)
+                .map(|i| reopened.timeline.lanes[lane].events[i].start)
+                .collect::<Vec<_>>(),
+            vec![1., 2., 3.]
+        );
         recovered.save(&reopened).unwrap();
         drop(recovered);
 
-        let mut replayed=fresh();
-        let recovered=Session::open(&root,"test",&mut replayed).unwrap();
-        let lane=replayed.cues.unwrap();
-        assert_eq!(replayed.timeline.lanes[lane].events.iter().map(|e|e.start).collect::<Vec<_>>(),vec![1.,2.,3.]);
+        let mut replayed = fresh();
+        let recovered = Session::open(&root, "test", &mut replayed).unwrap();
+        let lane = replayed.cues.unwrap();
+        assert_eq!(
+            replayed.timeline.lanes[lane]
+                .events
+                .iter()
+                .map(|e| e.start)
+                .collect::<Vec<_>>(),
+            vec![1., 2., 3.]
+        );
         replayed.redo_edit();
-        assert_eq!(replayed.timeline.lanes[lane].events.iter().map(|e|e.start).collect::<Vec<_>>(),vec![2.,3.,4.]);
+        assert_eq!(
+            replayed.timeline.lanes[lane]
+                .events
+                .iter()
+                .map(|e| e.start)
+                .collect::<Vec<_>>(),
+            vec![2., 3., 4.]
+        );
         drop(recovered);
         fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn rejects_out_of_order_scratch_cue_history_deltas() {
-        let mut current=fresh();
-        for at in [1.,2.] {
-            current.cursor=at;
+        let mut current = fresh();
+        for at in [1., 2.] {
+            current.cursor = at;
             current.transport.seek(at);
             current.activate(9);
         }
-        let lane=current.cues.unwrap();
-        let mut snapshot=Snapshot::capture(&current,"test".into(),1);
-        snapshot.undo=vec![
-            Undo::CueEvent(lane,1,None),
-            Undo::CueEvent(lane,0,None),
-        ];
-        let mut candidate=fresh();
+        let lane = current.cues.unwrap();
+        let mut snapshot = Snapshot::capture(&current, "test".into(), 1);
+        snapshot.undo = vec![Undo::CueEvent(lane, 1, None), Undo::CueEvent(lane, 0, None)];
+        let mut candidate = fresh();
         assert!(snapshot.restore(&mut candidate).is_err());
     }
 
     #[test]
     fn recovers_v1_cue_lane_history_and_upgrades_to_v2_on_save() {
-        let root=std::env::temp_dir().join(format!("wyndlet-v1-cue-upgrade-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let root = std::env::temp_dir().join(format!(
+            "wyndlet-v1-cue-upgrade-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
         fs::create_dir_all(&root).unwrap();
-        let mut current=fresh();
-        current.cursor=2.;
+        let mut current = fresh();
+        current.cursor = 2.;
         current.transport.seek(2.);
         current.activate(9);
-        let lane=current.cues.unwrap();
-        let mut legacy=Snapshot::capture(&current,"test".into(),1);
-        legacy.schema=SCHEMA_V1.into();
-        legacy.undo=vec![Undo::CueLane(lane,Vec::new())];
-        let payload=serde_json::to_string(&legacy).unwrap();
-        let envelope=Envelope {
-            checksum:blake3::hash(payload.as_bytes()).to_hex().to_string(),
+        let lane = current.cues.unwrap();
+        let source = fingerprint("test", &current.timeline).unwrap();
+        let mut legacy = Snapshot::capture(&current, source, 1);
+        legacy.schema = SCHEMA_V1.into();
+        legacy.undo = vec![Undo::CueLane(lane, Vec::new())];
+        let payload = serde_json::to_string(&legacy).unwrap();
+        let envelope = Envelope {
+            checksum: blake3::hash(payload.as_bytes()).to_hex().to_string(),
             payload,
         };
-        fs::write(root.join(SLOTS[1]),serde_json::to_vec(&envelope).unwrap()).unwrap();
+        fs::write(root.join(SLOTS[1]), serde_json::to_vec(&envelope).unwrap()).unwrap();
 
-        let mut reopened=fresh();
-        let mut recovered=Session::open(&root,"test",&mut reopened).unwrap();
-        let lane=reopened.cues.unwrap();
-        assert_eq!(reopened.timeline.lanes[lane].events.len(),1);
+        let mut reopened = fresh();
+        let mut recovered = Session::open(&root, "test", &mut reopened).unwrap();
+        let lane = reopened.cues.unwrap();
+        assert_eq!(reopened.timeline.lanes[lane].events.len(), 1);
         assert!(matches!(reopened.undo.first(),Some(Undo::CueLane(_,events)) if events.is_empty()));
         reopened.undo_edit();
         assert!(reopened.timeline.lanes[lane].events.is_empty());
         recovered.save(&reopened).unwrap();
-        assert_eq!(recovered.sequence,2);
+        assert_eq!(recovered.sequence, 2);
         drop(recovered);
 
-        let upgraded=decode(&root.join(SLOTS[0])).unwrap();
-        assert_eq!(upgraded.schema,SCHEMA_V2);
-        let mut final_browser=fresh();
-        let final_session=Session::open(&root,"test",&mut final_browser).unwrap();
-        assert!(final_browser.timeline.lanes[final_browser.cues.unwrap()].events.is_empty());
-        assert_eq!(final_browser.redo.len(),1);
+        let upgraded = decode(&root.join(SLOTS[0])).unwrap();
+        assert_eq!(upgraded.schema, SCHEMA_V2);
+        let mut final_browser = fresh();
+        let final_session = Session::open(&root, "test", &mut final_browser).unwrap();
+        assert!(
+            final_browser.timeline.lanes[final_browser.cues.unwrap()]
+                .events
+                .is_empty()
+        );
+        assert_eq!(final_browser.redo.len(), 1);
         final_browser.redo_edit();
-        assert_eq!(final_browser.timeline.lanes[final_browser.cues.unwrap()].events.len(),1);
+        assert_eq!(
+            final_browser.timeline.lanes[final_browser.cues.unwrap()]
+                .events
+                .len(),
+            1
+        );
         drop(final_session);
         fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn accepts_legacy_v1_snapshots_without_history_fields() {
-        let value=serde_json::json!({
+        let value = serde_json::json!({
             "schema":SCHEMA_V1,"source":"test","sequence":1,
             "fragments":[],"times":[],"values":[],"lanes":[],"cues":null
         });
-        let snapshot:Snapshot=serde_json::from_value(value).unwrap();
-        assert!(snapshot.undo.is_empty()&&snapshot.redo.is_empty());
+        let snapshot: Snapshot = serde_json::from_value(value).unwrap();
+        assert!(snapshot.undo.is_empty() && snapshot.redo.is_empty());
     }
 }

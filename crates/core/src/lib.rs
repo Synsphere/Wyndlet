@@ -41,7 +41,12 @@ impl AppId {
         Self::Auxiliary4,
     ];
 
-    pub const AUXILIARY: [Self; 4] = [Self::Auxiliary1, Self::Auxiliary2, Self::Auxiliary3, Self::Auxiliary4];
+    pub const AUXILIARY: [Self; 4] = [
+        Self::Auxiliary1,
+        Self::Auxiliary2,
+        Self::Auxiliary3,
+        Self::Auxiliary4,
+    ];
     pub const fn is_auxiliary(self) -> bool {
         self.index() >= 6
     }
@@ -115,16 +120,27 @@ const SURFACE_ASPECT: f32 = 960.0 / 560.0;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SizeLimits([u8; 4]);
 impl Default for SizeLimits {
-    fn default() -> Self { Self([75, 155, 55, 155]) }
+    fn default() -> Self {
+        Self([75, 155, 55, 155])
+    }
 }
 impl SizeLimits {
     pub fn new(values: [u8; 4]) -> Option<Self> {
         let [min_w, max_w, min_h, max_h] = values;
-        (min_w >= 75 && max_w <= 155 && min_w <= max_w
-            && min_h >= 55 && max_h <= 155 && min_h <= max_h).then_some(Self(values))
+        (min_w >= 75
+            && max_w <= 155
+            && min_w <= max_w
+            && min_h >= 55
+            && max_h <= 155
+            && min_h <= max_h)
+            .then_some(Self(values))
     }
-    pub fn percentages(self) -> [u8; 4] { self.0 }
-    fn scales(self) -> [f32; 4] { self.0.map(|p| f32::from(p) / 100.0) }
+    pub fn percentages(self) -> [u8; 4] {
+        self.0
+    }
+    fn scales(self) -> [f32; 4] {
+        self.0.map(|p| f32::from(p) / 100.0)
+    }
     pub fn constrain(self, pose: Pose) -> Pose {
         let mut pose = pose.constrained();
         let [min_w, max_w, min_h, max_h] = self.scales();
@@ -132,7 +148,9 @@ impl SizeLimits {
         pose.height_scale = pose.height_scale.clamp(min_h, max_h);
         pose
     }
-    pub fn accepts(self, pose: Pose) -> bool { self.constrain(pose) == pose }
+    pub fn accepts(self, pose: Pose) -> bool {
+        self.constrain(pose) == pose
+    }
 }
 
 impl Pose {
@@ -166,7 +184,13 @@ impl Pose {
         self.resized_with_limits(right, down, lock_aspect, SizeLimits::default())
     }
 
-    pub fn resized_with_limits(self, right: f32, down: f32, lock_aspect: bool, limits: SizeLimits) -> Self {
+    pub fn resized_with_limits(
+        self,
+        right: f32,
+        down: f32,
+        lock_aspect: bool,
+        limits: SizeLimits,
+    ) -> Self {
         let mut pose = limits.constrain(self);
         let [min_w, max_w, min_h, max_h] = limits.scales();
         if !right.is_finite() || !down.is_finite() {
@@ -361,14 +385,18 @@ impl Desktop {
     pub fn title(&self, id: AppId) -> &str {
         self.titles[id.index()].as_deref().unwrap_or(id.title())
     }
-    pub fn size_limits(&self, id: AppId) -> SizeLimits { self.limits[id.index()] }
+    pub fn size_limits(&self, id: AppId) -> SizeLimits {
+        self.limits[id.index()]
+    }
     pub fn set_window_metadata(&mut self, id: AppId, title: String, limits: SizeLimits) {
         let index = id.index();
         self.titles[index] = Some(title);
         self.limits[index] = limits;
         let pose = limits.constrain(self.windows[index].pose);
         if let Some((slot, original)) = self.docking[index] {
-            self.docking[index] = limits.accepts(slot.pose()).then_some((slot, limits.constrain(original)));
+            self.docking[index] = limits
+                .accepts(slot.pose())
+                .then_some((slot, limits.constrain(original)));
         }
         self.windows[index].pose = pose;
     }
@@ -387,8 +415,16 @@ impl Desktop {
             .filter(|&entry| self.window(entry).mode.visible())
             .position(|entry| entry == id)
             .unwrap_or(0);
-        let count = self.order.iter().filter(|&&entry| self.window(entry).mode.visible()).count();
-        let step = if count > 7 { 0.96 / (count - 1) as f32 } else { 0.16 };
+        let count = self
+            .order
+            .iter()
+            .filter(|&&entry| self.window(entry).mode.visible())
+            .count();
+        let step = if count > 7 {
+            0.96 / (count - 1) as f32
+        } else {
+            0.16
+        };
         rank as f32 * step
     }
     pub fn displayed_pose(&self, id: AppId) -> Pose {
@@ -443,7 +479,9 @@ impl Desktop {
             self.undock(id);
             return;
         }
-        if !self.size_limits(id).accepts(slot.pose()) { return; }
+        if !self.size_limits(id).accepts(slot.pose()) {
+            return;
+        }
         let original = self.docking[id.index()].map_or(self.window(id).pose, |(_, pose)| pose);
         self.docking[id.index()] = Some((slot, original));
         self.windows[id.index()].pose = slot.pose();
@@ -495,7 +533,11 @@ impl Desktop {
         let offset = (id.index() - 6) as f32;
         self.windows[id.index()] = WindowState {
             mode: Mode::Normal,
-            pose: Pose { x: -0.85 + offset * 0.55, y: 1.65 - offset * 0.40, ..Pose::default() },
+            pose: Pose {
+                x: -0.85 + offset * 0.55,
+                y: 1.65 - offset * 0.40,
+                ..Pose::default()
+            },
         };
         self.focus(id);
         true
@@ -503,20 +545,28 @@ impl Desktop {
 
     /// Retire a transient shell, including its docking and group membership.
     pub fn close_auxiliary(&mut self, id: AppId) {
-        if !id.is_auxiliary() { return; }
+        if !id.is_auxiliary() {
+            return;
+        }
         self.clear_window_metadata(id);
         self.windows[id.index()] = Desktop::default().window(id);
         self.docking[id.index()] = None;
         for (index, group) in self.groups.iter_mut().enumerate() {
             if group.contains(id) {
                 let rest = group.without(id);
-                *group = if index != id.index() && rest.len() >= 2 { rest } else { WindowSet::default() };
+                *group = if index != id.index() && rest.len() >= 2 {
+                    rest
+                } else {
+                    WindowSet::default()
+                };
             }
         }
         if let Some(index) = self.order.iter().position(|&entry| entry == id) {
             self.order[..=index].rotate_right(1);
         }
-        if self.focused == Some(id) { self.choose_focus(); }
+        if self.focused == Some(id) {
+            self.choose_focus();
+        }
         self.prune_selection();
     }
 
@@ -528,8 +578,13 @@ impl Desktop {
 
     pub fn dispatch(&mut self, id: AppId, action: Action) {
         if id.is_auxiliary() {
-            if action == Action::Close { self.close_auxiliary(id); return; }
-            if self.window(id).mode == Mode::Closed { return; }
+            if action == Action::Close {
+                self.close_auxiliary(id);
+                return;
+            }
+            if self.window(id).mode == Mode::Closed {
+                return;
+            }
         }
         match action {
             Action::Focus => self.focus(id),
@@ -548,7 +603,9 @@ impl Desktop {
                 }
             }
             Action::Minimise | Action::Close => {
-                if self.window(id).mode.visible() || (action == Action::Close && self.window(id).mode == Mode::Minimised) {
+                if self.window(id).mode.visible()
+                    || (action == Action::Close && self.window(id).mode == Mode::Minimised)
+                {
                     self.windows[id.index()].mode = if action == Action::Minimise {
                         Mode::Minimised
                     } else {
@@ -903,7 +960,11 @@ mod auxiliary_tests {
         assert_eq!(model.window(first).mode, Mode::Closed);
         assert!(model.open_auxiliary(first));
         model.close_all_auxiliary();
-        assert!(AppId::AUXILIARY.into_iter().all(|id| model.window(id).mode == Mode::Closed));
+        assert!(
+            AppId::AUXILIARY
+                .into_iter()
+                .all(|id| model.window(id).mode == Mode::Closed)
+        );
     }
 }
 
@@ -922,11 +983,22 @@ mod metadata_tests {
         let max = pose.resized_with_limits(100., 100., true, limits);
         assert!((max.width_scale - 1.3).abs() < 1e-6);
         assert!((max.height_scale - max.width_scale).abs() < 1e-6);
-        desktop.set_pose(id, Pose { width_scale: 1.55, height_scale: 0.55, ..pose });
+        desktop.set_pose(
+            id,
+            Pose {
+                width_scale: 1.55,
+                height_scale: 0.55,
+                ..pose
+            },
+        );
         assert_eq!(desktop.window(id).pose.width_scale, 1.35);
         assert_eq!(desktop.window(id).pose.height_scale, 0.80);
         let before = desktop.window(id).pose;
-        desktop.set_window_metadata(id, "Fixed".into(), SizeLimits::new([135,135,80,80]).unwrap());
+        desktop.set_window_metadata(
+            id,
+            "Fixed".into(),
+            SizeLimits::new([135, 135, 80, 80]).unwrap(),
+        );
         desktop.dock(id, DockSlot::Left);
         assert_eq!(desktop.docked_slot(id), None);
         assert_eq!(desktop.window(id).pose, before);

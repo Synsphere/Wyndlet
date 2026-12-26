@@ -255,17 +255,31 @@ impl Desktop {
         }
         // Reject the whole transaction when any window would violate its
         // size contract, or the grid cannot fit the minimum-sized shells.
-        if kind == Arrangement::Tile && selected.len() > 6 { return false; }
-        self.order.into_iter().filter(|&id| selected.contains(id)).enumerate()
-            .all(|(i, id)| self.size_limits(id).accepts(arrangement_pose(kind, i, selected.len())))
+        if kind == Arrangement::Tile && selected.len() > 6 {
+            return false;
+        }
+        self.order
+            .into_iter()
+            .filter(|&id| selected.contains(id))
+            .enumerate()
+            .all(|(i, id)| {
+                self.size_limits(id)
+                    .accepts(arrangement_pose(kind, i, selected.len()))
+            })
     }
 
     pub fn arrange_selection(&mut self, kind: Arrangement, allowed: WindowSet) {
-        if !self.can_arrange_selection(kind, allowed) { return; }
+        if !self.can_arrange_selection(kind, allowed) {
+            return;
+        }
         let selected = self.selection();
         // Back-to-front order makes cascaded title bars deterministic.
         let order = self.order;
-        for (i, id) in order.into_iter().filter(|&id| selected.contains(id)).enumerate() {
+        for (i, id) in order
+            .into_iter()
+            .filter(|&id| selected.contains(id))
+            .enumerate()
+        {
             self.set_pose(id, arrangement_pose(kind, i, selected.len()));
         }
     }
@@ -392,8 +406,12 @@ mod tests {
     #[test]
     fn over_capacity_tile_is_atomic_and_auxiliary_members_fit_in_bitset() {
         let mut d = Desktop::default();
-        for id in AppId::NATIVE { d.dispatch(id, Action::Restore); }
-        for id in AppId::AUXILIARY { assert!(d.open_auxiliary(id)); }
+        for id in AppId::NATIVE {
+            d.dispatch(id, Action::Restore);
+        }
+        for id in AppId::AUXILIARY {
+            assert!(d.open_auxiliary(id));
+        }
         d.select_all(all());
         assert_eq!(d.selection().len(), APP_COUNT);
         assert!(d.selection().contains(AppId::Auxiliary4));

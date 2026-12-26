@@ -287,18 +287,32 @@ pub(crate) fn controls(
     mut camera: Query<(&mut Transform, &mut Projection), With<DesktopCamera>>,
     mut cascade: Query<&mut CascadeShadowConfig, With<KeyLight>>,
     mut windows: Query<&mut Window, With<PrimaryWindow>>,
-    mut title_state: Local<Option<(CameraMode, bool, Option<wyndlet_core::AppId>, Option<String>)>>,
+    mut title_state: Local<
+        Option<(
+            CameraMode,
+            bool,
+            Option<wyndlet_core::AppId>,
+            Option<String>,
+        )>,
+    >,
 ) {
     let Ok(mut window) = windows.single_mut() else {
         return;
     };
     let title = (view.target(), view.transitioning(), capture.target());
     let label = title.2.map(|id| model.0.title(id));
-    if title_state.as_ref().is_none_or(|(mode, transitioning, app, old_label)|
-        (*mode, *transitioning, *app) != title || old_label.as_deref() != label) {
+    if title_state
+        .as_ref()
+        .is_none_or(|(mode, transitioning, app, old_label)| {
+            (*mode, *transitioning, *app) != title || old_label.as_deref() != label
+        })
+    {
         *title_state = Some((title.0, title.1, title.2, label.map(str::to_owned)));
         let suffix = if title.1 { " (switching)" } else { "" };
-        let input = label.map_or_else(|| "F6 app input".to_owned(), |name| format!("APP INPUT: {name} • Esc/F6 release"));
+        let input = label.map_or_else(
+            || "F6 app input".to_owned(),
+            |name| format!("APP INPUT: {name} • Esc/F6 release"),
+        );
         window.title = format!(
             "Wyndlet | {} | {:?}{} | Drag title • Right-drag rotate • 1–6 restore • R reset • F7 camera • F8 shadows • Shift align • Ctrl+arrows dock • Ctrl+click select • Ctrl+G group • Ctrl+T tile • F1 keyboard desk • {input}",
             settings.name, title.0, suffix
@@ -328,9 +342,10 @@ pub(crate) fn controls(
         |positive, negative| (keys.pressed(positive) as i32 - keys.pressed(negative) as i32) as f32;
     // Ctrl+arrow belongs to docking. Focused MediaSlide owns unmodified
     // navigation keys; Alt+arrow explicitly restores camera orbit there.
-    let cog_keys = model.0.focused().is_some_and(|id| {
-        model.0.presented(id) && spatial.root_input_enabled(id)
-    });
+    let cog_keys = model
+        .0
+        .focused()
+        .is_some_and(|id| model.0.presented(id) && spatial.root_input_enabled(id));
     let alt = keys.pressed(KeyCode::AltLeft) || keys.pressed(KeyCode::AltRight);
     if !keys.pressed(KeyCode::ControlLeft)
         && !keys.pressed(KeyCode::ControlRight)
@@ -344,7 +359,11 @@ pub(crate) fn controls(
                 * 0.65,
         );
     }
-    let wheel = if interaction.spatial_wheel { 0. } else { scroll.delta.y.clamp(-5.0, 5.0) };
+    let wheel = if interaction.spatial_wheel {
+        0.
+    } else {
+        scroll.delta.y.clamp(-5.0, 5.0)
+    };
     view.zoom(-wheel * 0.28 - axis(KeyCode::Equal, KeyCode::Minus) * dt * 5.0);
     if let Ok((mut transform, mut projection)) = camera.single_mut() {
         let target = view.transform();

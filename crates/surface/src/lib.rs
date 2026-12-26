@@ -3,19 +3,19 @@
 //! Logical input coordinates are independent of the negotiated pixel density.
 use std::io::{self, Read, Write};
 
-pub mod attachment;
 pub mod admitted_xpra;
-pub mod multiplex;
+pub mod attachment;
 pub mod metadata;
+pub mod multiplex;
 pub mod scene;
-pub mod spatial_graph;
-pub mod spatial_controls;
 pub mod spatial_clip;
+pub mod spatial_controls;
+pub mod spatial_events;
+pub mod spatial_graph;
+pub mod spatial_hover;
 pub mod spatial_motion;
 pub mod spatial_pointer;
-pub mod spatial_events;
 pub mod spatial_pointer_wire;
-pub mod spatial_hover;
 pub mod spatial_ui;
 
 pub const WIDTH: u32 = 480;
@@ -72,7 +72,11 @@ pub enum Input {
     /// Release a secondary surface, not its owning application.
     CloseSurface,
     /// USB HID keyboard usage, independent of the platform's keycode enum.
-    Key { usage: u16, pressed: bool, repeat: bool },
+    Key {
+        usage: u16,
+        pressed: bool,
+        repeat: bool,
+    },
     /// One committed Unicode scalar (not a physical key).
     Text(char),
     /// Scroll displacement in 1/120th of a logical wheel line.
@@ -89,7 +93,10 @@ pub fn valid_usage(usage: u16) -> bool {
 
 impl Input {
     pub fn is_keyboard_or_wheel(self) -> bool {
-        matches!(self, Self::Key { .. } | Self::Text(_) | Self::Wheel(..) | Self::Focus(_))
+        matches!(
+            self,
+            Self::Key { .. } | Self::Text(_) | Self::Wheel(..) | Self::Focus(_)
+        )
     }
 }
 
@@ -139,8 +146,13 @@ pub fn write_input(mut writer: impl Write, seq: u32, input: Input) -> io::Result
         Input::Right(x, y) => (5, x, y),
         Input::Configure(size) => (6, size.width() as i32, size.height() as i32),
         Input::CloseSurface => (7, 0, 0),
-        Input::Key { usage, pressed, repeat } if valid_usage(usage) && (!repeat || pressed) =>
-            (8, i32::from(usage), pressed as i32 | ((repeat as i32) << 1)),
+        Input::Key {
+            usage,
+            pressed,
+            repeat,
+        } if valid_usage(usage) && (!repeat || pressed) => {
+            (8, i32::from(usage), pressed as i32 | ((repeat as i32) << 1))
+        }
         Input::Text(ch) if !ch.is_control() => (9, ch as i32, 0),
         Input::Wheel(x, y) if (-960..=960).contains(&x) && (-960..=960).contains(&y) => (10, x, y),
         Input::Focus(focused) => (11, focused as i32, 0),
@@ -171,8 +183,21 @@ pub fn read_input(mut reader: impl Read) -> io::Result<Option<(u32, Input)>> {
         5 if in_surface(x, y) => Input::Right(x, y),
         6 => Input::Configure(Resolution::from_dimensions(x as u32, y as u32)?),
         7 if x == 0 && y == 0 => Input::CloseSurface,
-        8 if (0..=u16::MAX as i32).contains(&x) && valid_usage(x as u16) && matches!(y, 0 | 1 | 3) => Input::Key { usage: x as u16, pressed: y & 1 != 0, repeat: y & 2 != 0 },
-        9 if y == 0 => Input::Text(char::from_u32(x as u32).filter(|ch| !ch.is_control()).ok_or_else(|| invalid("invalid Unicode scalar"))?),
+        8 if (0..=u16::MAX as i32).contains(&x)
+            && valid_usage(x as u16)
+            && matches!(y, 0 | 1 | 3) =>
+        {
+            Input::Key {
+                usage: x as u16,
+                pressed: y & 1 != 0,
+                repeat: y & 2 != 0,
+            }
+        }
+        9 if y == 0 => Input::Text(
+            char::from_u32(x as u32)
+                .filter(|ch| !ch.is_control())
+                .ok_or_else(|| invalid("invalid Unicode scalar"))?,
+        ),
         10 if (-960..=960).contains(&x) && (-960..=960).contains(&y) => Input::Wheel(x, y),
         11 if matches!(x, 0 | 1) && y == 0 => Input::Focus(x == 1),
         12 if x == 0 && y == 0 => Input::Resync,
@@ -404,8 +429,17 @@ fn serve_stream(
         };
         let size = resolution.ok_or_else(|| invalid("Configure must precede input"))?;
         if input == Input::Resync {
-            write_frame(&mut writer, &Frame { seq, size, update: Update::Full(previous.clone()) })?;
-            expected = expected.checked_add(1).ok_or_else(|| invalid("sequence exhausted"))?;
+            write_frame(
+                &mut writer,
+                &Frame {
+                    seq,
+                    size,
+                    update: Update::Full(previous.clone()),
+                },
+            )?;
+            expected = expected
+                .checked_add(1)
+                .ok_or_else(|| invalid("sequence exhausted"))?;
             continue;
         }
         draw(input, size, &mut pixels);
@@ -438,8 +472,16 @@ mod tests {
             Input::Pointer(-30, 40),
             Input::Right(479, 279),
             Input::PointerGone,
-            Input::Key { usage: 0x4f, pressed: true, repeat: true },
-            Input::Key { usage: 0x4f, pressed: false, repeat: false },
+            Input::Key {
+                usage: 0x4f,
+                pressed: true,
+                repeat: true,
+            },
+            Input::Key {
+                usage: 0x4f,
+                pressed: false,
+                repeat: false,
+            },
             Input::Text('é'),
             Input::Text('🦀'),
             Input::Wheel(-120, 360),
@@ -473,8 +515,20 @@ mod tests {
 
     #[test]
     fn rejects_malformed_extended_input() {
-        for input in [Input::Key { usage: 0, pressed: true, repeat: false },
-            Input::Key { usage: 0x04, pressed: false, repeat: true }, Input::Text('\0'), Input::Wheel(961, 0)] {
+        for input in [
+            Input::Key {
+                usage: 0,
+                pressed: true,
+                repeat: false,
+            },
+            Input::Key {
+                usage: 0x04,
+                pressed: false,
+                repeat: true,
+            },
+            Input::Text('\0'),
+            Input::Wheel(961, 0),
+        ] {
             assert!(write_input(Vec::new(), 1, input).is_err());
         }
         let mut bytes = Vec::new();

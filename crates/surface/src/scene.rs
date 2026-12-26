@@ -37,7 +37,11 @@ pub struct SurfaceKey {
 
 impl ConnectionKey {
     pub fn surface(self, id: u64, incarnation: u64) -> SurfaceKey {
-        SurfaceKey { connection: self, id, incarnation }
+        SurfaceKey {
+            connection: self,
+            id,
+            incarnation,
+        }
     }
 }
 
@@ -61,44 +65,76 @@ struct Entry<T> {
 
 impl<T> SurfaceTree<T> {
     pub fn new(connection: ConnectionKey, capacity: usize) -> io::Result<Self> {
-        if connection.source == 0 || connection.epoch == 0 || capacity == 0
+        if connection.source == 0
+            || connection.epoch == 0
+            || capacity == 0
             || capacity > MAX_SURFACES_PER_CONNECTION
         {
             return Err(invalid("invalid surface connection or capacity"));
         }
-        Ok(Self { connection, capacity, highest: 0, live: BTreeMap::new(), disconnected: false })
+        Ok(Self {
+            connection,
+            capacity,
+            highest: 0,
+            live: BTreeMap::new(),
+            disconnected: false,
+        })
     }
 
-    pub fn len(&self) -> usize { self.live.len() }
-    pub fn is_empty(&self) -> bool { self.live.is_empty() }
+    pub fn len(&self) -> usize {
+        self.live.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.live.is_empty()
+    }
 
     pub fn key_for(&self, id: u64) -> Option<SurfaceKey> {
         self.live.get(&id).map(|entry| entry.key)
     }
 
     pub fn get(&self, key: SurfaceKey) -> Option<&T> {
-        self.live.get(&key.id).filter(|entry| entry.key == key).map(|entry| &entry.state)
+        self.live
+            .get(&key.id)
+            .filter(|entry| entry.key == key)
+            .map(|entry| &entry.state)
     }
 
     pub fn get_mut(&mut self, key: SurfaceKey) -> Option<&mut T> {
-        self.live.get_mut(&key.id).filter(|entry| entry.key == key).map(|entry| &mut entry.state)
+        self.live
+            .get_mut(&key.id)
+            .filter(|entry| entry.key == key)
+            .map(|entry| &mut entry.state)
     }
 
     pub fn parent(&self, key: SurfaceKey) -> Option<SurfaceKey> {
-        self.live.get(&key.id).filter(|entry| entry.key == key).and_then(|entry| entry.parent)
+        self.live
+            .get(&key.id)
+            .filter(|entry| entry.key == key)
+            .and_then(|entry| entry.parent)
     }
 
     pub fn check_open(&self, key: SurfaceKey, parent: Option<SurfaceKey>) -> io::Result<()> {
-        if self.disconnected || key.connection != self.connection || key.id == 0
-            || key.incarnation <= self.highest || self.live.contains_key(&key.id)
-            || self.live.len() >= self.capacity || parent.is_some_and(|p| self.get(p).is_none())
+        if self.disconnected
+            || key.connection != self.connection
+            || key.id == 0
+            || key.incarnation <= self.highest
+            || self.live.contains_key(&key.id)
+            || self.live.len() >= self.capacity
+            || parent.is_some_and(|p| self.get(p).is_none())
         {
-            return Err(invalid("invalid, stale or over-capacity surface announcement"));
+            return Err(invalid(
+                "invalid, stale or over-capacity surface announcement",
+            ));
         }
         Ok(())
     }
 
-    pub fn open(&mut self, key: SurfaceKey, parent: Option<SurfaceKey>, state: T) -> io::Result<()> {
+    pub fn open(
+        &mut self,
+        key: SurfaceKey,
+        parent: Option<SurfaceKey>,
+        state: T,
+    ) -> io::Result<()> {
         self.check_open(key, parent)?;
         self.highest = key.incarnation;
         self.live.insert(key.id, Entry { key, parent, state });
@@ -116,7 +152,11 @@ impl<T> SurfaceTree<T> {
     /// closure into ordered descendant retirement or whole-session disconnect.
     pub fn retire(&mut self, key: SurfaceKey) -> io::Result<T> {
         self.check_retire(key)?;
-        Ok(self.live.remove(&key.id).expect("checked live surface").state)
+        Ok(self
+            .live
+            .remove(&key.id)
+            .expect("checked live surface")
+            .state)
     }
 
     /// Reject a stale disconnect instead of retiring a replacement connection.
@@ -140,7 +180,10 @@ pub struct RasterSize {
 impl RasterSize {
     pub fn new(width: u32, height: u32) -> io::Result<Self> {
         let bytes = u64::from(width) * u64::from(height);
-        if width == 0 || height == 0 || width > MAX_DIMENSION || height > MAX_DIMENSION
+        if width == 0
+            || height == 0
+            || width > MAX_DIMENSION
+            || height > MAX_DIMENSION
             || bytes > (MAX_RASTER_BYTES / 4) as u64
         {
             return Err(invalid("invalid or oversized decoded raster"));
@@ -148,14 +191,27 @@ impl RasterSize {
         Ok(Self { width, height })
     }
 
-    pub fn width(self) -> u32 { self.width }
-    pub fn height(self) -> u32 { self.height }
-    pub fn byte_len(self) -> usize { self.width as usize * self.height as usize * 4 }
+    pub fn width(self) -> u32 {
+        self.width
+    }
+    pub fn height(self) -> u32 {
+        self.height
+    }
+    pub fn byte_len(self) -> usize {
+        self.width as usize * self.height as usize * 4
+    }
 
     pub fn damage_len(self, rect: DamageRect) -> io::Result<usize> {
-        if rect.width == 0 || rect.height == 0
-            || rect.x.checked_add(rect.width).is_none_or(|x| x > self.width)
-            || rect.y.checked_add(rect.height).is_none_or(|y| y > self.height)
+        if rect.width == 0
+            || rect.height == 0
+            || rect
+                .x
+                .checked_add(rect.width)
+                .is_none_or(|x| x > self.width)
+            || rect
+                .y
+                .checked_add(rect.height)
+                .is_none_or(|y| y > self.height)
         {
             return Err(invalid("damage outside decoded raster"));
         }
@@ -197,21 +253,39 @@ impl RasterUpdate {
             // An unchanged acknowledgement does not consume a pixel revision.
             Update::Unchanged => false,
         };
-        if revision == 0 || !valid { return Err(invalid("invalid decoded pixel update")); }
-        Ok(Self { revision, size, update })
+        if revision == 0 || !valid {
+            return Err(invalid("invalid decoded pixel update"));
+        }
+        Ok(Self {
+            revision,
+            size,
+            update,
+        })
     }
 
-    pub fn revision(&self) -> u64 { self.revision }
-    pub fn size(&self) -> RasterSize { self.size }
-    pub fn is_full(&self) -> bool { matches!(&self.update, Update::Full(_)) }
-    pub fn into_update(self) -> Update { self.update }
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+    pub fn size(&self) -> RasterSize {
+        self.size
+    }
+    pub fn is_full(&self) -> bool {
+        matches!(&self.update, Update::Full(_))
+    }
+    pub fn into_update(self) -> Update {
+        self.update
+    }
 }
 
 /// A renderer acknowledges an update only after installing its pixels. A
 /// missing update, changed dimensions without a full baseline, or discarded
 /// texture cannot be repaired by a delta. A newer full frame can bridge a gap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RasterDecision { Apply, IgnoreStale, NeedFull }
+pub enum RasterDecision {
+    Apply,
+    IgnoreStale,
+    NeedFull,
+}
 
 #[derive(Debug, Default)]
 pub struct RasterBaseline {
@@ -220,13 +294,21 @@ pub struct RasterBaseline {
 }
 
 impl RasterBaseline {
-    pub fn revision(&self) -> u64 { self.revision }
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
 
     pub fn inspect(&self, raster: &RasterUpdate) -> RasterDecision {
-        if raster.revision <= self.revision { RasterDecision::IgnoreStale }
-        else if raster.is_full() || (self.size == Some(raster.size)
-            && self.revision.checked_add(1) == Some(raster.revision)) { RasterDecision::Apply }
-        else { RasterDecision::NeedFull }
+        if raster.revision <= self.revision {
+            RasterDecision::IgnoreStale
+        } else if raster.is_full()
+            || (self.size == Some(raster.size)
+                && self.revision.checked_add(1) == Some(raster.revision))
+        {
+            RasterDecision::Apply
+        } else {
+            RasterDecision::NeedFull
+        }
     }
 
     /// Call only after successful installation, never on a dropped update.
@@ -236,14 +318,20 @@ impl RasterBaseline {
         self.size = Some(size);
     }
 
-    pub fn invalidate(&mut self) { self.size = None; }
+    pub fn invalidate(&mut self) {
+        self.size = None;
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     fn connection(backend: BackendKind, source: u64, epoch: u64) -> ConnectionKey {
-        ConnectionKey { backend, source, epoch }
+        ConnectionKey {
+            backend,
+            source,
+            epoch,
+        }
     }
 
     #[test]
@@ -285,9 +373,24 @@ mod tests {
         assert!(RasterSize::new(0, 100).is_err());
         let size = RasterSize::new(7, 3).unwrap();
         let mut pixels = vec![0; size.byte_len()];
-        let rect = DamageRect { x: 5, y: 1, width: 2, height: 2 };
+        let rect = DamageRect {
+            x: 5,
+            y: 1,
+            width: 2,
+            height: 2,
+        };
         assert!(size.apply_damage(rect, &[1; 15], &mut pixels).is_err());
-        assert!(size.apply_damage(DamageRect { x: u32::MAX, ..rect }, &[1; 16], &mut pixels).is_err());
+        assert!(
+            size.apply_damage(
+                DamageRect {
+                    x: u32::MAX,
+                    ..rect
+                },
+                &[1; 16],
+                &mut pixels
+            )
+            .is_err()
+        );
         assert!(pixels.iter().all(|&p| p == 0));
         size.apply_damage(rect, &[1; 16], &mut pixels).unwrap();
         assert_eq!(&pixels[48..56], &[1; 8]);
@@ -299,22 +402,48 @@ mod tests {
     fn revisions_reject_gaps_stale_and_unbased_resize() {
         let size = RasterSize::new(5, 3).unwrap();
         let resized = RasterSize::new(6, 4).unwrap();
-        let full = |revision, size: RasterSize| RasterUpdate::new(revision, size, Update::Full(vec![0; size.byte_len()])).unwrap();
-        let delta = |revision, size| RasterUpdate::new(revision, size, Update::Damage(DamageRect { x: 0, y: 0, width: 1, height: 1 }, vec![7; 4])).unwrap();
+        let full = |revision, size: RasterSize| {
+            RasterUpdate::new(revision, size, Update::Full(vec![0; size.byte_len()])).unwrap()
+        };
+        let delta = |revision, size| {
+            RasterUpdate::new(
+                revision,
+                size,
+                Update::Damage(
+                    DamageRect {
+                        x: 0,
+                        y: 0,
+                        width: 1,
+                        height: 1,
+                    },
+                    vec![7; 4],
+                ),
+            )
+            .unwrap()
+        };
         let mut baseline = RasterBaseline::default();
         assert_eq!(baseline.inspect(&delta(1, size)), RasterDecision::NeedFull);
         assert_eq!(baseline.inspect(&full(1, size)), RasterDecision::Apply);
         baseline.installed(1, size);
         assert_eq!(baseline.inspect(&delta(2, size)), RasterDecision::Apply);
         assert_eq!(baseline.inspect(&delta(3, size)), RasterDecision::NeedFull);
-        assert_eq!(baseline.inspect(&delta(2, resized)), RasterDecision::NeedFull);
-        assert_eq!(baseline.inspect(&full(1, size)), RasterDecision::IgnoreStale);
+        assert_eq!(
+            baseline.inspect(&delta(2, resized)),
+            RasterDecision::NeedFull
+        );
+        assert_eq!(
+            baseline.inspect(&full(1, size)),
+            RasterDecision::IgnoreStale
+        );
         baseline.invalidate();
         assert_eq!(baseline.inspect(&delta(2, size)), RasterDecision::NeedFull);
         assert_eq!(baseline.inspect(&full(9, resized)), RasterDecision::Apply);
         baseline.installed(9, resized);
         assert_eq!(baseline.inspect(&delta(10, resized)), RasterDecision::Apply);
-        assert_eq!(baseline.inspect(&delta(8, resized)), RasterDecision::IgnoreStale);
+        assert_eq!(
+            baseline.inspect(&delta(8, resized)),
+            RasterDecision::IgnoreStale
+        );
         assert!(RasterUpdate::new(1, size, Update::Unchanged).is_err());
         assert!(RasterUpdate::new(1, size, Update::Full(vec![0; 2])).is_err());
     }

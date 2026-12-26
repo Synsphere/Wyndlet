@@ -88,14 +88,22 @@ impl Record {
         }
         // Bound the read even if a malformed file grows after the metadata check.
         let mut bytes = Vec::new();
-        fs::File::open(path)?.take(RECORD_SIZE as u64 + 1).read_to_end(&mut bytes)?;
+        fs::File::open(path)?
+            .take(RECORD_SIZE as u64 + 1)
+            .read_to_end(&mut bytes)?;
         if bytes.len() != RECORD_SIZE || &bytes[..8] != MAGIC {
             return Err(error("unsupported attachment record"));
         }
         let pid = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
         let port = u16::from_le_bytes(bytes[12..14].try_into().unwrap());
-        if pid == 0 || port == 0 { return Err(error("invalid attachment endpoint")); }
-        Ok(Some(Self { pid, port, token: bytes[14..46].try_into().unwrap() }))
+        if pid == 0 || port == 0 {
+            return Err(error("invalid attachment endpoint"));
+        }
+        Ok(Some(Self {
+            pid,
+            port,
+            token: bytes[14..46].try_into().unwrap(),
+        }))
     }
 
     fn publish(&self, path: &Path) -> io::Result<()> {
@@ -108,7 +116,9 @@ impl Record {
         }
         // Publish fully written bytes without replacing a previous endpoint.
         // A hard link is atomic and fails if another process owns the name.
-        let parent = path.parent().ok_or_else(|| error("missing attachment directory"))?;
+        let parent = path
+            .parent()
+            .ok_or_else(|| error("missing attachment directory"))?;
         let temporary = parent.join(format!(".attach-{}-{}", self.pid, encode_token(&secret()?)));
         let result = (|| {
             let mut file = options.open(&temporary)?;
@@ -146,7 +156,9 @@ impl Record {
         stream.write_all(&proof(&self.token, b"client", mode, &client, &server, pid))?;
         let mut ack = [0];
         stream.read_exact(&mut ack)?;
-        if ack != [1] { return Err(error("attachment authentication rejected")); }
+        if ack != [1] {
+            return Err(error("attachment authentication rejected"));
+        }
         stream.set_read_timeout(None)?;
         stream.set_write_timeout(Some(Duration::from_secs(5)))?;
         Ok(stream)
@@ -156,7 +168,14 @@ impl Record {
 fn equal(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |d, (&x, &y)| d | (x ^ y)) == 0
 }
-fn proof(token: &[u8; 32], role: &[u8], mode: u8, client: &[u8; 32], server: &[u8; 32], pid: u32) -> [u8; 32] {
+fn proof(
+    token: &[u8; 32],
+    role: &[u8],
+    mode: u8,
+    client: &[u8; 32],
+    server: &[u8; 32],
+    pid: u32,
+) -> [u8; 32] {
     let mut mac = blake3::Hasher::new_keyed(token);
     mac.update(MAGIC);
     mac.update(role);
@@ -174,16 +193,28 @@ fn authenticate(stream: &mut TcpStream, record: &Record) -> io::Result<bool> {
     stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
     let mut hello = [0; 41];
     stream.read_exact(&mut hello)?;
-    if &hello[..8] != MAGIC || hello[8] > 1 { return Err(error("invalid attachment handshake")); }
+    if &hello[..8] != MAGIC || hello[8] > 1 {
+        return Err(error("invalid attachment handshake"));
+    }
     let mode = hello[8];
     let client: [u8; 32] = hello[9..].try_into().unwrap();
     let server = secret()?;
     stream.write_all(&server)?;
     stream.write_all(&record.pid.to_le_bytes())?;
-    stream.write_all(&proof(&record.token, b"server", mode, &client, &server, record.pid))?;
+    stream.write_all(&proof(
+        &record.token,
+        b"server",
+        mode,
+        &client,
+        &server,
+        record.pid,
+    ))?;
     let mut received = [0; 32];
     stream.read_exact(&mut received)?;
-    if !equal(&received, &proof(&record.token, b"client", mode, &client, &server, record.pid)) {
+    if !equal(
+        &received,
+        &proof(&record.token, b"client", mode, &client, &server, record.pid),
+    ) {
         return Err(error("attachment client authentication failed"));
     }
     stream.write_all(&[1])?;
@@ -204,8 +235,13 @@ impl Host {
             (None, Err(std::env::VarError::NotPresent)) => Ok(None),
             (Some(path), Ok(token)) => {
                 let path = PathBuf::from(path);
-                if !path.is_absolute() { return Err(error("attachment path must be absolute")); }
-                Ok(Some(Self { path, token: decode_token(&token)? }))
+                if !path.is_absolute() {
+                    return Err(error("attachment path must be absolute"));
+                }
+                Ok(Some(Self {
+                    path,
+                    token: decode_token(&token)?,
+                }))
             }
             _ => Err(error("incomplete attachment launch environment")),
         }
@@ -214,13 +250,19 @@ impl Host {
     pub fn serve(self, mut connection: impl FnMut(TcpStream) -> io::Result<()>) -> io::Result<()> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         listener.set_nonblocking(true)?;
-        let record = Record { pid: std::process::id(), port: listener.local_addr()?.port(), token: self.token };
+        let record = Record {
+            pid: std::process::id(),
+            port: listener.local_addr()?.port(),
+            token: self.token,
+        };
         record.publish(&self.path)?;
         let mut deadline = Instant::now() + FIRST_ATTACH_TIMEOUT;
         while Instant::now() < deadline {
             match listener.accept() {
                 Ok((mut stream, peer)) => {
-                    if !peer.ip().is_loopback() { continue; }
+                    if !peer.ip().is_loopback() {
+                        continue;
+                    }
                     match authenticate(&mut stream, &record) {
                         Ok(true) => return Ok(()), // explicit authenticated application close
                         Ok(false) => {
@@ -232,10 +274,14 @@ impl Host {
                             let _ = stream.shutdown(Shutdown::Both);
                             deadline = Instant::now() + IDLE_TIMEOUT;
                         }
-                        Err(_) => { let _ = stream.shutdown(Shutdown::Both); }
+                        Err(_) => {
+                            let _ = stream.shutdown(Shutdown::Both);
+                        }
                     }
                 }
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(25)),
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(25))
+                }
                 Err(err) => return Err(err),
             }
         }
@@ -260,10 +306,16 @@ mod tests {
     }
     #[test]
     fn authenticated_stream_preserves_server_state_and_quits() {
-        let path = std::env::temp_dir().join(format!("wyndlet-attach-test-{}", encode_token(&secret().unwrap())));
+        let path = std::env::temp_dir().join(format!(
+            "wyndlet-attach-test-{}",
+            encode_token(&secret().unwrap())
+        ));
         fs::create_dir(&path).unwrap();
         let record_path = path.join("app");
-        let host = Host { path: record_path.clone(), token: secret().unwrap() };
+        let host = Host {
+            path: record_path.clone(),
+            token: secret().unwrap(),
+        };
         let task = thread::spawn(move || {
             let mut state = 0u8;
             host.serve(|mut stream| {
@@ -271,11 +323,14 @@ mod tests {
                 stream.read_exact(&mut input)?;
                 state += input[0];
                 stream.write_all(&[state])
-            }).unwrap();
+            })
+            .unwrap();
         });
         let deadline = Instant::now() + Duration::from_secs(5);
         let record = loop {
-            if let Some(record) = Record::read(&record_path).unwrap() { break record; }
+            if let Some(record) = Record::read(&record_path).unwrap() {
+                break record;
+            }
             assert!(Instant::now() < deadline);
             thread::sleep(Duration::from_millis(10));
         };

@@ -2,7 +2,10 @@
 //! State is held exclusively in this process; minimise never resets it.
 use std::time::{SystemTime, UNIX_EPOCH};
 use wyndlet_native_apps::{Canvas, Rgb};
-use wyndlet_surface::{Input, Resolution, multiplex::{PRIMARY, serve_multi}};
+use wyndlet_surface::{
+    Input, Resolution,
+    multiplex::{PRIMARY, serve_multi},
+};
 
 const SIDE: usize = 9;
 const CELLS: usize = SIDE * SIDE;
@@ -130,7 +133,11 @@ impl Game {
                 self.wheel_remainder = 0;
                 return;
             }
-            Input::Key { usage, pressed: true, .. } if self.keyboard_focus => {
+            Input::Key {
+                usage,
+                pressed: true,
+                ..
+            } if self.keyboard_focus => {
                 match usage {
                     0x4f => self.move_cursor(1, 0),
                     0x50 => self.move_cursor(-1, 0),
@@ -297,23 +304,40 @@ fn help(surface: u32, resolution: Resolution, pixels: &mut [u8]) {
 }
 
 fn main() -> std::io::Result<()> {
-    let seed = SystemTime::now().duration_since(UNIX_EPOCH).map_or(1, |t| t.as_nanos() as u64) ^ u64::from(std::process::id());
+    let seed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(1, |t| t.as_nanos() as u64)
+        ^ u64::from(std::process::id());
     let mut game = Game::new(seed);
-    serve_multi(|surface| wyndlet_surface::metadata::Metadata {
-        title: if surface == PRIMARY { "Minesweeper" } else { "Mine Help" }.into(),
-        icon: [0x18, 0x5A, 0x3C, 0xFF, 0xFF, 0x3C, 0x5A, 0x18],
-        limits: if surface == PRIMARY { [75, 155, 55, 155] } else { [90, 135, 80, 130] },
-    }, |surface, input, resolution, pixels| {
-        if surface != PRIMARY {
-            help(surface, resolution, pixels);
-            return false;
-        }
-        let show_help = matches!(input, Input::Left(x, y) if (368..468).contains(&x) && (233..265).contains(&y))
-            || (game.keyboard_focus && matches!(input, Input::Text('h' | 'H')));
-        if !show_help { game.input(input); }
-        game.draw(resolution, pixels);
-        show_help
-    })
+    serve_multi(
+        |surface| wyndlet_surface::metadata::Metadata {
+            title: if surface == PRIMARY {
+                "Minesweeper"
+            } else {
+                "Mine Help"
+            }
+            .into(),
+            icon: [0x18, 0x5A, 0x3C, 0xFF, 0xFF, 0x3C, 0x5A, 0x18],
+            limits: if surface == PRIMARY {
+                [75, 155, 55, 155]
+            } else {
+                [90, 135, 80, 130]
+            },
+        },
+        |surface, input, resolution, pixels| {
+            if surface != PRIMARY {
+                help(surface, resolution, pixels);
+                return false;
+            }
+            let show_help = matches!(input, Input::Left(x, y) if (368..468).contains(&x) && (233..265).contains(&y))
+                || (game.keyboard_focus && matches!(input, Input::Text('h' | 'H')));
+            if !show_help {
+                game.input(input);
+            }
+            game.draw(resolution, pixels);
+            show_help
+        },
+    )
 }
 
 #[cfg(test)]
@@ -350,7 +374,11 @@ mod tests {
     #[test]
     fn keyboard_and_wheel_are_scoped_to_focus() {
         let mut game = Game::new(42);
-        let right = Input::Key { usage: 0x4f, pressed: true, repeat: false };
+        let right = Input::Key {
+            usage: 0x4f,
+            pressed: true,
+            repeat: false,
+        };
         game.input(right);
         assert_eq!(game.cursor, 0);
         game.input(Input::Focus(true));
@@ -362,7 +390,11 @@ mod tests {
         assert_eq!(game.cursor, 1);
         game.input(Input::Wheel(0, -60));
         assert_eq!(game.cursor, 10);
-        game.input(Input::Key { usage: 0x2c, pressed: true, repeat: false });
+        game.input(Input::Key {
+            usage: 0x2c,
+            pressed: true,
+            repeat: false,
+        });
         assert!(game.cells[10].revealed);
         game.input(Input::Text('n'));
         assert_eq!(game.status, Status::Ready);

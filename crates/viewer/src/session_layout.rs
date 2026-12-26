@@ -114,7 +114,9 @@ fn id_name(id: AppId) -> String {
 }
 
 fn parse_id(name: &str) -> Result<AppId, String> {
-    if name == "minesweeper-help" { return Ok(AppId::Auxiliary1); }
+    if name == "minesweeper-help" {
+        return Ok(AppId::Auxiliary1);
+    }
     AppId::ALL
         .into_iter()
         .find(|&id| id_name(id) == name)
@@ -246,7 +248,11 @@ impl Wire {
             };
         }
         // Preserve old order, prepending exactly the IDs not present in that profile.
-        let missing: Vec<_> = desktop.order.into_iter().filter(|id| id.index() >= count).collect();
+        let missing: Vec<_> = desktop
+            .order
+            .into_iter()
+            .filter(|id| id.index() >= count)
+            .collect();
         desktop.order[..APP_COUNT - count].copy_from_slice(&missing);
         for (index, name) in self.back_to_front.iter().enumerate() {
             desktop.order[index + APP_COUNT - count] = parse(name)?;
@@ -625,18 +631,25 @@ mod tests {
         let before = Snapshot::capture(&desktop, &View::default());
         let mut wire = Wire::from_snapshot(&before);
         wire.profile = NATIVE_PROFILE.into();
-        wire.windows.retain(|w| !parse_id(&w.id).unwrap().is_auxiliary());
-        wire.back_to_front.retain(|id| !parse_id(id).unwrap().is_auxiliary());
+        wire.windows
+            .retain(|w| !parse_id(&w.id).unwrap().is_auxiliary());
+        wire.back_to_front
+            .retain(|id| !parse_id(id).unwrap().is_auxiliary());
         assert_eq!(wire.decode().unwrap(), before);
         let mut old = Wire::from_snapshot(&before);
         old.profile = MULTI_PROFILE.into();
         old.windows.retain(|w| parse_id(&w.id).unwrap().index() < 7);
-        old.back_to_front.retain(|id| parse_id(id).unwrap().index() < 7);
+        old.back_to_front
+            .retain(|id| parse_id(id).unwrap().index() < 7);
         for w in &mut old.windows {
-            if w.id == "surface-1" { w.id = "minesweeper-help".into(); }
+            if w.id == "surface-1" {
+                w.id = "minesweeper-help".into();
+            }
         }
         for id in &mut old.back_to_front {
-            if id == "surface-1" { *id = "minesweeper-help".into(); }
+            if id == "surface-1" {
+                *id = "minesweeper-help".into();
+            }
         }
         assert_eq!(old.decode().unwrap(), before);
         assert!(desktop.open_auxiliary(AppId::Auxiliary1));

@@ -145,8 +145,21 @@ impl Command {
             Self::Show => !app.is_auxiliary() || model.window(app).mode != Mode::Closed,
             Self::Minimise | Self::Maximise | Self::Close => visible,
             Self::Undock => normal && model.docked_slot(app).is_some(),
-            Self::Dock(slot) => normal && (model.docked_slot(app) == Some(slot) || model.size_limits(app).accepts(slot.pose())),
-            Self::Resize(x, y) => normal && model.window(app).pose != model.window(app).pose.resized_with_limits(f32::from(x) * STEP, f32::from(y) * STEP, false, model.size_limits(app)),
+            Self::Dock(slot) => {
+                normal
+                    && (model.docked_slot(app) == Some(slot)
+                        || model.size_limits(app).accepts(slot.pose()))
+            }
+            Self::Resize(x, y) => {
+                normal
+                    && model.window(app).pose
+                        != model.window(app).pose.resized_with_limits(
+                            f32::from(x) * STEP,
+                            f32::from(y) * STEP,
+                            false,
+                            model.size_limits(app),
+                        )
+            }
             Self::SelectAll => !allowed
                 .intersection(WindowSet::from_filter(|id| model.selectable(id)))
                 .is_empty(),

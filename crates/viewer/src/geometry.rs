@@ -94,8 +94,14 @@ pub fn lettering(text: &str, pixel: f32, depth: f32) -> Mesh {
 /// Bounded app-supplied monochrome icon and extruded title in one mesh.
 /// Shrink glyph pitch to fit fixed chrome, not the title bar hitbox.
 pub fn window_badge(text: &str, icon: [u8; 8], max_width: f32, pixel: f32, depth: f32) -> Mesh {
-    let cells = text.len().saturating_mul(6).saturating_sub(1) + if icon == [0; 8] { 0 } else { 10 };
-    label_mesh(text, icon, pixel.min(max_width / cells.max(1) as f32), depth)
+    let cells =
+        text.len().saturating_mul(6).saturating_sub(1) + if icon == [0; 8] { 0 } else { 10 };
+    label_mesh(
+        text,
+        icon,
+        pixel.min(max_width / cells.max(1) as f32),
+        depth,
+    )
 }
 
 fn label_mesh(text: &str, icon: [u8; 8], pixel: f32, depth: f32) -> Mesh {
@@ -108,9 +114,17 @@ fn label_mesh(text: &str, icon: [u8; 8], pixel: f32, depth: f32) -> Mesh {
     for (row, bits) in icon.into_iter().enumerate() {
         for column in 0..8 {
             if bits & (1 << (7 - column)) != 0 {
-                block(&mut positions, &mut normals, &mut uvs,
-                    Vec3::new(left + (column as f32 + 0.5) * pixel, (3.5 - row as f32) * pixel, 0.),
-                    Vec3::new(pixel * 0.47, pixel * 0.47, depth / 2.));
+                block(
+                    &mut positions,
+                    &mut normals,
+                    &mut uvs,
+                    Vec3::new(
+                        left + (column as f32 + 0.5) * pixel,
+                        (3.5 - row as f32) * pixel,
+                        0.,
+                    ),
+                    Vec3::new(pixel * 0.47, pixel * 0.47, depth / 2.),
+                );
             }
         }
     }

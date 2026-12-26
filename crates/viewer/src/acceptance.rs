@@ -104,7 +104,14 @@ pub(crate) fn trace_scene(
             if let Part::Spatial { node, .. } = hit.part {
                 if let Ok(point) = camera.world_to_viewport(transform, global.translation()) {
                     let point = point * window.scale_factor() as f32;
-                    if point.is_finite() { points.push(format!("\"{}:spatial-{node}\":[{:.0},{:.0}]", hit.app.index(), point.x, point.y)); }
+                    if point.is_finite() {
+                        points.push(format!(
+                            "\"{}:spatial-{node}\":[{:.0},{:.0}]",
+                            hit.app.index(),
+                            point.x,
+                            point.y
+                        ));
+                    }
                 }
             }
         }
@@ -124,7 +131,11 @@ pub(crate) fn trace_scene(
                 ("new", 418.0, 25.0),
                 ("help", 418.0, 249.0),
             ],
-            AppId::Xeyes => &[("left-eye", 141.0, 142.0), ("right-eye", 339.0, 142.0), ("delayed-about", 370.0, 261.0)],
+            AppId::Xeyes => &[
+                ("left-eye", 141.0, 142.0),
+                ("right-eye", 339.0, 142.0),
+                ("delayed-about", 370.0, 261.0),
+            ],
             _ => &[],
         };
         for &(label, x, y) in samples {
@@ -201,18 +212,24 @@ pub(crate) fn trace_scene(
     let desk_page = desk.page_name();
     let desk_focus = serde_json::to_string(&desk.focused_label(&model.0)).expect("JSON string");
     let native = serde_json::to_string(&apps.report()).expect("native process trace");
-    let connections = serde_json::to_string(&apps.connection_report()).expect("native connection trace");
+    let connections =
+        serde_json::to_string(&apps.connection_report()).expect("native connection trace");
     let surfaces = serde_json::to_string(&apps.surface_report()).expect("native surface trace");
-    let auxiliary = serde_json::to_string(&apps.auxiliary_report()).expect("auxiliary surface trace");
-    let auxiliaries = serde_json::to_string(&apps.auxiliaries_report()).expect("all auxiliary surfaces");
+    let auxiliary =
+        serde_json::to_string(&apps.auxiliary_report()).expect("auxiliary surface trace");
+    let auxiliaries =
+        serde_json::to_string(&apps.auxiliaries_report()).expect("all auxiliary surfaces");
     let metadata = serde_json::to_string(&apps.metadata_report()).expect("window metadata trace");
     let denied = serde_json::to_string(&apps.denied_report()).expect("denied surface count");
     let app_input = capture.target().map_or(-1, |app| app.index() as i32);
-    let spatial_instances = serde_json::to_string(&spatial.all_traces()).expect("spatial instances trace");
+    let spatial_instances =
+        serde_json::to_string(&spatial.all_traces()).expect("spatial instances trace");
     let spatial_state = serde_json::to_string(&spatial.trace()).expect("spatial process trace");
     let spatial_nodes = serde_json::to_string(&spatial.node_trace()).expect("spatial nodes trace");
-    let spatial_groups = serde_json::to_string(&spatial.group_trace()).expect("spatial group trace");
-    let spatial_render = serde_json::to_string(&spatial.render_trace()).expect("spatial render trace");
+    let spatial_groups =
+        serde_json::to_string(&spatial.group_trace()).expect("spatial group trace");
+    let spatial_render =
+        serde_json::to_string(&spatial.render_trace()).expect("spatial render trace");
     let line = format!(
         "{{\"spatialInstances\":{spatial_instances},\"spatialApp\":{spatial_state},\"spatialNodes\":{spatial_nodes},\"spatialGroups\":{spatial_groups},\"spatialRender\":{spatial_render},\"appInput\":{app_input},\"nativeSurfaces\":{surfaces},\"nativeMetadata\":{metadata},\"nativeAuxiliary\":{auxiliary},\"nativeAuxiliaries\":{auxiliaries},\"nativeDenied\":{denied},\"nativeApps\":{native},\"nativeConnections\":{connections},\"deskOpen\":{desk_open},\"deskApp\":{desk_app},\"deskPage\":\"{desk_page}\",\"deskFocus\":{desk_focus},\"focused\":{focused},\"order\":{order:?},\"cameraOrbits\":{orbits:?},\"grabbed\":{grabbed},\"selection\":[{selection}],\"groups\":[{groups}],\"snapGuides\":[{guide_x},{guide_y}],\"pressed\":{pressed},\"hovered\":{hovered},\"depression\":{depression:.5},\"settled\":{settled},\"keyShadows\":{shadows},\"cameraMode\":\"{mode}\",\"cameraTarget\":\"{:?}\",\"cameraTransition\":{},\"cameraFlatten\":{:.5},\"cameraOrbit\":[{:.5},{:.5}],\"cameraZoom\":{:.5},\"windowFocused\":{},\"windows\":[{}],\"points\":{{{}}}}}",
         view.target(),
