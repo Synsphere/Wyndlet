@@ -143,5 +143,11 @@ Run the native preview with recording enabled. Capture focused Minesweeper with 
 
 ### M3.7 asynchronous native events
 
-- [ ] Run the display-free process test and verify that Xeyes emits multiple WYE6 updates while the input pipe stays open with no commands, changes density without corrupting the baseline, and announces a delayed About on its own event sequence. Verify orderly EOF.
+- [ ] Run the display-free process test and verify that Xeyes emits multiple asynchronous updates while the input pipe stays open with no commands, changes density without corrupting the baseline, and announces a delayed About on its own event sequence. Verify orderly EOF.
 - [ ] In the real native preview, toggle autonomous motion, keep the pointer stationary, and confirm that the event counter advances while the command acknowledgement counter is unchanged. Capture both animation phases and the timer-created About with the same PID. Close that window independently. Retain the PNGs, video, trace, exact commit and renderer backend. See [M3.7](m3-async-events.md).
+
+### M3.8 surface refresh and recovery
+
+- [ ] Run the lightweight native-protocol job and display-free smoke; verify Resync returns the exact last published raster at both densities, including interleaved timed events and auxiliary surfaces, without invoking app input or changing metadata.
+- [ ] Exercise a missing local pixel baseline and confirm subsequent deltas are suppressed until a full frame arrives. Malformed or out-of-order IPC must still terminate that connection.
+- [ ] Use F10 on focused Minesweeper with a changed board; verify the same PID/epoch, geometry and game pixels. In the isolated native preview, crash Xeyes, focus its failed shell and use Shift+F10. Verify a fresh PID and epoch without moving the primary window or restarting Minesweeper. Retain actual PNGs, recording, trace, commit and backend. See [M3.8](m3-recovery.md).

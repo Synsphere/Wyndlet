@@ -36,3 +36,5 @@ Historical plans reconstruct the initial design discussion and its assumptions, 
 - [M3.6 native window metadata and hierarchy](m3-window-metadata.md) — bounded app-supplied chrome and size policy, nested child retirement, wire framing and visual qualification.
 
 - [M3.7 asynchronous native events](m3-async-events.md) — app-owned timers, ordered event/reply streams, backpressure, validation and qualification.
+
+- [M3.8 surface refresh and recovery](m3-recovery.md) — full-baseline resync, epoch-safe restart, lightweight native-protocol CI and evidence requirements.

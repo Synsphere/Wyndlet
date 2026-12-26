@@ -8,7 +8,7 @@ from native_apps_smoke import ENVELOPE, HEADER, WIDTH, HEIGHT, command, configur
 def packet(seq, kind, w, h, rect, data, surface=1, opened=0, metadata='auto', event=False):
     if metadata == 'auto':
         metadata = DEFAULT_METADATA if kind == 128 else None
-    return ENVELOPE.pack(b'WYE6' if event else b'WYM6', surface, opened) + metadata_bytes(metadata) + HEADER.pack(b'WYAP', 3, kind, 0, seq, w, h, *rect, len(data)) + data
+    return ENVELOPE.pack(b'WYE7' if event else b'WYM7', surface, opened) + metadata_bytes(metadata) + HEADER.pack(b'WYAP', 4, kind, 0, seq, w, h, *rect, len(data)) + data
 
 
 class NativeSurfaceTests(unittest.TestCase):
@@ -128,6 +128,25 @@ class NativeSurfaceTests(unittest.TestCase):
             list(frames(wire + ack(6, 2), inputs + [command(6, 7, surface=2)]))
         decoded = list(frames(wire + ack(6, 3) + ack(7, 2), inputs + [command(6, 7, surface=3), command(7, 7, surface=2)]))
         self.assertTrue(decoded[-1][1]['closed'])
+
+    def test_resync_is_full_current_raster_without_metadata(self):
+        damage = packet(1, 129, WIDTH, HEIGHT, (0, 0, 1, 1), bytes([9, 8, 7, 255]), event=True)
+        pixels = bytes([9, 8, 7, 255]) + bytes(WIDTH * HEIGHT * 4 - 4)
+        full = packet(2, 128, WIDTH, HEIGHT, (0, 0, WIDTH, HEIGHT), pixels, metadata=None)
+        next_delta = packet(2, 129, WIDTH, HEIGHT, (1, 0, 1, 1), bytes([1, 2, 3, 255]), event=True)
+        inputs = [configure(1), command(2, 12)]
+        wire = self.full + damage
+        records = list(frames(wire + full + next_delta, inputs))
+        self.assertEqual(records[1][0], records[2][0])
+        self.assertEqual(pixel(records[3][0], 1, 0), (1, 2, 3, 255))
+        for bad in (packet(2, 130, WIDTH, HEIGHT, (0, 0, 0, 0), b''),
+                    packet(2, 128, WIDTH, HEIGHT, (0, 0, WIDTH, HEIGHT), bytes(WIDTH * HEIGHT * 4), metadata=None),
+                    packet(2, 128, WIDTH, HEIGHT, (0, 0, WIDTH, HEIGHT), pixels, metadata=DEFAULT_METADATA),
+                    packet(2, 128, WIDTH, HEIGHT, (0, 0, WIDTH, HEIGHT), pixels, opened=2, metadata=None)):
+            with self.assertRaises(RuntimeError):
+                list(frames(wire + bad, inputs))
+        with self.assertRaises(RuntimeError):
+            list(frames(packet(1, 128, WIDTH, HEIGHT, (0, 0, WIDTH, HEIGHT), pixels, metadata=None), [command(1, 12)]))
 
     def test_events_have_independent_sequence_and_share_baseline(self):
         delta = packet(1, 129, WIDTH, HEIGHT, (7, 8, 1, 1), bytes([1, 2, 3, 255]), event=True)

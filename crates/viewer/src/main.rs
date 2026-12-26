@@ -1296,6 +1296,21 @@ fn interact(
         return;
     }
     let shortcuts = !capture.blocks_shortcuts();
+    if shortcuts && keys.just_pressed(KeyCode::F10)
+        && interaction.grab.is_none() && interaction.press.held().is_none()
+        && interaction.surface_press.is_none() && buttons.get_pressed().next().is_none()
+    {
+        if let Some(id) = model.0.focused().filter(|&id| model.0.presented(id) && presentation.window(id).interactive()) {
+            if keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight) {
+                apps.request_restart(id);
+            } else {
+                apps.request_refresh(id);
+            }
+        }
+        interaction.cancel();
+        interaction.pointer.reset(true, window.cursor_position());
+        return;
+    }
     if shortcuts && keys.just_pressed(KeyCode::KeyR) {
         model.0 = demo.initial();
         apps.reset();

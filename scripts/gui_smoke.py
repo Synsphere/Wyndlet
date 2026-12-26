@@ -1113,12 +1113,16 @@ class DesktopSmoke:
                   not t['nativeApps'][1][2] and not t['nativeAuxiliaries'] and
                   state_of(t, peer[0])['mode'] == 'Closed')
         self.screenshot('10-native-crash-isolated')
-        self.click(4, 'Close')
-        self.wait('failed shell closed', lambda t: state_of(t, 4)['mode'] == 'Closed' and t['settled'])
-        self.click(4, 'Dock')
-        self.wait('eyes recovered with fresh child', lambda t: t['settled'] and
+        focus_shell(4)
+        failed = self.state()
+        pose = state_of(failed, 4)['pose']
+        epoch, restarts = failed['nativeConnections'][0]
+        self.key('shift+F10')
+        self.wait('restart failed connection in the same shell', lambda t: t['settled'] and
                   t['nativeApps'][0][0] not in (None, eyes) and t['nativeApps'][0][1] >= 1 and
-                  not t['nativeApps'][0][2] and t['nativeApps'][1][0] == current)
+                  not t['nativeApps'][0][2] and t['nativeApps'][1][0] == current and
+                  t['nativeConnections'][0] == [epoch + 1, restarts + 1] and
+                  state_of(t, 4)['pose'] == pose and state_of(t, 4)['presented'])
         self.screenshot('11-native-recovered')
         # A stationary pointer and no commands are necessary to demonstrate
         # autonomous child frames, not merely faster compositor polling.
@@ -1154,6 +1158,26 @@ class DesktopSmoke:
         self.screenshot('14-native-timer-created-about', regions=[content_region(opened, opened['nativeAuxiliaries'][0][0])])
         self.click(opened['nativeAuxiliaries'][0][0], 'Close')
         self.wait('timer-created surface retired', lambda t: not t['nativeAuxiliaries'] and t['nativeApps'][0][0] == eye_pid)
+
+        # Refresh only the selected surface; no restart, geometry change or game reset.
+        focus_shell(5)
+        self.move(self.position(5, 'cell88'))
+        flagged = self.state()
+        self.command('mousedown', '3', 'mouseup', '3')
+        self.wait('flag before texture refresh', lambda t: t['nativeApps'][1][1] > flagged['nativeApps'][1][1])
+        before = self.state()
+        region = content_region(before, 5)
+        before_image = self.screenshot('15-native-before-resync', regions=[region])
+        self.key('F10')
+        refreshed = self.wait('surface refreshed without restarting owner', lambda t:
+                             t['nativeApps'][1][0] == current and t['nativeApps'][0][0] == eye_pid and
+                             t['nativeConnections'] == before['nativeConnections'] and
+                             t['nativeSurfaces'][1]['resyncs'] == before['nativeSurfaces'][1]['resyncs'] + 1 and
+                             not t['nativeSurfaces'][1]['baselineMissing'] and
+                             state_of(t, 5)['pose'] == state_of(before, 5)['pose'])
+        after_image = self.screenshot('16-native-after-resync', regions=[content_region(refreshed, 5)])
+        if changed_pixels(before_image.crop(region), after_image.crop(region)) > .02:
+            raise RuntimeError('Resync changed the rendered Minesweeper interior')
 
 
     def keyboard_preview(self):

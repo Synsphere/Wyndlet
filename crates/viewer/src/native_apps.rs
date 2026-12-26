@@ -333,9 +333,24 @@ struct SurfaceState {
     damage_updates: u64,
     unchanged_updates: u64,
     total_payload: u64,
+    refresh_requested: bool,
+    baseline_missing: bool,
+    resyncs: u64,
+    baseline_losses: u64,
 }
 
 impl SurfaceState {
+    fn accepts_damage(&self) -> bool { !self.baseline_missing }
+
+    fn lost_baseline(&mut self) {
+        if !self.baseline_missing {
+            self.baseline_losses = self.baseline_losses.saturating_add(1);
+        }
+        self.baseline_missing = true;
+    }
+
+    fn restored_baseline(&mut self) { self.baseline_missing = false; }
+
     fn observe(&mut self, frame: Frame, event: bool) -> Option<ImageChange> {
         if event {
             self.event_seq = frame.seq;
@@ -352,7 +367,12 @@ impl SurfaceState {
         (!matches!(&frame.update, Update::Unchanged)).then_some(ImageChange::Frame(frame))
     }
 
-    fn next(&mut self, visible: bool, can_configure: bool) -> Option<Input> {
+    fn next(&mut self, visible: bool, can_configure: bool, texture_available: bool) -> Option<Input> {
+        // Recovery bypasses ordinary input and density negotiation, but not
+        // the per-process in-flight command or child retirement ordering.
+        if self.seq != 0 && (self.baseline_missing || self.refresh_requested) && texture_available {
+            return Some(Input::Resync);
+        }
         if !visible {
             self.clicks.retain(|input| *input == Input::Focus(false));
             self.pointer = None;
@@ -366,7 +386,8 @@ impl SurfaceState {
     }
 
     fn sent(&mut self, input: Input) {
-        if self.clicks.front() == Some(&input) { self.clicks.pop_front(); }
+        if input == Input::Resync { self.refresh_requested = false; }
+        else if self.clicks.front() == Some(&input) { self.clicks.pop_front(); }
         else if !matches!(input, Input::Configure(_) | Input::CloseSurface) {
             self.pointer = None;
             self.last_pointer = Some(input);
@@ -378,7 +399,8 @@ impl SurfaceState {
         SurfaceReport { width: self.resolution.width(), height: self.resolution.height(),
             last_payload: self.last_payload, full_updates: self.full_updates,
             damage_updates: self.damage_updates, unchanged_updates: self.unchanged_updates,
-            total_payload: self.total_payload, event_seq: self.event_seq, event_updates: self.event_updates }
+            total_payload: self.total_payload, event_seq: self.event_seq, event_updates: self.event_updates,
+            resyncs: self.resyncs, baseline_losses: self.baseline_losses, baseline_missing: self.baseline_missing }
     }
 }
 
@@ -394,6 +416,8 @@ struct Slot {
     last_served: SurfaceId,
     denied: u64,
     inflight: Option<Request>,
+    restart_requested: bool,
+    restarts: u64,
 }
 
 // `None` means the announcement was valid, but no shell was available.
@@ -405,7 +429,7 @@ struct Auxiliary {
 }
 
 #[derive(Clone, Copy, Default)]
-struct SurfacePolicy { visible: bool, configure: bool }
+struct SurfacePolicy { visible: bool, configure: bool, texture_available: bool }
 
 impl Slot {
     fn stop(&mut self) {
@@ -417,6 +441,7 @@ impl Slot {
         self.last_served = 0;
         self.denied = 0;
         self.inflight = None;
+        self.restart_requested = false;
     }
 
     fn close_bound(&self, model: &mut Desktop) {
@@ -456,6 +481,16 @@ impl Slot {
     fn poll(&mut self, app: AppId, model: &mut Desktop, policy: &[SurfacePolicy; APP_COUNT], free: &mut WindowSet) -> Vec<(AppId, ImageChange)> {
         let mut changes = Vec::new();
         let mode = model.window(app).mode;
+        // A replacement connection may never race the previous worker. Stop
+        // and retire it first; leave the primary's model/layout untouched.
+        if self.restart_requested && mode != Mode::Closed {
+            self.close_bound(model);
+            model.clear_window_metadata(app);
+            self.stop();
+            self.failed = false;
+            self.restarts = self.restarts.saturating_add(1);
+            changes.push((app, ImageChange::Clear(false)));
+        }
         if mode == Mode::Closed && (!self.stopped || self.failed) {
             self.close_bound(model);
             model.clear_window_metadata(app);
@@ -482,6 +517,7 @@ impl Slot {
             }
         }
         let mut failure = None;
+        let mut recovery_arrived = false;
         // Drain a bounded number of messages without holding a worker borrow
         // while mutating process/surface state.
         for _ in 0..3 {
@@ -495,6 +531,7 @@ impl Slot {
                         Reply::Event(event) => (event, true),
                         _ => unreachable!(),
                     };
+                    let mut resync = false;
                     if !event {
                         let request = self.inflight.take();
                         if request.is_none_or(|r| r.surface != reply.surface) {
@@ -504,6 +541,7 @@ impl Slot {
                             self.auxiliary.remove(&reply.surface);
                             continue;
                         }
+                        resync = request.is_some_and(|r| r.input == Input::Resync);
                     }
                     let target = if reply.surface == PRIMARY { Some(app) }
                         else { self.auxiliary.get(&reply.surface).and_then(|aux| aux.shell) };
@@ -522,6 +560,10 @@ impl Slot {
                             }
                             state.metadata = Some(metadata);
                         }
+                    }
+                    if resync {
+                        state.resyncs = state.resyncs.saturating_add(1);
+                        recovery_arrived = true;
                     }
                     if let Some(change) = state.observe(reply.frame, event) {
                         if let Some(target) = target { changes.push((target, change)); }
@@ -552,7 +594,9 @@ impl Slot {
             return changes;
         }
         self.close_descendants(model);
-        if self.inflight.is_some() { return changes; }
+        // Give the renderer a chance to install a repaired baseline before
+        // selecting the next command, otherwise it may request a duplicate.
+        if recovery_arrived || self.inflight.is_some() { return changes; }
         // Give every live surface a turn even when the primary continuously
         // emits gaze/input events. Close acknowledgements have first priority.
         let closing = self.auxiliary.iter().rev().find(|(_, aux)| {
@@ -567,14 +611,14 @@ impl Slot {
             for id in ids {
                 let input = if id == PRIMARY {
                     let p = policy[app.index()];
-                    self.primary.next(p.visible, p.configure)
+                    self.primary.next(p.visible, p.configure, p.texture_available)
                 } else {
                     let aux = self.auxiliary.get_mut(&id).expect("live surface");
                     let Some(shell) = aux.shell else { continue; };
                     if aux.state.seq == 0 { Some(Input::Configure(Resolution::Standard)) }
                     else {
                         let p = policy[shell.index()];
-                        aux.state.next(p.visible, p.configure)
+                        aux.state.next(p.visible, p.configure, p.texture_available)
                     }
                 };
                 if let Some(input) = input { return Some(Request { surface: id, input }); }
@@ -684,6 +728,29 @@ impl NativeApps {
         }
     }
 
+    /// Request a full raster for just this live surface. Repeated requests
+    /// coalesce while a refresh is queued or in flight.
+    pub(crate) fn request_refresh(&mut self, app: AppId) -> bool {
+        if self.key(app).is_none() { return false; }
+        let Some((owner, id)) = self.binding(app) else { return false; };
+        let slot = &mut self.0[owner];
+        if slot.inflight == Some(Request { surface: id, input: Input::Resync }) { return true; }
+        if let Some(state) = slot.state_mut(id) { state.refresh_requested = true; return true; }
+        false
+    }
+
+    /// Stdio cannot reattach to a dead child. Start a new connection to the
+    /// owning executable, with a new epoch; keep the primary shell in place.
+    pub(crate) fn request_restart(&mut self, app: AppId) -> bool {
+        let Some((owner, _)) = self.binding(app) else { return false; };
+        self.0[owner].restart_requested = true;
+        true
+    }
+
+    pub(crate) fn connection_report(&self) -> [(u64, u64); 2] {
+        self.0.each_ref().map(|slot| (slot.epoch, slot.restarts))
+    }
+
     pub fn reset(&mut self) {
         for slot in &mut self.0 { slot.stop(); slot.failed = false; }
     }
@@ -738,6 +805,9 @@ pub(crate) struct SurfaceReport {
     total_payload: u64,
     event_seq: u32,
     event_updates: u64,
+    resyncs: u64,
+    baseline_losses: u64,
+    baseline_missing: bool,
 }
 
 /// Use the longest projected horizontal and vertical edges, in physical
@@ -783,6 +853,9 @@ fn update_texture(image: &mut Image, frame: Frame) -> std::io::Result<()> {
     let size = frame.size;
     match frame.update {
         Update::Full(pixels) => {
+            if pixels.len() != size.byte_len() {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid full raster size"));
+            }
             if image.texture_descriptor.size.width != size.width()
                 || image.texture_descriptor.size.height != size.height()
             {
@@ -820,6 +893,25 @@ fn update_texture(image: &mut Image, frame: Frame) -> std::io::Result<()> {
     Ok(())
 }
 
+// The worker has already checked wire bounds and sequence numbers. Only
+// local texture-baseline failures are repairable; malformed IPC still stops
+// the connection at the supervisor. Ignore deltas until a full raster lands.
+fn apply_surface_frame(state: &mut SurfaceState, image: &mut Image, frame: Frame) -> std::io::Result<()> {
+    let full = matches!(&frame.update, Update::Full(_));
+    if !full && !state.accepts_damage() { return Ok(()); }
+    match update_texture(image, frame) {
+        Ok(()) => {
+            if full { state.restored_baseline(); }
+            Ok(())
+        }
+        Err(error) => {
+            state.lost_baseline();
+            *image = placeholder(false);
+            Err(error)
+        }
+    }
+}
+
 pub(crate) fn update(
     mut apps: ResMut<NativeApps>, mut model: ResMut<Model>, presentation: Res<Presentation>,
     interaction: Res<Interaction>, desk: Res<KeyboardDesk>, view: Res<View>, windows: Query<&Window, With<PrimaryWindow>>,
@@ -835,7 +927,7 @@ pub(crate) fn update(
         let visible = model.0.presented(app) && presentation.window(app).interactive();
         let can_configure = visible && !view.transitioning() && interaction.grab.is_none()
             && interaction.surface_press.is_none() && interaction.press.held().is_none();
-        policy[app.index()] = SurfacePolicy { visible, configure: can_configure };
+        policy[app.index()] = SurfacePolicy { visible, configure: can_configure, texture_available: images.get(&texture.1).is_some() };
         let Some(state) = apps.surface_mut(app) else { continue; };
         if can_configure {
             if let (Ok(window), Ok(cam), Some((_, transform))) = (
@@ -865,13 +957,16 @@ pub(crate) fn update(
                 match change {
                     ImageChange::Clear(failed) => *image = placeholder(failed),
                     ImageChange::Frame(frame) => {
-                        if let Err(error) = update_texture(&mut image, frame) {
-                            apps.0[index].fail(owner, &error.to_string(), &mut model.0);
-                            *image = placeholder(true);
-                            break;
+                        let Some(state) = apps.surface_mut(app) else { continue; };
+                        if let Err(error) = apply_surface_frame(state, &mut image, frame) {
+                            eprintln!("Wyndlet {app:?}: {error}; requesting full baseline");
                         }
                     }
                 }
+            } else if matches!(change, ImageChange::Frame(_)) {
+                // Dropping even one validated update invalidates the local
+                // baseline. Defer resync until the scene owns the asset again.
+                if let Some(state) = apps.surface_mut(app) { state.lost_baseline(); }
             }
         }
     }
@@ -882,6 +977,69 @@ mod tests {
     use super::*;
     fn auxiliary(shell: AppId) -> Auxiliary {
         Auxiliary { parent: PRIMARY, shell: Some(shell), state: SurfaceState { seq: 3, ..default() } }
+    }
+
+    #[test]
+    fn baseline_recovery_is_per_surface_and_precedes_input() {
+        let mut state = SurfaceState { seq: 1, ..default() };
+        let peer = SurfaceState::default();
+        state.clicks.push_back(Input::Left(1, 1));
+        state.lost_baseline();
+        state.lost_baseline();
+        assert!(!state.accepts_damage());
+        assert!(peer.accepts_damage());
+        assert_eq!(state.baseline_losses, 1);
+        assert_eq!(state.next(true, true, true), Some(Input::Resync));
+        assert_ne!(state.next(true, true, false), Some(Input::Resync));
+        state.sent(Input::Resync);
+        // Sending a command doesn't make a damaged raster trustworthy.
+        assert!(!state.accepts_damage());
+        state.restored_baseline();
+        assert_eq!(state.next(true, true, true), Some(Input::Left(1, 1)));
+        assert!(state.accepts_damage());
+        state.refresh_requested = true;
+        assert_eq!(state.next(false, false, true), Some(Input::Resync));
+        state.sent(Input::Resync);
+        assert!(!state.refresh_requested);
+    }
+
+    #[test]
+    fn lost_cpu_pixels_recover_from_full_then_accept_next_delta() {
+        use wyndlet_surface::DamageRect;
+        let size = Resolution::Standard;
+        let mut state = SurfaceState { seq: 1, ..default() };
+        let mut image = placeholder(false);
+        image.data = None;
+        let patch = || Frame { seq: 2, size, update: Update::Damage(DamageRect {
+            x: 1, y: 0, width: 1, height: 1,
+        }, vec![9, 8, 7, 255]) };
+        assert!(apply_surface_frame(&mut state, &mut image, patch()).is_err());
+        assert_eq!(state.baseline_losses, 1);
+        let placeholder_pixels = image.data.clone();
+        assert!(apply_surface_frame(&mut state, &mut image, patch()).is_ok());
+        assert_eq!(image.data, placeholder_pixels);
+        apply_surface_frame(&mut state, &mut image, Frame {
+            seq: 3, size, update: Update::Full(vec![23; size.byte_len()]),
+        }).unwrap();
+        assert!(state.accepts_damage());
+        apply_surface_frame(&mut state, &mut image, patch()).unwrap();
+        assert_eq!(&image.data.as_ref().unwrap()[4..8], &[9, 8, 7, 255]);
+        assert_eq!(&image.data.as_ref().unwrap()[..4], &[23; 4]);
+    }
+
+    #[test]
+    fn restart_only_marks_the_owner_and_retains_connection_generation() {
+        let mut apps = NativeApps::default();
+        apps.0[0].epoch = 7;
+        apps.0[0].auxiliary.insert(2, auxiliary(AppId::Auxiliary1));
+        assert!(!apps.request_restart(AppId::Terminal));
+        assert!(apps.request_restart(AppId::Auxiliary1));
+        assert!(apps.0[0].restart_requested);
+        assert!(!apps.0[1].restart_requested);
+        apps.0[0].stop();
+        assert_eq!(apps.0[0].epoch, 7);
+        assert!(apps.0[0].auxiliary.is_empty());
+        assert!(!apps.0[0].restart_requested);
     }
 
     #[test]
@@ -983,9 +1141,9 @@ mod tests {
         assert!(!apps.enqueue_input(app, key, &[Input::Text('a'); MAX_CLICKS]));
         apps.cancel_input(app, key);
         let state = apps.surface_mut(app).unwrap();
-        assert_eq!(state.next(false, false), Some(Input::Focus(false)));
+        assert_eq!(state.next(false, false, true), Some(Input::Focus(false)));
         state.sent(Input::Focus(false));
-        assert_eq!(state.next(false, false), None);
+        assert_eq!(state.next(false, false, true), None);
     }
 
     #[test]

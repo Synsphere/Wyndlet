@@ -91,6 +91,24 @@ jobs:
           path: artifacts/lockfile.patch
           if-no-files-found: warn
           retention-days: 14
+  native-protocol:
+    needs: lockfile
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install 1.97.1 --profile minimal
+      - name: Test native protocol and apps without compiling Bevy
+        run: cargo test -p wyndlet-surface -p wyndlet-native-apps --locked
+      - name: Build independent native executables
+        run: cargo build -p wyndlet-native-apps --release --locked
+      - name: Verify native wire fixtures and actual processes
+        run: |
+          python3 -B -m unittest discover -s scripts -p test_native_apps_smoke.py
+          python3 -B scripts/native_apps_smoke.py --bin-dir target/release
   check:
     needs: lockfile
     strategy:

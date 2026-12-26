@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise actual independent Rust children using the WYM6/WYE6/WYAP/3 wire protocol.
+"""Exercise actual independent Rust children using the WYM7/WYE7/WYAP/4 wire protocol.
 
 Display-free and cross-platform. Not graphical or physical-GPU evidence.
 """
@@ -54,7 +54,7 @@ def decode_metadata(blob, offset):
 
 
 def command(seq, kind, x=0, y=0, surface=PRIMARY):
-    return ENVELOPE.pack(b'WYM6', surface, 0) + struct.pack('<4sBBHIii', b'WYAP', 3, kind, 0, seq, x, y)
+    return ENVELOPE.pack(b'WYM7', surface, 0) + struct.pack('<4sBBHIii', b'WYAP', 4, kind, 0, seq, x, y)
 
 
 def configure(seq, density=1, surface=PRIMARY):
@@ -72,7 +72,7 @@ def frames(blob, commands, allow_auxiliary=True):
         if len(blob) - offset < ENVELOPE.size + 1 + HEADER.size:
             raise RuntimeError('Truncated native reply header')
         envelope, surface, opened = ENVELOPE.unpack_from(blob, offset)
-        event = envelope == b'WYE6'
+        event = envelope == b'WYE7'
         if event:
             if surface not in live or live[surface][1] is None:
                 raise RuntimeError('Event for unknown or unconfigured surface')
@@ -82,14 +82,14 @@ def frames(blob, commands, allow_auxiliary=True):
                 raise RuntimeError('Unexpected command acknowledgement')
             cmd = commands[seq - 1]
             cmd_magic, target, reserved = ENVELOPE.unpack_from(cmd)
-            if envelope != b'WYM6' or cmd_magic != b'WYM6' or reserved != 0 or surface != target or target not in live:
+            if envelope != b'WYM7' or cmd_magic != b'WYM7' or reserved != 0 or surface != target or target not in live:
                 raise RuntimeError('Invalid or retired surface identity')
         offset += ENVELOPE.size
         metadata, offset = decode_metadata(blob, offset)
         if len(blob) - offset < HEADER.size:
             raise RuntimeError('Truncated frame header')
         magic, version, kind, reserved, reply_seq, w, h, x, y, rw, rh, length = HEADER.unpack_from(blob, offset)
-        if (magic, version, reserved, reply_seq) != (b'WYAP', 3, 0, next_event if event else seq) or (w, h) not in SIZES:
+        if (magic, version, reserved, reply_seq) != (b'WYAP', 4, 0, next_event if event else seq) or (w, h) not in SIZES:
             raise RuntimeError('Invalid reply header or dimensions')
         previous, size = live[surface]
         op = None if event else cmd[ENVELOPE.size + 5]
@@ -115,6 +115,8 @@ def frames(blob, commands, allow_auxiliary=True):
             raise RuntimeError('Empty unsolicited event')
         if opened and (not allow_auxiliary or len(live) > MAX_AUXILIARY or opened <= highest or not may_open):
             raise RuntimeError('Invalid auxiliary announcement')
+        if op == 12 and (kind != 128 or opened):
+            raise RuntimeError('Resync requires a full existing baseline without an announcement')
         if kind == 130:
             if (x, y, rw, rh, length) != (0, 0, 0, 0, 0):
                 raise RuntimeError('Invalid unchanged reply')
@@ -130,6 +132,8 @@ def frames(blob, commands, allow_auxiliary=True):
             raise RuntimeError('Truncated native payload')
         payload = blob[offset:offset + length]
         offset += length
+        if op == 12 and payload != previous:
+            raise RuntimeError('Resync changed the last published raster')
         if closing:
             del live[surface]
             parents.pop(surface, None)
@@ -167,7 +171,7 @@ def pixel(frame, x, y, density=1):
 
 
 def timed_smoke(directory):
-    """Read actual WYE6 events while leaving stdin open and sending no commands."""
+    """Read actual WYE7 events while leaving stdin open and sending no commands."""
     suffix = '.exe' if os.name == 'nt' else ''
     proc = subprocess.Popen([str(directory / ('wyndlet-xeyes' + suffix))],
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -229,26 +233,30 @@ def timed_smoke(directory):
         inputs.append(cmd)
         proc.stdin.write(cmd)
         proc.stdin.flush()
-        return receive(lambda magic, surface, opened, header: magic == b'WYM6' and header[4] == len(inputs))
+        return receive(lambda magic, surface, opened, header: magic == b'WYM7' and header[4] == len(inputs))
 
     try:
         send(configure(1))
         send(command(2, 4, 141, 142))
-        first = receive(lambda magic, surface, opened, header: magic == b'WYE6')
-        second = receive(lambda magic, surface, opened, header: magic == b'WYE6')
+        first = receive(lambda magic, surface, opened, header: magic == b'WYE7')
+        second = receive(lambda magic, surface, opened, header: magic == b'WYE7')
         if second[3][4] != first[3][4] + 1 or first[3][-1] == 0 or second[3][-1] == 0:
             raise RuntimeError('Expected consecutive autonomous pixel updates')
         # An event may race the new Configure. Both must reconstruct in stream order.
         send(configure(3, 2))
-        receive(lambda magic, surface, opened, header: magic == b'WYE6' and header[5:7] == (960, 560))
-        send(command(4, 4, 141, 142))  # disable animation
-        send(command(5, 4, 370, 261))  # schedule About
-        announcement = receive(lambda magic, surface, opened, header: magic == b'WYE6' and opened != 0)
+        receive(lambda magic, surface, opened, header: magic == b'WYE7' and header[5:7] == (960, 560))
+        refreshed = send(command(4, 12))
+        if refreshed[3][2] != 128 or refreshed[3][5:7] != (960, 560):
+            raise RuntimeError('Timed resync did not return a complete current raster')
+        send(command(5, 4, 141, 142))  # disable animation
+        send(command(6, 4, 370, 261))  # schedule About
+        announcement = receive(lambda magic, surface, opened, header: magic == b'WYE7' and opened != 0)
         child = announcement[2]
         if announcement[1] != PRIMARY or child <= PRIMARY:
             raise RuntimeError('Invalid timer-created child')
-        send(configure(6, surface=child))
-        send(command(7, 7, surface=child))
+        send(configure(7, surface=child))
+        send(command(8, 12, surface=child))
+        send(command(9, 7, surface=child))
         proc.stdin.close()
         reader.join(timeout=8)
         if reader.is_alive() or proc.wait(timeout=8) != 0:
@@ -310,7 +318,9 @@ def smoke(directory):
                          command(20, 9, ord('f')), command(21, 10, 0, -120),
                          command(22, 8, 0x2c, 1), command(23, 8, 0x2c, 0),
                          command(24, 9, ord('h')), configure(25, surface=4),
-                         command(26, 11, 0), command(27, 7, surface=4), command(28, 9, ord('n'))]
+                         command(26, 11, 0), command(27, 7, surface=4), command(28, 9, ord('n')),
+                         command(29, 5, 338, 256), command(30, 12), command(31, 1),
+                         configure(32, 2), command(33, 12), command(34, 5, 338, 256), command(35, 12)]
         results, metrics = [], []
         for proc, inputs in ((eyes, eye_commands), (mines, mine_commands)):
             data, error = proc.communicate(b''.join(inputs), timeout=20)
@@ -372,9 +382,13 @@ def smoke(directory):
             raise RuntimeError('Keyboard text did not open a distinct Help surface')
         if m[25] != m[27] or pixel(m[25], 151, 69) == (255, 223, 96, 255):
             raise RuntimeError('Focus loss failed to clear keyboard mode or ignored input')
+        if m[28] != m[29] or m[29] != m[30] or mm[29]['kind'] != 128 or mm[30]['kind'] != 130:
+            raise RuntimeError('Resync changed flagged board or following unchanged frame')
+        if m[31] != m[32] or mm[32]['kind'] != 128 or m[33] != m[34] or mm[34]['kind'] != 128 or m[32] == m[34]:
+            raise RuntimeError('Double-resolution resync lost the current board baseline')
         return {'viewerIndependent': True, 'childPids': [eyes.pid, mines.pid],
                 'frameHashes': [[hashlib.sha256(f).hexdigest() for f in fs] for fs in results],
-                'wireUpdates': metrics, 'protocolVersion': 3, 'surfaceProtocolVersion': 6,
+                'wireUpdates': metrics, 'protocolVersion': 4, 'surfaceProtocolVersion': 7,
                 'timedEvents': timed_smoke(directory),
                 'cleanEofExit': True, 'renderedDesktopQualified': False}
     finally:

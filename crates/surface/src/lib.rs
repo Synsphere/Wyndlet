@@ -1,4 +1,4 @@
-//! Native surface protocol v3. Private inherited pipes, fixed-size commands,
+//! Native surface protocol v4. Private inherited pipes, fixed-size commands,
 //! negotiated raster density, bounded damage rectangles and strict correlation.
 //! Logical input coordinates are independent of the negotiated pixel density.
 use std::io::{self, Read, Write};
@@ -10,7 +10,7 @@ pub const WIDTH: u32 = 480;
 pub const HEIGHT: u32 = 280;
 pub const RGBA_LEN: usize = WIDTH as usize * HEIGHT as usize * 4;
 const MAGIC: [u8; 4] = *b"WYAP";
-const VERSION: u8 = 3;
+const VERSION: u8 = 4;
 pub const FRAME_HEADER_LEN: usize = 40;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -64,6 +64,8 @@ pub enum Input {
     Wheel(i32, i32),
     /// Focus loss clears all held application keys.
     Focus(bool),
+    /// Return the last complete published raster without running application input.
+    Resync,
 }
 
 pub fn valid_usage(usage: u16) -> bool {
@@ -127,6 +129,7 @@ pub fn write_input(mut writer: impl Write, seq: u32, input: Input) -> io::Result
         Input::Text(ch) if !ch.is_control() => (9, ch as i32, 0),
         Input::Wheel(x, y) if (-960..=960).contains(&x) && (-960..=960).contains(&y) => (10, x, y),
         Input::Focus(focused) => (11, focused as i32, 0),
+        Input::Resync => (12, 0, 0),
         _ => return Err(invalid("invalid extended input")),
     };
     writer.write_all(&header(kind, seq))?;
@@ -157,6 +160,7 @@ pub fn read_input(mut reader: impl Read) -> io::Result<Option<(u32, Input)>> {
         9 if y == 0 => Input::Text(char::from_u32(x as u32).filter(|ch| !ch.is_control()).ok_or_else(|| invalid("invalid Unicode scalar"))?),
         10 if (-960..=960).contains(&x) && (-960..=960).contains(&y) => Input::Wheel(x, y),
         11 if matches!(x, 0 | 1) && y == 0 => Input::Focus(x == 1),
+        12 if x == 0 && y == 0 => Input::Resync,
         _ => return Err(invalid("unknown input or invalid coordinates")),
     };
     Ok(Some((seq, input)))
@@ -265,6 +269,8 @@ impl Frame {
             }
         } else if previous != Some(self.size) {
             return Err(invalid("unexpected surface size or missing baseline"));
+        } else if command == Input::Resync && !matches!(&self.update, Update::Full(_)) {
+            return Err(invalid("Resync requires a full existing baseline"));
         }
         Ok(())
     }
@@ -405,6 +411,11 @@ fn serve_stream(
             false
         };
         let size = resolution.ok_or_else(|| invalid("Configure must precede input"))?;
+        if input == Input::Resync {
+            write_frame(&mut writer, &Frame { seq, size, update: Update::Full(previous.clone()) })?;
+            expected = expected.checked_add(1).ok_or_else(|| invalid("sequence exhausted"))?;
+            continue;
+        }
         draw(input, size, &mut pixels);
         let update = if configured {
             Update::Full(pixels.clone())
@@ -441,6 +452,7 @@ mod tests {
             Input::Text('🦀'),
             Input::Wheel(-120, 360),
             Input::Focus(false),
+            Input::Resync,
         ];
         for (i, input) in inputs.into_iter().enumerate() {
             write_input(&mut bytes, i as u32 + 1, input).unwrap();

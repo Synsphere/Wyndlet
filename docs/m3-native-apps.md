@@ -16,7 +16,7 @@ The two applications are original Rust implementations of classic Xeyes-style po
 - Minimise/occlusion pauses new gaze or click traffic and preserves the live child and game state. Restore does not restart the process. Close stops only the owned child; reopening starts a new one. Reset restarts app state. On renderer shutdown, supervisors stop their children; hard termination closes inherited pipes, allowing these apps to exit on EOF/broken pipe. This is not detached persistent service hosting.
 - No display capture, X server, Xpra, port listener, user credentials, shell execution, external service or host cursor hook. The processes run under the current user's normal OS permissions; process separation is **not a security sandbox**. Future arbitrary/untrusted applications require separate admission and sandbox policy.
 
-## Protocol: WYAP version 3 (M3.2/M3.4)
+## Protocol: WYAP version 3 (historical M3.2/M3.4; current [WYAP/4](m3-recovery.md))
 
 Little-endian, no serde or network dependency. A 20-byte command contains magic `WYAP`, version 3, a kind byte, two zero reserved bytes, a nonzero u32 sequence, and two signed i32 fields. A reply has a 40-byte header: the same 12-byte prefix, u32 surface width and height, rectangle x/y/width/height, and payload length. Pixels are RGBA8, row-major with a top-left origin. The logical application coordinate space stays 480×280; the raster is negotiated at 480×280 or 960×560. The first command must be Configure; each Configure returns a complete baseline even if the density has not changed. A size change without Configure or a delta before a valid baseline is rejected. All dimensions, bounds, lengths and sequence numbers are validated before allocation or application.
 

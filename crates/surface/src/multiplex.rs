@@ -1,4 +1,4 @@
-//! WYM6 reply and WYE6 event envelopes around bounded WYAP/3 pixel messages. Surface IDs belong to
+//! WYM7 reply and WYE7 event envelopes around bounded WYAP/4 pixel messages. Surface IDs belong to
 //! one process connection; a fresh connection starts at PRIMARY. IDs are
 //! never recycled within that connection. Each process can own four auxiliary
 //! surfaces; every live configured surface may request another via user input.
@@ -7,8 +7,8 @@ use super::{Frame, Input, Resolution, Update, difference, invalid, read_frame, r
 use std::{collections::BTreeMap, io::{self, Read, Write}};
 use crate::metadata::{Metadata, read_metadata, write_metadata};
 
-const MAGIC: [u8; 4] = *b"WYM6";
-const EVENT_MAGIC: [u8; 4] = *b"WYE6";
+const MAGIC: [u8; 4] = *b"WYM7";
+const EVENT_MAGIC: [u8; 4] = *b"WYE7";
 pub type SurfaceId = u32;
 pub const PRIMARY: SurfaceId = 1;
 pub const MAX_AUXILIARY: usize = 4;
@@ -239,6 +239,10 @@ impl Server {
             let size = raster.size.unwrap_or_default();
             self.surfaces.remove(&request.surface);
             Reply { surface: request.surface, opened: None, metadata: None, frame: Frame { seq, size, update: Update::Unchanged } }
+        } else if request.input == Input::Resync {
+            let size = raster.size.ok_or_else(|| invalid("Configure required before Resync"))?;
+            Reply { surface: request.surface, opened: None, metadata: None,
+                frame: Frame { seq, size, update: Update::Full(raster.previous.clone()) } }
         } else {
             let configured = if let Input::Configure(size) = request.input {
                 raster.size = Some(size);
@@ -402,6 +406,41 @@ mod tests {
         let valid = Reply { surface: 2, opened: None, metadata: None,
             frame: Frame { seq: 2, size, update: Update::Full(vec![1; size.byte_len()]) } };
         book.accept_event(&valid).unwrap();
+    }
+
+    #[test]
+    fn resync_copies_latest_published_raster_without_redrawing_or_opening() {
+        let size = Resolution::Standard;
+        let mut server = Server::default();
+        let mut book = SurfaceBook::new(true);
+        let configure = Request { surface: PRIMARY, input: Input::Configure(size) };
+        let refresh = Request { surface: PRIMARY, input: Input::Resync };
+        assert!(book.check_request(refresh).is_err());
+        let mut draws = 0_u8;
+        let mut draw = |_: SurfaceId, input: Option<Input>, _: Resolution, pixels: &mut [u8]| {
+            assert_ne!(input, Some(Input::Resync));
+            draws += 1;
+            pixels.fill(draws);
+            Some(false)
+        };
+        let reply = server.respond(1, configure, &|_| Metadata::default(), &mut draw).unwrap();
+        book.accept(1, configure, &reply).unwrap();
+        let mut events = Vec::new();
+        server.tick(&mut events, &mut draw).unwrap();
+        let Message::Event(event) = read_message(events.as_slice()).unwrap() else { panic!("expected timer event"); };
+        book.accept_event(&event).unwrap();
+        let mut reply = server.respond(2, refresh, &|_| Metadata::default(), &mut draw).unwrap();
+        assert!(reply.opened.is_none() && reply.metadata.is_none());
+        assert!(matches!(&reply.frame.update, Update::Full(pixels) if pixels.len() == size.byte_len() && pixels.iter().all(|p| *p == 2)));
+        book.accept(2, refresh, &reply).unwrap();
+        reply.frame.update = Update::Unchanged;
+        assert!(book.accept(2, refresh, &reply).is_err());
+        events.clear();
+        server.tick(&mut events, &mut draw).unwrap();
+        let Message::Event(later) = read_message(events.as_slice()).unwrap() else { panic!("expected later event"); };
+        assert_eq!(later.frame.seq, 2);
+        book.accept_event(&later).unwrap();
+        assert_eq!(draws, 3);
     }
 
     #[test]
