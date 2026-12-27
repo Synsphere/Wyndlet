@@ -1369,11 +1369,11 @@ mod tests {
         ));
         fs::create_dir_all(&root).unwrap();
         let mut current = fresh();
+        let source = fingerprint("test", &current.timeline).unwrap();
         current.cursor = 2.;
         current.transport.seek(2.);
         current.activate(9);
         let lane = current.cues.unwrap();
-        let source = fingerprint("test", &current.timeline).unwrap();
         let mut legacy = Snapshot::capture(&current, source, 1);
         legacy.schema = SCHEMA_V1.into();
         legacy.undo = vec![Undo::CueLane(lane, Vec::new())];
