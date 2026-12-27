@@ -10,8 +10,38 @@ from PIL import Image, ImageDraw
 
 from gui_smoke import layout_signature, saved_layout_matches, DesktopSmoke, binary_sha256, changed_pixels, check_camera_switch, check_dock_slot, check_group_translation, check_tiling, projected_shell_bounds, check_unlit_content, content_present, content_region
 
+from gui_smoke import groups_match, reopened_scene_ready
+
 
 class SmokeEvidenceTests(unittest.TestCase):
+    def test_group_membership_tracks_all_window_slots(self):
+        for count in (4, 6, 10):
+            trace = {'windows': [{} for _ in range(count)],
+                     'groups': [[0, 1], [0, 1]] + [[] for _ in range(count - 2)]}
+            self.assertTrue(groups_match(trace, [0, 1]))
+            self.assertFalse(groups_match(trace, []))
+            self.assertFalse(groups_match(trace, [0, 1, count]))
+            trace['groups'][-1] = [0, 1]
+            self.assertFalse(groups_match(trace, [0, 1]))
+            trace['groups'] = [[] for _ in range(count)]
+            self.assertTrue(groups_match(trace, []))
+            trace['groups'].pop()
+            self.assertFalse(groups_match(trace, []))
+
+    def test_reopened_scene_accepts_advanced_revision_but_rejects_stale_or_failed(self):
+        trace = {'settled': True, 'windows': [{}, {'mode': 'Normal'}],
+                 'spatialApp': [123, 2, 2, 32, False, False]}
+        self.assertTrue(reopened_scene_ready(trace, 1))
+        self.assertFalse(reopened_scene_ready(trace, 2))
+        for invalid in ([None, 2, 2, 32, False, False],
+                        [123, 2, 0, 32, False, False],
+                        [123, 2, 2, 0, False, False],
+                        [123, 2, 2, 32, True, False],
+                        [123, 2, 2, 32, False, True]):
+            self.assertFalse(reopened_scene_ready(dict(trace, spatialApp=invalid), 1))
+        self.assertFalse(reopened_scene_ready(dict(trace, settled=False), 1))
+        self.assertFalse(reopened_scene_ready(dict(trace, windows=[{}, {'mode': 'Closed'}]), 1))
+
     def test_layout_evidence_checks_persistent_state_not_pointer_state(self):
         keys = ('terminal', 'files', 'monitor', 'notes')
         trace = {'focused': 3, 'order': [0, 1, 2, 3], 'groups': [[0, 1], [0, 1], [], []],

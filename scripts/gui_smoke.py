@@ -26,6 +26,23 @@ def state_of(trace, app):
     return trace['windows'][app]
 
 
+def groups_match(trace, members):
+    """Require exact membership for every slot, including closed surfaces."""
+    members = list(members)
+    count = len(trace['windows'])
+    if len(set(members)) != len(members) or any(i < 0 or i >= count for i in members):
+        return False
+    return trace['groups'] == [members if i in members else [] for i in range(count)]
+
+
+def reopened_scene_ready(trace, epoch):
+    """A new connection may already have advanced past its first scene."""
+    pid, current_epoch, revision, nodes, busy, failed = trace['spatialApp']
+    return (trace['settled'] and state_of(trace, 1)['mode'] == 'Normal' and
+            pid is not None and current_epoch > epoch and revision >= 1 and
+            nodes > 0 and not busy and not failed)
+
+
 def check_camera_switch(before, after, expected):
     """A real projection change must preserve logical windows and zoom."""
     if after['cameraMode'] != expected or after['cameraTarget'] != expected or after['cameraTransition']:
@@ -737,11 +754,11 @@ class DesktopSmoke:
                 self.command('keyup', 'Control_L')
         selected = self.screenshot('02-multi-selection', baseline, min_change=.0001)
         shortcut('g')
-        self.wait('linked group', lambda t: t['groups'] == [[0, 1], [0, 1], [], [], [], []])
+        self.wait('linked group', lambda t: groups_match(t, [0, 1]))
         linked = self.screenshot('03-group-badges', selected, min_change=.00003)
         self.key('Escape')
         self.wait('selection cleared, group retained', lambda t: t['selection'] == [] and
-                  t['groups'][0] == [0, 1])
+                  groups_match(t, [0, 1]))
         before = self.state()
         self.burst_drag(0, 'Title', 1, 32, 15)
         moved = self.wait('group recall and move complete', lambda t: t['selection'] == [0, 1] and
@@ -749,7 +766,7 @@ class DesktopSmoke:
         check_group_translation(before, moved, [0, 1])
         moved_screen = self.screenshot('04-rigid-group-drag', linked)
         shortcut('g', shift=True)
-        self.wait('group dissolved', lambda t: t['groups'] == [[], [], [], [], [], []])
+        self.wait('group dissolved', lambda t: groups_match(t, []))
         self.screenshot('05-ungrouped', moved_screen, min_change=.00003)
         before = self.state()
         shortcut('t')
@@ -773,7 +790,7 @@ class DesktopSmoke:
             raise RuntimeError('Cascade did not offset every window')
         self.screenshot('08-cascaded-all', tile_screen)
         self.reset()
-        self.wait('reset cleared group and selection', lambda t: t['groups'] == [[], [], [], [], [], []] and
+        self.wait('reset cleared group and selection', lambda t: groups_match(t, []) and
                   t['selection'] == [])
         self.screenshot('09-group-reset')
 
@@ -796,7 +813,7 @@ class DesktopSmoke:
         shortcut('a')
         self.wait('all windows selected', lambda t: t['selection'] == [0, 1, 2, 3])
         shortcut('g')
-        self.wait('group linked', lambda t: t['groups'] == [[0, 1, 2, 3]] * 4 + [[], []])
+        self.wait('group linked', lambda t: groups_match(t, [0, 1, 2, 3]))
         self.key('Escape')
         shortcut('Left')
         self.wait('Notes docked left', lambda t: state_of(t, 3)['dockSlot'] == 'Left')
@@ -1058,13 +1075,25 @@ class DesktopSmoke:
                              t['appInput'] == 5 and t['nativeApps'][1][0] == mines and t['nativeApps'][1][1] >= before + commands)
 
         app_key('n', 3)  # clean board while remaining in application mode
-        app_key('Right', 2)
-        app_key('f', 3)
-        flag_frame = self.screenshot('06b-native-keyboard-flag')
-        before = self.state()['nativeApps'][1][1]
+        # The reset cursor is at (0, 0). Move into the centre of the board,
+        # where both the old and new wheel-selected cells lie inside the
+        # interior screenshot crop, even with perspective projection.
+        for _ in range(4):
+            app_key('Right', 2)
+            app_key('Down', 2)
+        unflagged = self.screenshot('06aa-native-keyboard-centred')
+        flagged = app_key('f', 3)
+        flag_frame = self.screenshot('06b-native-keyboard-flag', unflagged,
+                                     compare_region=content_region(flagged, 5), min_change=.0002)
+        prior = self.state()
+        before = prior['nativeApps'][1][1]
+        pixel_revision = prior['nativeSurfaces'][1]['pixelRevision']
         self.command('click', 5)
-        moved = self.wait('wheel delivered to same process', lambda t:
-                          t['nativeApps'][1][1] > before and t['appInput'] == 5)
+        moved = self.wait('wheel delivered and rendered by same process', lambda t:
+                          t['nativeApps'][1][0] == mines and
+                          t['nativeApps'][1][1] > before and t['appInput'] == 5 and
+                          t['nativeSurfaces'][1]['pixelRevision'] > pixel_revision and
+                          t['nativeSurfaces'][1]['installedRevision'] == t['nativeSurfaces'][1]['pixelRevision'])
         self.screenshot('06c-native-wheel-selection', flag_frame,
                         compare_region=content_region(moved, 5), min_change=.0002)
         app_key('space', 2)
@@ -1261,7 +1290,7 @@ class DesktopSmoke:
         self.key('Delete')
         self.wait('closed directory child', lambda t: t['settled'] and t['spatialApp'][0] is None)
         self.key('2')
-        self.wait('new connection epoch',lambda t: t['settled'] and t['spatialApp'][0] and t['spatialApp'][1] > epoch and t['spatialApp'][2]==1)
+        self.wait('new connection epoch', lambda t: reopened_scene_ready(t, epoch))
         self.screenshot('08-directory-reopened')
 
     def timeline_preview(self, adapter):
