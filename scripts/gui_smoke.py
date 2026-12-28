@@ -184,6 +184,13 @@ def changed_pixels(a: Image.Image, b: Image.Image) -> float:
     return mask.histogram()[255] / (a.width * a.height)
 
 
+def stable_frame_count(previous, current, count):
+    """Count consecutive visually stable frames, not merely settled model poses."""
+    if previous is None or previous.size != current.size or changed_pixels(previous, current) > .0001:
+        return 1
+    return count + 1
+
+
 def check_unlit_content(before, after, regions):
     """Use the centre of each app so chrome/edge AA cannot satisfy the test."""
     for left, top, right, bottom in regions:
@@ -431,10 +438,12 @@ class DesktopSmoke:
         })
         return trace
 
-    def screenshot(self, name, previous=None, *, regions=(), compare_region=None, min_change=.005):
+    def screenshot(self, name, previous=None, *, regions=(), compare_region=None, min_change=.005,
+                   stable_frames=1):
         self.wait('settled before screenshot', lambda t: t['settled'])
         output = self.out / f'{name}.png'
         deadline = time.monotonic() + 20
+        last_frame, stable_count = None, 0
         while time.monotonic() < deadline:
             self.state()
             time.sleep(.25)
@@ -442,13 +451,18 @@ class DesktopSmoke:
             with Image.open(output) as captured:
                 im = captured.convert('RGB')
             if im.width < 800 or im.height < 500:
+                last_frame, stable_count = None, 0
                 continue
             # Do not accept a blank or virtually uniform startup surface.
             colours = im.resize((120, 75)).getcolors(9000)
-            if len(colours or []) < 64:
+            if len(colours or []) < 64 or not all(content_present(im, region) for region in regions):
+                last_frame, stable_count = None, 0
                 continue
-            if not all(content_present(im, region) for region in regions):
-                continue
+            if stable_frames > 1:
+                stable_count = stable_frame_count(last_frame, im, stable_count)
+                last_frame = im
+                if stable_count < stable_frames:
+                    continue
             change = None
             if previous is not None:
                 before, after = (previous, im) if compare_region is None else (previous.crop(compare_region), im.crop(compare_region))
@@ -1065,24 +1079,32 @@ class DesktopSmoke:
         self.wait('minesweeper focused', lambda t: t['focused'] == 5 and t['settled'])
         initial_capture = self.state()
         self.key('F6')
-        captured = self.wait('native keyboard capture', lambda t: t['appInput'] == 5 and t['nativeApps'][1][1] > initial_capture['nativeApps'][1][1])
-        self.screenshot('06a-native-keyboard-capture', regions=[content_region(captured, 5)])
+        captured = self.wait('native keyboard capture', lambda t:
+                             t['appInput'] == 5 and t['nativeApps'][1][1] > initial_capture['nativeApps'][1][1] and
+                             t['nativeSurfaces'][1]['pixelRevision'] > initial_capture['nativeSurfaces'][1]['pixelRevision'] and
+                             t['nativeSurfaces'][1]['installedRevision'] == t['nativeSurfaces'][1]['pixelRevision'])
+        capture_frame = self.screenshot('06a-native-keyboard-capture', e,
+                                        compare_region=content_region(captured, 5), min_change=.0002)
 
-        def app_key(key, commands):
-            before = self.state()['nativeApps'][1][1]
+        def app_key(key, commands, *, pixels=False):
+            prior = self.state()
+            before = prior['nativeApps'][1][1]
             self.key(key)
             return self.wait('native key and text delivered', lambda t:
-                             t['appInput'] == 5 and t['nativeApps'][1][0] == mines and t['nativeApps'][1][1] >= before + commands)
+                             t['appInput'] == 5 and t['nativeApps'][1][0] == mines and t['nativeApps'][1][1] >= before + commands and
+                             (not pixels or (t['nativeSurfaces'][1]['pixelRevision'] > prior['nativeSurfaces'][1]['pixelRevision'] and
+                                             t['nativeSurfaces'][1]['installedRevision'] == t['nativeSurfaces'][1]['pixelRevision'])))
 
-        app_key('n', 3)  # clean board while remaining in application mode
+        app_key('n', 3, pixels=True)  # clean board while remaining in application mode
         # The reset cursor is at (0, 0). Move into the centre of the board,
         # where both the old and new wheel-selected cells lie inside the
         # interior screenshot crop, even with perspective projection.
         for _ in range(4):
-            app_key('Right', 2)
-            app_key('Down', 2)
-        unflagged = self.screenshot('06aa-native-keyboard-centred')
-        flagged = app_key('f', 3)
+            app_key('Right', 2, pixels=True)
+            app_key('Down', 2, pixels=True)
+        unflagged = self.screenshot('06aa-native-keyboard-centred', capture_frame,
+                                    compare_region=content_region(self.state(), 5), min_change=.0002)
+        flagged = app_key('f', 3, pixels=True)
         flag_frame = self.screenshot('06b-native-keyboard-flag', unflagged,
                                      compare_region=content_region(flagged, 5), min_change=.0002)
         prior = self.state()
@@ -1402,7 +1424,9 @@ class DesktopSmoke:
         # should be responsible for the comparison.
         self.move((5, 5))
         self.wait('settled and no hovered control', lambda t: t['settled'] and t['hovered'] is None)
-        with_shadows = self.screenshot('01-shadows-on', regions=regions)
+        # Model settlement precedes renderer pipeline warm-up. Require a
+        # stable sequence before using the first shadow-enabled image.
+        with_shadows = self.screenshot('01-shadows-on', regions=regions, stable_frames=5)
         initial = self.state()
         if not initial['keyShadows']:
             raise RuntimeError('Shadow-enabled baseline was lost')
@@ -1411,11 +1435,14 @@ class DesktopSmoke:
         if initial['windows'] != without['windows'] or initial['points'] != without['points']:
             raise RuntimeError('Shadow toggle unexpectedly changed window presentation')
         no_shadows = self.screenshot('02-shadows-off', with_shadows, regions=regions,
-                                     min_change=.001)
+                                     min_change=.001, stable_frames=5)
         check_unlit_content(with_shadows, no_shadows, regions)
         self.key('F8')
         self.wait('key shadows restored', lambda t: t['keyShadows'])
-        self.screenshot('03-shadows-restored', no_shadows, regions=regions, min_change=.001)
+        restored = self.screenshot('03-shadows-restored', no_shadows, regions=regions,
+                                   min_change=.001, stable_frames=5)
+        check_unlit_content(with_shadows, restored, regions)
+        check_unlit_content(no_shadows, restored, regions)
         before = state_of(initial, 0)['pose']
         self.drag(0, 'Surface', 3, 65, 25,
                   lambda t: abs(state_of(t, 0)['pose'][2] - before[2]) > .1)

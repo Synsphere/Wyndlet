@@ -1180,6 +1180,29 @@ fn apply_surface_frame(
     }
 }
 
+// A resize replaces the GPU texture, not just its contents. Keep the
+// renderer binding and the ingress handle in the same generation. A fresh
+// material handle also invalidates any cached bind group for the old image.
+fn rebind_texture(
+    texture: &mut NativeTexture,
+    material: &mut MeshMaterial3d<StandardMaterial>,
+    image: Image,
+    images: &mut Assets<Image>,
+    materials: &mut Assets<StandardMaterial>,
+) {
+    let next = images.add(image);
+    let mut updated = materials
+        .get(&material.0)
+        .cloned()
+        .unwrap_or_else(|| StandardMaterial {
+            unlit: true,
+            ..default()
+        });
+    updated.base_color_texture = Some(next.clone());
+    material.0 = materials.add(updated);
+    texture.1 = next;
+}
+
 pub(crate) fn update(
     mut apps: ResMut<NativeApps>,
     mut model: ResMut<Model>,
@@ -1190,8 +1213,9 @@ pub(crate) fn update(
     windows: Query<&Window, With<PrimaryWindow>>,
     camera: Query<(&Camera, &GlobalTransform), With<DesktopCamera>>,
     pieces: Query<(&WindowPiece, &GlobalTransform)>,
-    textures: Query<&NativeTexture>,
+    mut textures: Query<(&mut NativeTexture, &mut MeshMaterial3d<StandardMaterial>)>,
     mut images: ResMut<Assets<Image>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
     let pointer = if desk.blocks_scene() || !windows.single().is_ok_and(|w| w.focused) {
         None
@@ -1199,7 +1223,7 @@ pub(crate) fn update(
         interaction.pointer.cursor()
     };
     let mut policy = [SurfacePolicy::default(); APP_COUNT];
-    for texture in &textures {
+    for (texture, _) in &textures {
         let app = texture.0;
         let visible = model.0.presented(app) && presentation.window(app).interactive();
         let can_configure = visible
@@ -1253,10 +1277,16 @@ pub(crate) fn update(
         for (app, change) in changes {
             match change {
                 ImageChange::Clear(failed) => {
-                    if let Some(texture) = textures.iter().find(|texture| texture.0 == app) {
-                        if let Some(mut image) = images.get_mut(&texture.1) {
-                            *image = placeholder(failed);
-                        }
+                    if let Some((mut texture, mut material)) =
+                        textures.iter_mut().find(|(texture, _)| texture.0 == app)
+                    {
+                        rebind_texture(
+                            &mut texture,
+                            &mut material,
+                            placeholder(failed),
+                            &mut images,
+                            &mut materials,
+                        );
                     }
                 }
                 ImageChange::Frame(pixels) => {
@@ -1268,18 +1298,34 @@ pub(crate) fn update(
                     let Some(state) = apps.surface_mut(app) else {
                         continue;
                     };
-                    let image = textures
-                        .iter()
-                        .find(|texture| texture.0 == app)
-                        .and_then(|texture| images.get_mut(&texture.1));
-                    if let Some(mut image) = image {
+                    let Some((mut texture, mut material)) =
+                        textures.iter_mut().find(|(texture, _)| texture.0 == app)
+                    else {
+                        state.lost_baseline();
+                        continue;
+                    };
+                    let replacement = if let Some(mut image) = images.get_mut(&texture.1) {
+                        let old_size = image.texture_descriptor.size;
                         if let Err(error) = apply_surface_frame(state, &mut image, pixels.raster) {
                             eprintln!("Wyndlet {app:?}: {error}; requesting full baseline");
                         }
+                        // Ordinary damage stays on the existing asset. Only a
+                        // dimension change needs a new texture/material binding.
+                        (image.texture_descriptor.size != old_size).then(|| (*image).clone())
                     } else {
                         // Dropping a validated update invalidates the local
                         // baseline; defer resync until the asset exists again.
                         state.lost_baseline();
+                        None
+                    };
+                    if let Some(image) = replacement {
+                        rebind_texture(
+                            &mut texture,
+                            &mut material,
+                            image,
+                            &mut images,
+                            &mut materials,
+                        );
                     }
                 }
             }
@@ -1299,6 +1345,47 @@ mod tests {
                 ..default()
             },
         }
+    }
+
+    #[test]
+    fn replacement_raster_rebinds_both_texture_and_unlit_material() {
+        let mut images = Assets::<Image>::default();
+        let mut materials = Assets::<StandardMaterial>::default();
+        let old_image = images.add(placeholder(false));
+        let old_material = materials.add(StandardMaterial {
+            base_color_texture: Some(old_image.clone()),
+            unlit: true,
+            ..default()
+        });
+        let mut texture = NativeTexture(AppId::Minesweeper, old_image.clone());
+        let mut material = MeshMaterial3d(old_material.clone());
+        let replacement = Image::new_fill(
+            Extent3d {
+                width: WIDTH * 2,
+                height: HEIGHT * 2,
+                depth_or_array_layers: 1,
+            },
+            TextureDimension::D2,
+            &[1, 2, 3, 255],
+            TextureFormat::Rgba8UnormSrgb,
+            RenderAssetUsages::default(),
+        );
+        rebind_texture(
+            &mut texture,
+            &mut material,
+            replacement,
+            &mut images,
+            &mut materials,
+        );
+        assert_ne!(texture.1, old_image);
+        assert_ne!(material.0, old_material);
+        let bound = materials.get(&material.0).unwrap();
+        assert!(bound.unlit);
+        assert_eq!(bound.base_color_texture.as_ref(), Some(&texture.1));
+        assert_eq!(
+            images.get(&texture.1).unwrap().texture_descriptor.size.width,
+            WIDTH * 2
+        );
     }
 
     #[test]

@@ -10,7 +10,7 @@ from PIL import Image, ImageDraw
 
 from gui_smoke import layout_signature, saved_layout_matches, DesktopSmoke, binary_sha256, changed_pixels, check_camera_switch, check_dock_slot, check_group_translation, check_tiling, projected_shell_bounds, check_unlit_content, content_present, content_region
 
-from gui_smoke import groups_match, reopened_scene_ready
+from gui_smoke import groups_match, reopened_scene_ready, stable_frame_count
 
 
 class SmokeEvidenceTests(unittest.TestCase):
@@ -86,6 +86,16 @@ class SmokeEvidenceTests(unittest.TestCase):
         self.assertAlmostEqual(changed_pixels(a, b), .5)
         with self.assertRaisesRegex(RuntimeError, 'size'):
             changed_pixels(a, Image.new('RGB', (90, 90)))
+
+    def test_stable_capture_restarts_when_renderer_changes(self):
+        a = Image.new('RGB', (120, 100), 'black')
+        b = a.copy()
+        ImageDraw.Draw(b).rectangle((30, 20, 100, 80), fill='white')
+        self.assertEqual(stable_frame_count(None, a, 0), 1)
+        self.assertEqual(stable_frame_count(a, a.copy(), 1), 2)
+        self.assertEqual(stable_frame_count(a, b, 4), 1)
+        self.assertEqual(stable_frame_count(b, b.copy(), 4), 5)
+        self.assertEqual(stable_frame_count(a, Image.new('RGB', (60, 50)), 4), 1)
 
     def test_unlit_content_comparison_excludes_edges(self):
         a = Image.new('RGB', (120, 100), 'black')
