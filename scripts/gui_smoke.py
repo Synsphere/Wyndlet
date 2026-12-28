@@ -587,20 +587,32 @@ class DesktopSmoke:
         self.move((5, 5))
         initial = self.wait('initial perspective projection', lambda t: t['settled'] and
                             t['cameraMode'] == 'Perspective' and t['hovered'] is None)
-        perspective = self.screenshot('01-perspective', regions=regions)
+        # Camera settlement is a model observation, not a GPU presentation
+        # fence. As in lighting_preview, require stable rendered evidence.
+        perspective = self.screenshot('01-perspective', regions=regions, stable_frames=5)
         ortho = self.switch_camera('Orthographic')
         ortho_regions = [content_region(ortho, i) for i in range(4)]
-        parallel = self.screenshot('02-orthographic', perspective, regions=ortho_regions)
+        parallel = self.screenshot('02-orthographic', perspective, regions=ortho_regions,
+                                   stable_frames=5)
         if ortho['keyShadows']:
             self.key('F8')
-            self.wait('orthographic shadows disabled', lambda t: not t['keyShadows'])
+            without = self.wait('orthographic shadows disabled', lambda t:
+                                t['settled'] and not t['keyShadows'])
+            if ortho['windows'] != without['windows'] or ortho['points'] != without['points']:
+                raise RuntimeError('Orthographic shadow toggle changed window presentation')
             no_shadows = self.screenshot('02b-orthographic-shadows-off', parallel,
-                                         regions=ortho_regions, min_change=.001)
+                                         regions=ortho_regions, min_change=.001, stable_frames=5)
             check_unlit_content(parallel, no_shadows, ortho_regions)
             self.key('F8')
-            self.wait('orthographic shadows restored', lambda t: t['keyShadows'])
-            parallel = self.screenshot('02c-orthographic-shadows-restored', no_shadows,
-                                       regions=ortho_regions, min_change=.001)
+            restored_trace = self.wait('orthographic shadows restored', lambda t:
+                                       t['settled'] and t['keyShadows'])
+            if ortho['windows'] != restored_trace['windows'] or ortho['points'] != restored_trace['points']:
+                raise RuntimeError('Orthographic shadow restoration changed window presentation')
+            restored = self.screenshot('02c-orthographic-shadows-restored', no_shadows,
+                                       regions=ortho_regions, min_change=.001, stable_frames=5)
+            check_unlit_content(parallel, restored, ortho_regions)
+            check_unlit_content(no_shadows, restored, ortho_regions)
+            parallel = restored
 
         # Real native press/move/release through the orthographic ray. The
         # camera must remain fixed while a grab owns the pointer, even if F7

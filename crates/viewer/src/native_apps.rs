@@ -1383,7 +1383,12 @@ mod tests {
         assert!(bound.unlit);
         assert_eq!(bound.base_color_texture.as_ref(), Some(&texture.1));
         assert_eq!(
-            images.get(&texture.1).unwrap().texture_descriptor.size.width,
+            images
+                .get(&texture.1)
+                .unwrap()
+                .texture_descriptor
+                .size
+                .width,
             WIDTH * 2
         );
     }
