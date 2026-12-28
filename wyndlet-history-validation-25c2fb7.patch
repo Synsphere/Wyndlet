@@ -1,0 +1,225 @@
+diff --git a/crates/native-apps/src/bin/timeline_session/mod.rs b/crates/native-apps/src/bin/timeline_session/mod.rs
+--- a/crates/native-apps/src/bin/timeline_session/mod.rs
++++ b/crates/native-apps/src/bin/timeline_session/mod.rs
+@@ -13,6 +13,7 @@ pub(super) const MAX_HISTORY: usize = 32;
+ // per-cue deltas and each enclosing Group record.
+ const MAX_HISTORY_RECORDS: usize = MAX_HISTORY * (3 * MAX_GROUP_ITEMS + MAX_FRAGMENTS + 2);
+ const MAX_HISTORY_DEPTH: usize = 16;
++const MAX_SCRATCH_CUES: usize = 256;
+ 
+ #[derive(Serialize, Deserialize)]
+ #[serde(deny_unknown_fields)]
+@@ -94,25 +95,14 @@ fn valid_cue_event(candidate: &Event, duration: f64) -> bool {
+         && candidate.detail.len() <= 4096
+ }
+ 
+-// Build an isolated edit projection. A history record is executable state, so
+-// validating each record against the same final snapshot is insufficient:
+-// the stack must be replayable in its actual pop order.
+-fn history_state(browser: &Browser) -> Browser {
+-    let mut state = Browser::new(browser.timeline.clone());
+-    state.cues = browser.cues;
+-    state.local_times = browser.local_times.clone();
+-    state.local_values = browser.local_values.clone();
+-    state.local_lanes = browser.local_lanes.clone();
+-    state.fragment_sources = browser.fragment_sources.clone();
+-    state
+-}
+-
+-// History is executable state: validate and simulate every inverse before
+-// making it available to Undo/Redo. Group children are applied in reverse
+-// order, exactly as Browser::swap_history replays them.
++// Only scratch-cue edits change lane contents. All other history variants
++// change override maps, which do not affect item identity or compatibility.
++// Validate immutable source items directly and simulate only the cue count,
++// in the same pop order as Browser::swap_history (including reversed groups).
+ fn validate_history(
+     change: &Undo,
+-    browser: &mut Browser,
++    browser: &Browser,
++    cue_count: &mut usize,
+     depth: usize,
+     records: &mut usize,
+ ) -> io::Result<()> {
+@@ -129,32 +119,44 @@ fn validate_history(
+         Undo::CueLane(lane, events) => {
+             if Some(*lane) != browser.cues
+                 || browser.timeline.lanes.get(*lane).is_none()
+-                || events.len() > 256
++                || events.len() > MAX_SCRATCH_CUES
+                 || events
+                     .iter()
+                     .any(|e| !valid_cue_event(e, browser.timeline.duration))
+             {
+                 return Err(bad("Invalid legacy scratch-cue undo state"));
+             }
++            *cue_count = events.len();
+         }
+         Undo::CueEvent(lane, index, event) => {
+-            let events = &browser
+-                .timeline
+-                .lanes
+-                .get(*lane)
+-                .ok_or_else(|| bad("Unknown scratch-cue history lane"))?
+-                .events;
+-            let valid_index = match event {
++            if Some(*lane) != browser.cues || browser.timeline.lanes.get(*lane).is_none() {
++                return Err(bad("Unknown scratch-cue history lane"));
++            }
++            match event {
+                 Some(candidate) => {
+-                    *index <= events.len() && valid_cue_event(candidate, browser.timeline.duration)
++                    if *index > *cue_count || !valid_cue_event(candidate, browser.timeline.duration)
++                    {
++                        return Err(bad("Invalid scratch-cue history delta order"));
++                    }
++                    if *index == *cue_count {
++                        if *cue_count >= MAX_SCRATCH_CUES {
++                            return Err(bad("Session scratch-cue history limit"));
++                        }
++                        *cue_count += 1;
++                    }
++                }
++                None => {
++                    if index.checked_add(1) != Some(*cue_count) {
++                        return Err(bad("Invalid scratch-cue history delta order"));
++                    }
++                    *cue_count -= 1;
+                 }
+-                None => (*index).checked_add(1) == Some(events.len()),
+-            };
+-            if Some(*lane) != browser.cues || !valid_index {
+-                return Err(bad("Invalid scratch-cue history delta order"));
+             }
+         }
+         Undo::Item(key, times, kind) => {
++            if Some(key.0) == browser.cues {
++                return Err(bad("Scratch cues require dedicated history records"));
++            }
+             let original = browser
+                 .timeline
+                 .lanes
+@@ -182,6 +184,9 @@ fn validate_history(
+             }
+         }
+         Undo::Track(key, lane) => {
++            if Some(key.0) == browser.cues {
++                return Err(bad("Scratch cues require dedicated history records"));
++            }
+             let original = browser
+                 .timeline
+                 .lanes
+@@ -203,12 +208,10 @@ fn validate_history(
+                 return Err(bad("Invalid session history group"));
+             }
+             for child in changes.iter().rev() {
+-                validate_history(child, browser, depth + 1, records)?;
++                validate_history(child, browser, cue_count, depth + 1, records)?;
+             }
+-            return Ok(());
+         }
+     }
+-    let _inverse = browser.swap_history(change.clone());
+     Ok(())
+ }
+ 
+@@ -255,7 +258,7 @@ impl Snapshot {
+         let count: usize = base.iter().sum();
+         let cue_count = self.cues.as_ref().map_or(0, Vec::len);
+         if self.fragments.len() > MAX_FRAGMENTS
+-            || cue_count > 256
++            || cue_count > MAX_SCRATCH_CUES
+             || count
+                 .saturating_add(self.fragments.len())
+                 .saturating_add(cue_count)
+@@ -359,13 +362,13 @@ impl Snapshot {
+             return Err(bad("Session undo/redo history limit"));
+         }
+         let mut records = 0;
+-        let mut undo_state = history_state(browser);
++        let mut undo_cues = cue_count;
+         for change in self.undo.iter().rev() {
+-            validate_history(change, &mut undo_state, 0, &mut records)?;
++            validate_history(change, browser, &mut undo_cues, 0, &mut records)?;
+         }
+-        let mut redo_state = history_state(browser);
++        let mut redo_cues = cue_count;
+         for change in self.redo.iter().rev() {
+-            validate_history(change, &mut redo_state, 0, &mut records)?;
++            validate_history(change, browser, &mut redo_cues, 0, &mut records)?;
+         }
+         browser.undo = self.undo;
+         browser.redo = self.redo;
+@@ -1357,6 +1360,72 @@ impl Snapshot {
+         assert!(snapshot.restore(&mut candidate).is_err());
+     }
+ 
++    #[test]
++    fn bounds_cue_history_in_each_pop_order() {
++        let base = fresh();
++        let lane = base.timeline.lanes.len();
++        let cue = || event(2., 2., "Cue", "Local cue 2.000000s", Kind::Point);
++        let snapshot_at_limit = || {
++            let mut snapshot = Snapshot::capture(&base, "test".into(), 1);
++            snapshot.cues = Some(vec![1.; MAX_SCRATCH_CUES]);
++            snapshot
++        };
++
++        let mut overflow = snapshot_at_limit();
++        overflow
++            .undo
++            .push(Undo::CueEvent(lane, MAX_SCRATCH_CUES, Some(cue())));
++        assert!(overflow.restore(&mut fresh()).is_err());
++
++        // Undo's removal must not create capacity for the separate redo stack.
++        let mut overflow = snapshot_at_limit();
++        overflow
++            .undo
++            .push(Undo::CueEvent(lane, MAX_SCRATCH_CUES - 1, None));
++        overflow
++            .redo
++            .push(Undo::CueEvent(lane, MAX_SCRATCH_CUES, Some(cue())));
++        assert!(overflow.restore(&mut fresh()).is_err());
++
++        // Within a group, removal before append is valid even at capacity.
++        let mut valid = snapshot_at_limit();
++        valid.undo.push(Undo::Group(vec![
++            Undo::CueEvent(lane, MAX_SCRATCH_CUES - 1, Some(cue())),
++            Undo::CueEvent(lane, MAX_SCRATCH_CUES - 1, None),
++        ]));
++        let mut restored = fresh();
++        valid.restore(&mut restored).unwrap();
++        restored.undo_edit();
++        assert_eq!(
++            restored.timeline.lanes[lane].events.len(),
++            MAX_SCRATCH_CUES
++        );
++        assert_eq!(
++            restored.timeline.lanes[lane].events.last().unwrap().start,
++            2.
++        );
++        restored.redo_edit();
++        assert_eq!(
++            restored.timeline.lanes[lane].events.last().unwrap().start,
++            1.
++        );
++    }
++
++    #[test]
++    fn rejects_override_history_on_mutable_cue_indices() {
++        let base = fresh();
++        let lane = base.timeline.lanes.len();
++        for change in [
++            Undo::Item((lane, 0), Some((2., 2.)), None),
++            Undo::Track((lane, 0), None),
++        ] {
++            let mut snapshot = Snapshot::capture(&base, "test".into(), 1);
++            snapshot.cues = Some(vec![1.]);
++            snapshot.undo.push(change);
++            assert!(snapshot.restore(&mut fresh()).is_err());
++        }
++    }
++
+     #[test]
+     fn recovers_v1_cue_lane_history_and_upgrades_to_v2_on_save() {
+         let root = std::env::temp_dir().join(format!(
