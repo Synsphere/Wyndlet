@@ -263,6 +263,50 @@ fn compact_overrides<T>(
     });
 }
 
+// A fresh committed edit discards redo, but planning or cancellation must
+// leave both stacks and every live key untouched. Conservatively retain all
+// undo references, even the oldest record that might expire on commit.
+fn unreachable_fragments(browser: &Browser, keep_redo: bool) -> BTreeSet<ItemKey> {
+    let mut removed: BTreeSet<_> = browser
+        .fragment_sources
+        .keys()
+        .copied()
+        .filter(|key| {
+            browser
+                .local_times
+                .get(key)
+                .is_some_and(|(start, end)| start == end)
+        })
+        .collect();
+    if removed.is_empty() {
+        return removed;
+    }
+    let mut referenced = BTreeSet::new();
+    for change in &browser.undo {
+        history_items(change, &mut referenced);
+    }
+    if keep_redo {
+        for change in &browser.redo {
+            history_items(change, &mut referenced);
+        }
+    }
+    removed.retain(|key| !referenced.contains(key));
+    removed
+}
+
+pub(super) fn fragment_capacity_for_edit(browser: &Browser) -> usize {
+    let reclaimed = unreachable_fragments(browser, false).len();
+    let events = browser
+        .timeline
+        .lanes
+        .iter()
+        .map(|lane| lane.events.len())
+        .sum::<usize>();
+    MAX_FRAGMENTS
+        .saturating_sub(browser.fragment_sources.len().saturating_sub(reclaimed))
+        .min(MAX_EVENTS.saturating_sub(events.saturating_sub(reclaimed)))
+}
+
 struct FragmentCompaction {
     removed: BTreeSet<ItemKey>,
     remap: BTreeMap<ItemKey, ItemKey>,
@@ -270,25 +314,7 @@ struct FragmentCompaction {
 
 impl FragmentCompaction {
     fn new(browser: &Browser) -> Option<Self> {
-        let mut removed: BTreeSet<_> = browser
-            .fragment_sources
-            .keys()
-            .copied()
-            .filter(|key| {
-                browser
-                    .local_times
-                    .get(key)
-                    .is_some_and(|(start, end)| start == end)
-            })
-            .collect();
-        if removed.is_empty() {
-            return None;
-        }
-        let mut referenced = BTreeSet::new();
-        for change in browser.undo.iter().chain(&browser.redo) {
-            history_items(change, &mut referenced);
-        }
-        removed.retain(|key| !referenced.contains(key));
+        let removed = unreachable_fragments(browser, true);
         if removed.is_empty() {
             return None;
         }
@@ -1594,6 +1620,163 @@ mod tests {
         restored.redo_edit();
         assert_eq!(restored.committed_times((0, 1)), (3., 7.));
         assert!(restored.event_visible((0, 1)));
+    }
+
+    // One atomic range edit consumes the entire fragment budget. Unlike
+    // repeated individual splits, all of these siblings remain redoable.
+    fn full_fragment_branch() -> Browser {
+        let mut timeline = Timeline::new("Full branch".into(), "Seconds".into(), 10.).unwrap();
+        timeline.edit_step = 0.01;
+        timeline
+            .typed_lane(
+                "Video",
+                (0..MAX_FRAGMENTS)
+                    .map(|i| event(1., 7., format!("Clip {i}"), "Source", Kind::Block))
+                    .collect(),
+                TrackRole::Video,
+            )
+            .unwrap();
+        timeline
+            .typed_lane(
+                "Mover",
+                vec![event(1., 2., "Mover", "Source", Kind::Block)],
+                TrackRole::Video,
+            )
+            .unwrap();
+        let mut browser = Browser::new(timeline);
+        browser.selected = Some(Select::Event(0, 0));
+        browser.range = Some((3., 5.));
+        browser.apply_range_edit(false);
+        assert_eq!(browser.fragment_sources.len(), MAX_FRAGMENTS);
+        assert_eq!(browser.undo.len(), 1);
+        browser
+    }
+
+    #[test]
+    fn full_redo_branch_admits_new_split_without_preflight_mutation() {
+        let mut current = full_fragment_branch();
+        assert_eq!(fragment_capacity_for_edit(&current), 0);
+        current.undo_edit();
+        assert_eq!(current.redo.len(), 1);
+        assert!(!compact_live_fragments(&mut current));
+        assert_eq!(fragment_capacity_for_edit(&current), MAX_FRAGMENTS);
+        let before = current.edit_generation;
+        current.selected = Some(Select::Event(0, 0));
+        current.range = Some((0., 1.)); // invalid split must preserve redo
+        current.split_selected();
+        assert_eq!(current.edit_generation, before);
+        assert_eq!(current.redo.len(), 1);
+        assert_eq!(current.fragment_sources.len(), MAX_FRAGMENTS);
+
+        current.range = Some((4., 5.));
+        assert!(current.split_target().is_some());
+        assert_eq!(current.edit_generation, before);
+        assert_eq!(current.redo.len(), 1);
+        current.split_selected();
+        assert!(current.redo.is_empty());
+        assert!(compact_live_fragments(&mut current));
+        assert_eq!(current.fragment_sources.len(), 1);
+        let key = (0, MAX_FRAGMENTS);
+        assert_eq!(current.committed_times(key), (4., 7.));
+        assert!(matches!(current.selected, Some(Select::Event(0, i)) if i == key.1));
+        current.scene(1).validate().unwrap();
+        current.undo_edit();
+        assert!(!current.event_visible(key));
+        current.redo_edit();
+        assert_eq!(current.committed_times(key), (4., 7.));
+    }
+
+    #[test]
+    fn full_redo_branch_admits_range_and_overwrite_fragment_plans() {
+        let mut current = full_fragment_branch();
+        current.undo_edit();
+        current.selected = Some(Select::Event(0, 0));
+        current.range = Some((2., 4.));
+        let before = current.edit_generation;
+        for extract in [false, true] {
+            let (updates, fragments) = current.range_edit_plan(extract).unwrap();
+            assert_eq!(updates.len(), MAX_FRAGMENTS);
+            assert_eq!(fragments.len(), MAX_FRAGMENTS);
+        }
+        let proposed = BTreeMap::from([((1, 0), (0, (2., 4.)))]);
+        let (updates, fragments) = current.overwrite_plan(&proposed).unwrap();
+        assert_eq!(updates.len(), MAX_FRAGMENTS);
+        assert_eq!(fragments.len(), MAX_FRAGMENTS);
+        assert_eq!(current.edit_generation, before);
+        assert_eq!(current.redo.len(), 1);
+        assert_eq!(current.fragment_sources.len(), MAX_FRAGMENTS);
+
+        current.apply_range_edit(true);
+        assert!(current.redo.is_empty());
+        assert!(compact_live_fragments(&mut current));
+        assert_eq!(current.fragment_sources.len(), MAX_FRAGMENTS);
+        assert_eq!(fragment_capacity_for_edit(&current), 0);
+        let snapshot = Snapshot::capture(&current, "test".into(), 1);
+        assert_eq!(snapshot.fragments.len(), MAX_FRAGMENTS);
+        current.undo_edit();
+        assert_eq!(fragment_capacity_for_edit(&current), MAX_FRAGMENTS);
+    }
+
+    #[test]
+    fn redo_only_credit_also_applies_at_total_event_limit() {
+        let mut timeline = fresh().timeline;
+        timeline
+            .lane(
+                "Budget padding",
+                vec![event(0., 0., "", "", Kind::Point); MAX_EVENTS - 3],
+            )
+            .unwrap();
+        let mut current = Browser::new(timeline);
+        assert_eq!(fragment_capacity_for_edit(&current), 1);
+        current.selected = Some(Select::Event(0, 0));
+        current.range = Some((3., 5.));
+        current.split_selected();
+        assert_eq!(fragment_capacity_for_edit(&current), 0);
+        current.undo_edit();
+        assert_eq!(fragment_capacity_for_edit(&current), 1);
+        current.selected = Some(Select::Event(0, 0));
+        current.range = Some((4., 5.));
+        current.split_selected();
+        assert!(compact_live_fragments(&mut current));
+        assert_eq!(current.fragment_sources.len(), 1);
+        assert_eq!(current.committed_times((0, 1)), (4., 7.));
+        assert_eq!(
+            current
+                .timeline
+                .lanes
+                .iter()
+                .map(|lane| lane.events.len())
+                .sum::<usize>(),
+            MAX_EVENTS
+        );
+    }
+
+    #[test]
+    fn hidden_fragments_still_reachable_from_undo_are_not_capacity_credit() {
+        let mut current = full_fragment_branch();
+        current.selected = Some(Select::Event(0, 0));
+        current.range = Some((5., 7.));
+        current.apply_range_edit(false);
+        assert_eq!(current.fragment_sources.len(), MAX_FRAGMENTS);
+        assert!(
+            current
+                .fragment_sources
+                .keys()
+                .all(|&key| !current.event_visible(key))
+        );
+        assert_eq!(current.undo.len(), 2);
+        assert_eq!(fragment_capacity_for_edit(&current), 0);
+        assert!(!compact_live_fragments(&mut current));
+        current.selected = Some(Select::Event(0, 0));
+        current.range = Some((2., 3.));
+        assert!(current.split_target().is_none());
+        current.undo_edit();
+        assert!(
+            current
+                .fragment_sources
+                .keys()
+                .all(|&key| current.event_visible(key))
+        );
     }
 
     #[test]

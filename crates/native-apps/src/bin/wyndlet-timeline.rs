@@ -1541,14 +1541,7 @@ impl Browser {
         let key = self.selected_item()?;
         if self.group_active()
             || !self.media_clip(key)
-            || self.fragment_sources.len() >= MAX_FRAGMENTS
-            || self
-                .timeline
-                .lanes
-                .iter()
-                .map(|lane| lane.events.len())
-                .sum::<usize>()
-                >= MAX_EVENTS
+            || timeline_session::fragment_capacity_for_edit(self) == 0
         {
             return None;
         }
@@ -1583,7 +1576,9 @@ impl Browser {
         self.transport.seek(cut);
         self.cursor = cut;
     }
-    // Call only after preflighting both fragment and total-event budgets.
+    // Call only after preflighting both post-commit budgets. A fresh edit
+    // may temporarily hold redo-only tombstones alongside new fragments;
+    // the committed request boundary compacts them before publishing IDs.
     fn append_fragment(
         &mut self,
         key: ItemKey,
@@ -1665,17 +1660,7 @@ impl Browser {
             return None;
         }
         let track = self.committed_lane(selected);
-        let capacity = MAX_FRAGMENTS
-            .saturating_sub(self.fragment_sources.len())
-            .min(
-                MAX_EVENTS.saturating_sub(
-                    self.timeline
-                        .lanes
-                        .iter()
-                        .map(|lane| lane.events.len())
-                        .sum::<usize>(),
-                ),
-            );
+        let capacity = timeline_session::fragment_capacity_for_edit(self);
         let mut updates = BTreeMap::new();
         let mut fragments = Vec::new();
         for (l, lane) in self.timeline.lanes.iter().enumerate() {
@@ -1768,17 +1753,7 @@ impl Browser {
         }
         let mut result = BTreeMap::new();
         let mut fragments = Vec::new();
-        let capacity = MAX_FRAGMENTS
-            .saturating_sub(self.fragment_sources.len())
-            .min(
-                MAX_EVENTS.saturating_sub(
-                    self.timeline
-                        .lanes
-                        .iter()
-                        .map(|lane| lane.events.len())
-                        .sum::<usize>(),
-                ),
-            );
+        let capacity = timeline_session::fragment_capacity_for_edit(self);
         for (l, lane) in self.timeline.lanes.iter().enumerate() {
             for i in 0..lane.events.len() {
                 let key = (l, i);

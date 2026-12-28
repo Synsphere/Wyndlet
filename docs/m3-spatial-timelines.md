@@ -140,3 +140,8 @@ reclaims unreachable fragments at committed request boundaries, before the
 next scene revision is published. Captured gestures are never compacted;
 selection and group keys follow surviving fragments. Old scene revisions
 remain inadmissible, and reclaimed capacity is available without reopening.
+A fresh split, lift/extract or overwrite may count hidden fragments reachable
+only through the redo branch against its post-commit capacity. Planning does
+not discard redo or mutate live keys; only a successful edit clears redo and
+reclaims those fragments before the next scene is saved or published. Hidden
+fragments still referenced by undo do not contribute to this capacity credit.
