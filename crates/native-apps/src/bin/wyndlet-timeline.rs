@@ -3245,6 +3245,7 @@ fn serve(
     let result = (|| {
         let mut current: Option<Scene> = None;
         while let Some(request) = pointer::read_request(&mut input)? {
+            let before_generation = browser.edit_generation;
             let revision = if let Some(scene) = &current {
                 match request {
                     Request::Activation(command) => {
@@ -3299,6 +3300,12 @@ fn serve(
                 }
                 1
             };
+            // A committed edit may abandon redo or expire the oldest undo.
+            // Reclaim unreachable fragments before publishing new scene IDs;
+            // transport polls and active pointer previews do not compact.
+            if current.is_none() || before_generation != browser.edit_generation {
+                timeline_session::compact_live_fragments(browser);
+            }
             // Persist only committed generations, before acknowledging an edit.
             browser.persist()?;
             let scene = browser.scene(revision);

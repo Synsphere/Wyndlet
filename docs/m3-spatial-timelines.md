@@ -135,6 +135,8 @@ next save. Source evidence files are never rewritten by session recovery.
 
 Saved checkpoints omit hidden derived fragments that neither retained history
 stack references. Remaining fragment indices and their override/history keys
-are compacted per lane, preserving immutable source roots. This affects only
-the checkpoint: live scene IDs do not change and reclaimed fragment capacity
-becomes available after reopening the session.
+are compacted per lane, preserving immutable source roots. Live editing also
+reclaims unreachable fragments at committed request boundaries, before the
+next scene revision is published. Captured gestures are never compacted;
+selection and group keys follow surviving fragments. Old scene revisions
+remain inadmissible, and reclaimed capacity is available without reopening.

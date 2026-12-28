@@ -263,6 +263,120 @@ fn compact_overrides<T>(
     });
 }
 
+struct FragmentCompaction {
+    removed: BTreeSet<ItemKey>,
+    remap: BTreeMap<ItemKey, ItemKey>,
+}
+
+impl FragmentCompaction {
+    fn new(browser: &Browser) -> Option<Self> {
+        let mut removed: BTreeSet<_> = browser
+            .fragment_sources
+            .keys()
+            .copied()
+            .filter(|key| {
+                browser
+                    .local_times
+                    .get(key)
+                    .is_some_and(|(start, end)| start == end)
+            })
+            .collect();
+        if removed.is_empty() {
+            return None;
+        }
+        let mut referenced = BTreeSet::new();
+        for change in browser.undo.iter().chain(&browser.redo) {
+            history_items(change, &mut referenced);
+        }
+        removed.retain(|key| !referenced.contains(key));
+        if removed.is_empty() {
+            return None;
+        }
+        // Keys are contiguous after each lane's immutable source prefix.
+        let mut next = BTreeMap::new();
+        let mut remap = BTreeMap::new();
+        for &key in browser.fragment_sources.keys() {
+            let index = next.entry(key.0).or_insert(key.1);
+            if removed.contains(&key) {
+                continue;
+            }
+            let replacement = (key.0, *index);
+            *index += 1;
+            if key != replacement {
+                remap.insert(key, replacement);
+            }
+        }
+        Some(Self { removed, remap })
+    }
+
+    fn key(&self, key: ItemKey) -> Option<ItemKey> {
+        (!self.removed.contains(&key)).then(|| self.remap.get(&key).copied().unwrap_or(key))
+    }
+
+    fn map<T>(&self, entries: &mut BTreeMap<ItemKey, T>) {
+        *entries = std::mem::take(entries)
+            .into_iter()
+            .filter_map(|(key, value)| self.key(key).map(|key| (key, value)))
+            .collect();
+    }
+}
+
+// Only run between admitted requests and publication of the next revision.
+// Never recycle a scene target while a pointer capture or preview owns it.
+pub(super) fn compact_live_fragments(browser: &mut Browser) -> bool {
+    if browser.scrub.is_some()
+        || browser.layout_drag.is_some()
+        || browser.item_drag.is_some()
+        || !browser.group_before.is_empty()
+        || !browser.group_lanes.is_empty()
+        || !browser.ripple_preview.is_empty()
+        || !browser.fragment_preview.is_empty()
+    {
+        return false;
+    }
+    let Some(plan) = FragmentCompaction::new(browser) else {
+        return false;
+    };
+    for (lane, track) in browser.timeline.lanes.iter_mut().enumerate() {
+        if plan
+            .removed
+            .range((lane, 0)..=(lane, usize::MAX))
+            .next()
+            .is_none()
+        {
+            continue;
+        }
+        let mut index = 0;
+        track.events.retain(|_| {
+            let keep = !plan.removed.contains(&(lane, index));
+            index += 1;
+            keep
+        });
+    }
+    plan.map(&mut browser.fragment_sources);
+    plan.map(&mut browser.local_times);
+    plan.map(&mut browser.local_values);
+    plan.map(&mut browser.local_lanes);
+    for change in browser.undo.iter_mut().chain(&mut browser.redo) {
+        remap_history(change, &plan.remap);
+    }
+    browser.selected = match browser.selected.take() {
+        Some(Select::Event(lane, index)) => plan
+            .key((lane, index))
+            .map(|(l, i)| Select::Event(l, i)),
+        // A bin's aggregate count may have changed.
+        Some(Select::Bin(..)) => None,
+        other => other,
+    };
+    browser.group = std::mem::take(&mut browser.group)
+        .into_iter()
+        .filter_map(|key| plan.key(key))
+        .collect();
+    browser.actions.clear(); // rebuilt with the next scene revision
+    browser.edit_generation = browser.edit_generation.wrapping_add(1);
+    true
+}
+
 impl Snapshot {
     fn capture(browser: &Browser, source: String, sequence: u64) -> Self {
         let mut snapshot = Self {
@@ -291,55 +405,17 @@ impl Snapshot {
         snapshot
     }
 
-    // Reclaim only explicitly hidden derived fragments that neither history
-    // stack can address. Source events and roots are immutable. Compact the
-    // checkpoint, not the live Browser: in-flight scene IDs stay unchanged.
+    // Use the same reachability rules for checkpoints and live compaction.
     fn compact_fragments(&mut self, browser: &Browser) {
-        let mut removed: BTreeSet<_> = self
-            .fragments
-            .iter()
-            .filter_map(|&(key, _)| {
-                browser
-                    .local_times
-                    .get(&key)
-                    .filter(|(start, end)| start == end)
-                    .map(|_| key)
-            })
-            .collect();
-        if removed.is_empty() {
+        let Some(plan) = FragmentCompaction::new(browser) else {
             return;
-        }
-        let mut referenced = BTreeSet::new();
-        for change in self.undo.iter().chain(&self.redo) {
-            history_items(change, &mut referenced);
-        }
-        removed.retain(|key| !referenced.contains(key));
-        if removed.is_empty() {
-            return;
-        }
-
-        // Fragment keys are sorted and contiguous after the source prefix in
-        // each lane. Roots always refer directly to that immutable prefix.
-        let mut next = BTreeMap::new();
-        let mut remap = BTreeMap::new();
-        self.fragments.retain_mut(|(key, _)| {
-            let index = next.entry(key.0).or_insert(key.1);
-            if removed.contains(key) {
-                return false;
-            }
-            let replacement = (key.0, *index);
-            *index += 1;
-            if *key != replacement {
-                remap.insert(*key, replacement);
-                *key = replacement;
-            }
-            true
-        });
-        compact_overrides(&mut self.times, &removed, &remap);
-        compact_overrides(&mut self.values, &removed, &remap);
-        compact_overrides(&mut self.lanes, &removed, &remap);
+        };
+        compact_overrides(&mut self.fragments, &plan.removed, &plan.remap);
+        compact_overrides(&mut self.times, &plan.removed, &plan.remap);
+        compact_overrides(&mut self.values, &plan.removed, &plan.remap);
+        compact_overrides(&mut self.lanes, &plan.removed, &plan.remap);
         for change in self.undo.iter_mut().chain(&mut self.redo) {
-            remap_history(change, &remap);
+            remap_history(change, &plan.remap);
         }
     }
 
@@ -1518,6 +1594,74 @@ mod tests {
         restored.redo_edit();
         assert_eq!(restored.committed_times((0, 1)), (3., 7.));
         assert!(restored.event_visible((0, 1)));
+    }
+
+    #[test]
+    fn live_compaction_reclaims_abandoned_fragments_over_long_sessions() {
+        let mut current = fresh();
+        for _ in 0..(MAX_FRAGMENTS + 8) {
+            current.selected = Some(Select::Event(0, 0));
+            current.range = Some((3., 5.));
+            current.split_selected();
+            compact_live_fragments(&mut current);
+            assert_eq!(current.fragment_sources.len(), 1);
+            assert!(matches!(current.selected, Some(Select::Event(0, 1))));
+            assert_eq!(current.committed_times((0, 1)), (3., 7.));
+            current.undo_edit();
+            assert!(!compact_live_fragments(&mut current));
+            assert_eq!(current.fragment_sources.len(), 1);
+            assert!(!current.event_visible((0, 1)));
+        }
+        current.redo_edit();
+        assert_eq!(current.committed_times((0, 1)), (3., 7.));
+        assert!(current.event_visible((0, 1)));
+    }
+
+    #[test]
+    fn live_compaction_remaps_selection_group_and_both_history_stacks() {
+        let mut current = fresh();
+        current.selected = Some(Select::Event(0, 0));
+        current.range = Some((3., 5.));
+        current.split_selected();
+        current.undo_edit();
+        current.selected = Some(Select::Event(0, 0));
+        current.range = Some((4., 5.));
+        current.split_selected();
+        current.local_lanes.insert((0, 2), 1);
+        current.push_undo(Undo::Track((0, 2), None));
+        current.undo_edit();
+        current.selected = Some(Select::Event(0, 2));
+        current.group = BTreeSet::from([(0, 0), (0, 2)]);
+        current.group_before.insert((0, 2), (4., 7.));
+        assert!(!compact_live_fragments(&mut current));
+        assert_eq!(current.fragment_sources.len(), 2);
+        current.group_before.clear();
+        assert!(compact_live_fragments(&mut current));
+        assert_eq!(
+            current.fragment_sources,
+            BTreeMap::from([((0, 1), (0, 0))])
+        );
+        assert!(matches!(current.selected, Some(Select::Event(0, 1))));
+        assert_eq!(current.group, BTreeSet::from([(0, 0), (0, 1)]));
+        assert_eq!(current.committed_times((0, 1)), (4., 7.));
+        current.scene(1).validate().unwrap();
+        current.redo_edit();
+        assert_eq!(current.committed_lane((0, 1)), 1);
+        current.undo_edit();
+        current.undo_edit();
+        assert_eq!(current.committed_times((0, 0)), (1., 7.));
+        assert!(!current.event_visible((0, 1)));
+        assert!(!compact_live_fragments(&mut current));
+        current.redo_edit();
+        current.redo_edit();
+        assert_eq!(current.committed_times((0, 1)), (4., 7.));
+        assert_eq!(current.committed_lane((0, 1)), 1);
+        let snapshot = Snapshot::capture(&current, "test".into(), 1);
+        let mut restored = fresh();
+        snapshot.restore(&mut restored).unwrap();
+        assert_eq!(restored.committed_lane((0, 1)), 1);
+        restored.undo_edit();
+        assert_eq!(restored.committed_lane((0, 1)), 0);
     }
 
     #[test]
