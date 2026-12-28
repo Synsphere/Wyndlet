@@ -574,8 +574,10 @@ impl Snapshot {
         for change in self.redo.iter().rev() {
             validate_history(change, browser, &mut redo_cues, 0, &mut records)?;
         }
-        browser.undo = self.undo;
-        browser.redo = self.redo;
+        // Validate the complete stored history before reducing it: otherwise
+        // an invalid intermediate override could disappear during coalescing.
+        browser.undo = self.undo.into_iter().map(Undo::coalesced).collect();
+        browser.redo = self.redo.into_iter().map(Undo::coalesced).collect();
         Ok(())
     }
 }
@@ -880,6 +882,90 @@ mod tests {
         assert!(!reopened.event_visible((0, 1)));
         drop(recovered);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn coalesces_nested_transactions_without_merging_user_edits() {
+        let mut browser = fresh();
+        let clip = (0, 0);
+        let note = (2, 0);
+        browser.local_times.insert(clip, (2., 6.));
+        browser.local_lanes.insert(clip, 1);
+        browser.local_times.insert(note, (2., 3.));
+        browser.local_values.insert(note, Kind::Note(72));
+        browser.push_undo(Undo::Group(vec![
+            Undo::Item(clip, None, None),
+            Undo::Track(clip, None),
+            Undo::Group(vec![
+                Undo::Item(note, None, None),
+                Undo::Item(clip, Some((1., 6.)), None),
+                Undo::Track(clip, Some(1)),
+                Undo::Item(note, Some((1., 3.)), Some(Kind::Note(64))),
+            ]),
+        ]));
+        assert!(matches!(&browser.undo[0], Undo::Group(records) if records.len() == 3));
+
+        browser.local_values.insert(note, Kind::Note(74));
+        browser.push_undo(Undo::Item(note, Some((2., 3.)), Some(Kind::Note(72))));
+        assert_eq!(browser.undo.len(), 2);
+        browser.undo_edit();
+        assert_eq!(browser.local_values.get(&note), Some(&Kind::Note(72)));
+        assert_eq!(browser.local_lanes.get(&clip), Some(&1));
+        browser.undo_edit();
+        assert!(browser.local_times.is_empty());
+        assert!(browser.local_lanes.is_empty());
+        assert!(browser.local_values.is_empty());
+        browser.redo_edit();
+        assert_eq!(browser.local_times.get(&clip), Some(&(2., 6.)));
+        assert_eq!(browser.local_lanes.get(&clip), Some(&1));
+        assert_eq!(browser.local_times.get(&note), Some(&(2., 3.)));
+        assert_eq!(browser.local_values.get(&note), Some(&Kind::Note(72)));
+        browser.redo_edit();
+        assert_eq!(browser.local_values.get(&note), Some(&Kind::Note(74)));
+    }
+
+    #[test]
+    fn recovered_transaction_preserves_order_dependent_cue_records() {
+        let mut current = fresh();
+        let lane = current.timeline.lanes.len();
+        let key = (0, 0);
+        current.local_times.insert(key, (3., 6.));
+        let mut snapshot = Snapshot::capture(&current, "test".into(), 1);
+        snapshot.cues = Some(vec![2.]);
+        snapshot.undo = vec![Undo::Group(vec![
+            Undo::CueEvent(lane, 0, None),
+            Undo::Item(key, None, None),
+            Undo::Group(vec![
+                Undo::CueEvent(
+                    lane,
+                    0,
+                    Some(event(1., 1., "Cue", "Local cue 1.000000s", Kind::Point)),
+                ),
+                Undo::Item(key, Some((2., 7.)), None),
+            ]),
+        ])];
+        let mut restored = fresh();
+        snapshot.restore(&mut restored).unwrap();
+        assert!(matches!(&restored.undo[0], Undo::Group(records) if records.len() == 3));
+        restored.undo_edit();
+        assert!(restored.timeline.lanes[lane].events.is_empty());
+        assert!(!restored.local_times.contains_key(&key));
+        restored.redo_edit();
+        assert_eq!(restored.timeline.lanes[lane].events.len(), 1);
+        assert_eq!(restored.timeline.lanes[lane].events[0].start, 2.);
+        assert_eq!(restored.local_times.get(&key), Some(&(3., 6.)));
+    }
+
+    #[test]
+    fn recovery_validates_redundant_records_before_coalescing() {
+        let mut browser = fresh();
+        let key = (0, 0);
+        let mut snapshot = Snapshot::capture(&browser, "test".into(), 1);
+        snapshot.undo = vec![Undo::Group(vec![
+            Undo::Item(key, None, None),
+            Undo::Item(key, Some((7., 2.)), None),
+        ])];
+        assert!(snapshot.restore(&mut browser).is_err());
     }
 
     #[test]

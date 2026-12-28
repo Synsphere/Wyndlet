@@ -843,6 +843,43 @@ enum Undo {
     Track(ItemKey, Option<usize>),
     Group(Vec<Undo>),
 }
+impl Undo {
+    // Group records are stored in edit order and applied in reverse. For an
+    // immutable item key, the earliest saved override is the only one that
+    // survives replay. Track and item overrides are independent; cue indices
+    // are mutable, so every cue operation must remain in its original order.
+    fn coalesced(self) -> Self {
+        fn collect(
+            change: Undo,
+            items: &mut BTreeSet<ItemKey>,
+            tracks: &mut BTreeSet<ItemKey>,
+            out: &mut Vec<Undo>,
+        ) {
+            match change {
+                Undo::Group(children) => {
+                    for child in children {
+                        collect(child, items, tracks, out);
+                    }
+                }
+                Undo::Item(key, ..) if !items.insert(key) => {}
+                Undo::Track(key, ..) if !tracks.insert(key) => {}
+                other => out.push(other),
+            }
+        }
+        match self {
+            Self::Group(children) => {
+                let mut items = BTreeSet::new();
+                let mut tracks = BTreeSet::new();
+                let mut out = Vec::with_capacity(children.len());
+                for child in children {
+                    collect(child, &mut items, &mut tracks, &mut out);
+                }
+                Self::Group(out)
+            }
+            other => other,
+        }
+    }
+}
 const GROUP_TOGGLE: u32 = 17;
 const OVERLAP_TOGGLE: u32 = 18;
 const SPLIT_RANGE: u32 = 19;
@@ -1168,7 +1205,7 @@ impl Browser {
         if stack.len() == timeline_session::MAX_HISTORY {
             stack.remove(0);
         }
-        stack.push(change);
+        stack.push(change.coalesced());
     }
     fn push_undo(&mut self, change: Undo) {
         self.edit_generation = self.edit_generation.wrapping_add(1);
