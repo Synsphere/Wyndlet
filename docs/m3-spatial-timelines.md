@@ -132,3 +132,9 @@ snapshot cannot partially mutate the recovered timeline. Schema v2 snapshots
 remain backward-compatible with v1 snapshots, including legacy cue-lane history
 and snapshots without history fields; a recovered v1 session is upgraded on its
 next save. Source evidence files are never rewritten by session recovery.
+
+Saved checkpoints omit hidden derived fragments that neither retained history
+stack references. Remaining fragment indices and their override/history keys
+are compacted per lane, preserving immutable source roots. This affects only
+the checkpoint: live scene IDs do not change and reclaimed fragment capacity
+becomes available after reopening the session.

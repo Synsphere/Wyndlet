@@ -215,9 +215,57 @@ fn validate_history(
     Ok(())
 }
 
+// Only Item and Track records address fragment keys. Cue indices and lane
+// destinations use a different namespace and are never renumbered here.
+fn history_items(change: &Undo, items: &mut BTreeSet<ItemKey>) {
+    match change {
+        Undo::Item(key, ..) | Undo::Track(key, ..) => {
+            items.insert(*key);
+        }
+        Undo::Group(changes) => {
+            for child in changes {
+                history_items(child, items);
+            }
+        }
+        Undo::CueLane(..) | Undo::CueEvent(..) => {}
+    }
+}
+
+fn remap_history(change: &mut Undo, remap: &BTreeMap<ItemKey, ItemKey>) {
+    match change {
+        Undo::Item(key, ..) | Undo::Track(key, ..) => {
+            if let Some(&replacement) = remap.get(key) {
+                *key = replacement;
+            }
+        }
+        Undo::Group(changes) => {
+            for child in changes {
+                remap_history(child, remap);
+            }
+        }
+        Undo::CueLane(..) | Undo::CueEvent(..) => {}
+    }
+}
+
+fn compact_overrides<T>(
+    overrides: &mut Vec<(ItemKey, T)>,
+    removed: &BTreeSet<ItemKey>,
+    remap: &BTreeMap<ItemKey, ItemKey>,
+) {
+    overrides.retain_mut(|(key, _)| {
+        if removed.contains(key) {
+            return false;
+        }
+        if let Some(&replacement) = remap.get(key) {
+            *key = replacement;
+        }
+        true
+    });
+}
+
 impl Snapshot {
     fn capture(browser: &Browser, source: String, sequence: u64) -> Self {
-        Self {
+        let mut snapshot = Self {
             schema: SCHEMA.into(),
             source,
             sequence,
@@ -238,6 +286,60 @@ impl Snapshot {
             }),
             undo: browser.undo.clone(),
             redo: browser.redo.clone(),
+        };
+        snapshot.compact_fragments(browser);
+        snapshot
+    }
+
+    // Reclaim only explicitly hidden derived fragments that neither history
+    // stack can address. Source events and roots are immutable. Compact the
+    // checkpoint, not the live Browser: in-flight scene IDs stay unchanged.
+    fn compact_fragments(&mut self, browser: &Browser) {
+        let mut removed: BTreeSet<_> = self
+            .fragments
+            .iter()
+            .filter_map(|&(key, _)| {
+                browser
+                    .local_times
+                    .get(&key)
+                    .filter(|(start, end)| start == end)
+                    .map(|_| key)
+            })
+            .collect();
+        if removed.is_empty() {
+            return;
+        }
+        let mut referenced = BTreeSet::new();
+        for change in self.undo.iter().chain(&self.redo) {
+            history_items(change, &mut referenced);
+        }
+        removed.retain(|key| !referenced.contains(key));
+        if removed.is_empty() {
+            return;
+        }
+
+        // Fragment keys are sorted and contiguous after the source prefix in
+        // each lane. Roots always refer directly to that immutable prefix.
+        let mut next = BTreeMap::new();
+        let mut remap = BTreeMap::new();
+        self.fragments.retain_mut(|(key, _)| {
+            let index = next.entry(key.0).or_insert(key.1);
+            if removed.contains(key) {
+                return false;
+            }
+            let replacement = (key.0, *index);
+            *index += 1;
+            if *key != replacement {
+                remap.insert(*key, replacement);
+                *key = replacement;
+            }
+            true
+        });
+        compact_overrides(&mut self.times, &removed, &remap);
+        compact_overrides(&mut self.values, &removed, &remap);
+        compact_overrides(&mut self.lanes, &removed, &remap);
+        for change in self.undo.iter_mut().chain(&mut self.redo) {
+            remap_history(change, &remap);
         }
     }
 
@@ -1358,6 +1460,64 @@ mod tests {
         snapshot.undo = vec![Undo::CueEvent(lane, 1, None), Undo::CueEvent(lane, 0, None)];
         let mut candidate = fresh();
         assert!(snapshot.restore(&mut candidate).is_err());
+    }
+
+    #[test]
+    fn compacts_abandoned_fragment_and_remaps_both_history_stacks() {
+        let mut current = fresh();
+        current.selected = Some(Select::Event(0, 0));
+        current.range = Some((3., 5.));
+        current.split_selected();
+        current.undo_edit();
+        assert!(!current.event_visible((0, 1)));
+
+        // A different split abandons the old redo branch. Its live sibling
+        // receives a new key, which must not change until the next restart.
+        current.selected = Some(Select::Event(0, 0));
+        current.range = Some((4., 5.));
+        current.split_selected();
+        current.local_lanes.insert((0, 2), 1);
+        current.push_undo(Undo::Track((0, 2), None));
+        current.undo_edit();
+        assert_eq!(current.fragment_sources.len(), 2);
+        assert_eq!(current.committed_times((0, 2)), (4., 7.));
+
+        let snapshot = Snapshot::capture(&current, "test".into(), 1);
+        assert_eq!(snapshot.fragments, vec![((0, 1), (0, 0))]);
+        assert_eq!(current.fragment_sources.len(), 2);
+        assert!(current.event_visible((0, 2)));
+
+        let mut restored = fresh();
+        snapshot.restore(&mut restored).unwrap();
+        assert_eq!(restored.timeline.lanes[0].events.len(), 2);
+        assert_eq!(restored.committed_times((0, 1)), (4., 7.));
+        restored.redo_edit();
+        assert_eq!(restored.committed_lane((0, 1)), 1);
+        restored.undo_edit();
+        assert_eq!(restored.committed_lane((0, 1)), 0);
+        restored.undo_edit();
+        assert_eq!(restored.committed_times((0, 0)), (1., 7.));
+        assert!(!restored.event_visible((0, 1)));
+        restored.redo_edit();
+        assert_eq!(restored.committed_times((0, 1)), (4., 7.));
+        assert!(restored.event_visible((0, 1)));
+    }
+
+    #[test]
+    fn hidden_fragment_referenced_by_redo_survives_compaction() {
+        let mut current = fresh();
+        current.selected = Some(Select::Event(0, 0));
+        current.range = Some((3., 5.));
+        current.split_selected();
+        current.undo_edit();
+        let snapshot = Snapshot::capture(&current, "test".into(), 1);
+        assert_eq!(snapshot.fragments, vec![((0, 1), (0, 0))]);
+        let mut restored = fresh();
+        snapshot.restore(&mut restored).unwrap();
+        assert!(!restored.event_visible((0, 1)));
+        restored.redo_edit();
+        assert_eq!(restored.committed_times((0, 1)), (3., 7.));
+        assert!(restored.event_visible((0, 1)));
     }
 
     #[test]
